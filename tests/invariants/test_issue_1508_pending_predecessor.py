@@ -57,11 +57,10 @@ def test_premerge_non_dict_history_preserves_context(tmp_path, monkeypatch, hist
     try:
         e = ctx.engine
         e.on_session_start('parent', platform='cli', context_length=128000, conversation_id='conv')
-        expected = object()
+
         monkeypatch.setattr(e, 'ingest', lambda _rows: pytest.fail('malformed history must not be ingested'))
-        monkeypatch.setattr(ctx.module, '_pre_llm_context', lambda _engine, _payload: expected)
         assert ctx.hooks['pre_llm_call'](session_id='parent', conversation_id='conv',
-                                         conversation_history=history) is expected
+                                         conversation_history=history) is None
         assert e._store.get_session_messages('parent') == []
     finally:
         ctx.engine.shutdown()

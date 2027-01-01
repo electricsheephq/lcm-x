@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import sqlite3
 import time
 from contextlib import closing
@@ -10,10 +11,12 @@ from pathlib import Path
 from typing import Any, Dict
 
 from . import tools as _tools
-from .store import get_recall_message
+from .head_copy import evidence_start, words_start
+from .ingest_content import _BASE64_RUN_RE, _DATA_URI_BASE64_RE, _replace_wrapped_base64_blocks, looks_like_long_base64
 
 logger = logging.getLogger(__name__)
 
+_UNCUT = re.compile(r"\[(?:inline data, \d+ characters|Externalized LCM ingest payload:[^\[\]]{1,500})\]")
 _BRANCH_LOOK_FAILED = "could not check whether this chat is a branch of another one, try again"
 _BRANCH_LOOK_S = 1.0  # one look into Hermes' database and ours, waiting for a lock and reading
 
@@ -185,6 +188,71 @@ def _branch_origin_payload(engine: Any, ref: str, origins: list[tuple[list[str],
         "OR (m.tool_call_id = ? AND m.content = ?) LIMIT 1",
         (_origin_rows(origins), ref, ref, payload.get("tool_call_id") or None, str(payload.get("content") or ""))).fetchone()
     return payload if named else None
+
+
+def _without_inline_data(text: str) -> str:
+    """``text`` with a mark in place of each payload that the ingest protection would have moved into a file (#158)."""
+    def mark(payload: str) -> str:
+        data = payload.rstrip("\r\n")  # a wrapped block comes with its last line break
+        return f"[inline data, {len(data)} characters]{payload[len(data):]}"
+
+    text = _DATA_URI_BASE64_RE.sub(lambda m: mark(m[0]), text)
+    if r"\/" in text:  # JSON may escape each slash. Keep the spelling of paths and ordinary arguments.
+        def unescaped(match):
+            data = match[0].replace(r"\/", "/")
+            return mark(data) if looks_like_long_base64(data) else match[0]
+
+        text = re.sub(r"(?<![A-Za-z0-9+/=_-])(?:[A-Za-z0-9+/=_-]|\\/){4096,}", unescaped, text)
+    text = _BASE64_RUN_RE.sub(lambda m: mark(m[0]) if looks_like_long_base64(m[0]) else m[0], text)
+    return _replace_wrapped_base64_blocks(text, mark)
+
+
+def _shown_tool_calls(stored: dict[str, Any], max_tokens: int | None = None, content: str = "") -> tuple[dict[str, Any], int]:
+    """The message's tool calls as fields for its answer, and the tokens of ``content``, names and arguments (#2519).
+
+    With ``max_tokens``, the calls share what ``content`` leaves of it, in their order, but each gets at least 200
+    characters of its arguments; without it, each gets 400. No fields for a message without calls. A form that is not
+    the usual one is shown as text, inline data as a mark. No cut splits a mark or a placeholder. The hint stands
+    beside the list: the cloud reader rewrites ids only there. Names are capped at the same 200 or 400 characters."""
+    calls = stored.get("tool_calls")
+    if not calls:
+        return {}, 0
+    from .tokens import count_tokens
+
+    def text(value: Any) -> str:
+        return value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, default=str)
+
+    def cut(arguments: str, size: int) -> str:
+        marks = _UNCUT.finditer(arguments)
+        return arguments[:next((m.end() for m in marks if m.start() < size < m.end()), size)]
+
+    least = 400 if max_tokens is None else 200
+    wanted: list[tuple[str, bool, str, int]] = []
+    for call in calls if isinstance(calls, list) else [calls]:
+        fields = call if isinstance(call, dict) else {}
+        fields = fields["function"] if isinstance(fields.get("function"), dict) else fields
+        name = fields.get("name")
+        name = "" if name is None else _without_inline_data(text(name))
+        shown_name = cut(name, least)
+        arguments = text(fields.get("arguments", call))
+        wanted.append((shown_name, len(shown_name) < len(name), _without_inline_data(arguments), len(arguments)))
+    used = count_tokens(content) + sum(count_tokens(name) + count_tokens(cut(arguments, least)) for name, _, arguments, _ in wanted)
+    shown: list[dict[str, Any]] = []
+    for name, name_truncated, arguments, stored_chars in wanted:
+        part = cut(arguments, least)
+        if max_tokens is not None and used < max_tokens and len(part) < len(arguments):
+            before = count_tokens(part)
+            fits, _ = _tools._truncate_text_to_token_budget(arguments, before + max_tokens - used)
+            part = max(part, cut(arguments, len(fits)), key=len)
+            used += count_tokens(part) - before
+        shown.append({"name": name, "arguments": part, "arguments_chars": stored_chars,
+                      **({"name_truncated": True} if name_truncated else {}),
+                      **({"arguments_truncated": True} if len(part) < len(arguments) else {})})
+    result: dict[str, Any] = {"tool_calls": shown}
+    if stored.get("session_id") and any("name_truncated" in call or "arguments_truncated" in call for call in shown):
+        result["session_hint"] = (f"lcm_load_session(session_id={stored['session_id']!r}, "
+                                  f"after_store_id={stored['store_id'] - 1}, limit=1)")
+    return result, used
 
 
 def lcm_describe(args: Dict[str, Any], **kwargs: Any) -> str:
@@ -369,14 +437,16 @@ def lcm_expand(args: Dict[str, Any], **kwargs: Any) -> str:
     if externalized_ref:
         if session_id_explicit:
             payload = _tools._get_externalized_payload(
-                engine, externalized_ref,
+                engine, externalized_ref, report_damage=True,
                 allowed_session_ids=_tools._session_and_lineage(engine, session_id),
                 require_profile_containment=True,
             )
             if payload is None:
                 return _tools.json.dumps({"error": f"Externalized payload {externalized_ref} not found in session {session_id}"})  # type: ignore[attr-defined, no-any-return]
         else:
-            payload = _tools._get_externalized_payload(engine, externalized_ref)
+            payload = _tools._get_externalized_payload(engine, externalized_ref, report_damage=True)
+        if payload and "error" in payload:
+            return json.dumps(payload)
         if payload is None:
             origins = _branch_origins(engine)
             payload = _branch_origin_payload(engine, externalized_ref, origins) if origins else None
@@ -414,13 +484,19 @@ def lcm_expand(args: Dict[str, Any], **kwargs: Any) -> str:
             store_id = int(raw_store_id_arg)
         except (TypeError, ValueError, OverflowError):
             return _tools.json.dumps({"error": "store_id must be an integer"})  # type: ignore[attr-defined, no-any-return]
-        stored = get_recall_message(engine._store, store_id)
+        stored = engine._store.get(store_id)
         if stored is None:
             return _tools.json.dumps({"error": f"Message store_id {store_id} not found"})  # type: ignore[attr-defined, no-any-return]
         transcript_content = stored.get("content", "") or ""
+        start = words_start(getattr(engine._store, "connection", None), stored) or 0
+        # A search quotes the stored row, and what it quotes can stand in the summary: only a call without a place goes
+        # straight to the person's words.
+        taken_off = content_offset < start and args.get("content_offset") is None
         sliced = _tools._slice_content_for_response(
-            transcript_content, max_tokens, content_offset
+            transcript_content, max_tokens, start if taken_off else content_offset
         )
+        if taken_off:
+            sliced["content"] = _tools._SUMMARY_TAKEN_OFF + sliced["content"]
         engine_session_id = engine.current_session_id
         stored_session_id = stored.get("session_id", "")
         result: Dict[str, Any] = {
@@ -442,9 +518,18 @@ def lcm_expand(args: Dict[str, Any], **kwargs: Any) -> str:
             "next_content_offset": sliced["next_content_offset"],
             "has_more": sliced["has_more"],
         }
-        if include_exact_ref and sliced["content_returned_chars"] > 0:
-            exact_start = sliced["content_offset"]
-            exact_end = exact_start + sliced["content_returned_chars"]
+        result.update(_shown_tool_calls(stored, max_tokens, sliced["content"])[0])
+        if content_offset < start:
+            result["summary_in_front"] = (
+                f"Everything before content_offset={start} in this row is LCM-X's own summary, not the person's words."
+                + (" content_offset=0 shows it." if taken_off else "")
+            )
+        exact_start = max(sliced["content_offset"], start)  # A reference stands for the row's role, so for its own words only.
+        exact_end = sliced["content_offset"] + sliced["content_returned_chars"]
+        if include_exact_ref:
+            # The displayed task or file preview can include text that cannot be cited.
+            exact_start = max(exact_start, evidence_start(getattr(engine._store, "connection", None), stored))
+        if include_exact_ref and exact_end > exact_start:
             result["exact_ref"] = f"lcm:{store_id}:{exact_start}-{exact_end}"
         # Surface externalized-payload metadata when the row references one. Content
         # is not hydrated by default, mirroring the existing _expand_message_sources
@@ -528,6 +613,7 @@ def lcm_expand(args: Dict[str, Any], **kwargs: Any) -> str:
             source_offset=source_offset,
             source_limit=source_limit,
             content_offset=content_offset,
+            show_tool_calls=True,
         )
         result = {
             "node_id": node_id,

@@ -37,7 +37,7 @@ def _config(tmp_path, **extra):
     return LCMConfig(**{
         "database_path": str(tmp_path / "lcm.db"), "context_threshold": 0.001,
         "fresh_tail_count": 8, "fresh_tail_max_tokens": 0, "leaf_chunk_tokens": 1000,
-        "dynamic_leaf_chunk_max": 1000, "dynamic_leaf_chunk_enabled": False,
+        "dynamic_leaf_chunk_max": 1000,
         "threshold_full_sweep_enabled": False, "incremental_max_depth": 0, "l3_truncate_tokens": 50,
         "fresh_tail_pressure_yield_enabled": False, "embeddings_enabled": False,
         "temporal_rollups_enabled": False, "empty_lifecycle_gc_enabled": False, **extra})
@@ -69,10 +69,6 @@ def _two_passes(engine, view, summarize, caplog):
     frontier = engine._store_complete_frontier()
     rows = engine._store.get_session_messages(engine._session_id)
     calls = summarize.call_count
-    extraction = Mock()
-    engine._run_pre_compaction_extraction = extraction
-    engine._schedule_pre_compaction_assertions = extraction
-    engine._config.extraction_enabled = engine._config.assertion_extraction_enabled = True
     # The warning reads the pass's own store-id map, which the pass restores on exit (#2344); keep what it saw.
     warned_maps = []
     warn = engine._warn_unattributed_leaf
@@ -94,7 +90,6 @@ def _two_passes(engine, view, summarize, caplog):
         ]
         assert engine._store_complete_frontier() == frontier
         assert engine._store.get_session_messages(engine._session_id) == rows
-    extraction.assert_not_called()
     warnings = [record.getMessage() for record in caplog.records if record.getMessage().startswith(WARNING)]
     assert len(warnings) == 1
     assert f"frontier={frontier} rows=" in warnings[0]

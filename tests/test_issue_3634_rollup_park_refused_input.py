@@ -273,7 +273,6 @@ def test_05_repark_does_not_restore_old_summary(parts, add_node, clock, maintena
         ("open-during-build", "", 0, 2, 0, True),
         ("continuation-reserve", "", 1, 0, 1, False),
         ("second-pass-cut", SIZE_REFUSAL, 3, 2, 0, True),
-        ("empty-after-strip", "Covers: time unknown (#1 to #2).", 1, 0, 0, False),
         ("pass-spend-stop", "", 0, 0, 0, False),
         ("pass-route-stop", "", 0, 2, 0, True),
         ("source-mutation", ACCEPTED, 1, 0, 0, False),
@@ -328,10 +327,6 @@ def test_02_other_endings_keep_retry(
     else:
         if ending == "second-pass-cut":
             provider.answer = lambda *_: "Still over cap. " * 12 if len(provider.calls) == 1 else answer
-        elif ending == "empty-after-strip":
-            config.summary_coverage_line = True
-            expected_reason = "ValueError: empty rollup summary"
-            expected_status = "failed"
         elif ending == "source-mutation":
             def answer_during_mutation(*_):
                 add_node(summary="Published during the claim " + SOURCE)

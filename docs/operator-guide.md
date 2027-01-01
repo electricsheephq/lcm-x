@@ -4,7 +4,31 @@ This page holds the detailed install, activation, configuration, diagnostics,
 and slash-command reference for LCM-X. The README stays focused on first-run
 adoption; this file is the operator reference.
 
-`LCM_NATIVE_RECOVERY`: removed in v0.25.0; ignored if set (`true` logs one WARNING each time the plugin loads)
+Removed in v0.36.0 (#1246) and ignored. Each non-default or invalid value logs one warning per process.
+
+- `LCM_EXTRACTION_ENABLED`, `LCM_EXTRACTION_MODEL`, `LCM_EXTRACTION_OUTPUT_PATH`: daily Markdown notes of decisions,
+  written by an extra model call before a compaction. Notes already in `lcm-extractions/` stay where they are. The
+  summaries keep decisions, and `lcm_grep`, `lcm_recall` and `lcm_expand` find the messages themselves.
+- `LCM_ENTITIES_ENABLED`: the tool `lcm_memory` (what was said about a person or thing). `lcm_grep` with the name finds
+  the same messages. The six tables it created stay in the database; nothing reads or changes them.
+- `LCM_ASSERTIONS_ENABLED`, `LCM_ASSERTION_EXTRACTION_ENABLED`, `LCM_ASSERTION_EXTRACTION_MODEL`,
+  `LCM_ASSERTION_EXTRACTION_MAX_SOURCES_PER_PASS` and `LCM_ASSERTION_EXTRACTION_TIMEOUT_SECONDS`: facts a model wrote down
+  from each message, the tool `lcm_query_state` that read them, and `/lcm assertions rebuild`. `lcm_recall` and `lcm_grep`
+  find the messages those facts came from. The three tables stay in the database. When a message changes
+  or goes away, its stored facts are marked as no longer valid, as before; their text stays in the tables.
+- `LCM_PROACTIVE_RECALL_ENABLED`, `LCM_PROACTIVE_RECALL_MIN_SCORE`, `LCM_PROACTIVE_RECALL_BUDGET_TOKENS` and
+  `LCM_PROACTIVE_RECALL_PROVIDER`: up to three memories put into the prompt without being asked. The agent asks
+  `lcm_recall` instead. Blocks of this kind in stored messages are still recognized.
+- `LCM_ADAPTIVE_RETRIEVAL_ENABLED`: the tool `lcm_retrieve`, which chose between the other searches. The agent calls
+  `lcm_recall`, `lcm_expand` and `lcm_compile_evidence` itself. Its stored answers still count as the agent's own.
+- `LCM_QUERY_VIEWS_ENABLED`: a saved view of a question's evidence could be reused for seven days. `lcm_evidence_pack` and
+  `lcm_compile_evidence` read the messages each time. The five `lcm_query_*` tables stay in the database, with the
+  exact quotes in them after those seven days and even if a message is deleted. Three triggers add a small row for each message (ids,
+  role, source and times, no text), so that an older version finds its tables complete.
+- `LCM_PREANSWER_EVIDENCE_ENABLED`, `LCM_PREANSWER_EVIDENCE_MODE`, `LCM_SELECTIVE_COMPILER_ENABLED` and
+  `LCM_SELECTIVE_COMPILER_MODEL`: stored messages put in front of the agent before it answered. The agent uses its
+  [evidence tools](#evidence-tools) itself. In older chats a person's message can still carry such a text for the model
+  (`api_content` in Hermes); it stays as it is.
 
 ## Requirements
 
@@ -345,7 +369,7 @@ Chunk pages use the same apply command with `--corpus chunks` and
 `--confirm-raw-text`; `--corpus both --apply` likewise requires
 `--confirm-raw-text` on every apply command. Until every selected corpus
 finishes, semantic coverage is degraded and FTS remains the fallback.
-Assertion, query-view, trajectory, and embedding families remain
+Trajectory and embedding families remain
 additive/default-off and create derived state only when their workflows are
 invoked. Temporal rollups are on by default from v0.27.0: the first session
 bind creates the rollup tables and schedules background maintenance; set
@@ -393,17 +417,15 @@ Expected signals:
   `lcm_evidence_pack`, `lcm_recent`, `lcm_load_session`,
   `lcm_describe`, `lcm_expand`, `lcm_expand_query`, `lcm_status`, `lcm_inspect`,
   and `lcm_doctor`
-- `lcm_query_state` and `lcm_retrieve` appear only with their backing flags on;
-  `lcm_memory` appears only with `LCM_ENTITIES_ENABLED=1`;
-  `LCM_DISABLED_TOOLS` can hide any of these tools
+- `LCM_DISABLED_TOOLS` can hide any of these tools
 - ordinary skill discovery includes `hermes-lcm`; plugin-qualified explicit
   loading is `hermes-lcm-x:hermes-lcm` on hosts that support plugin skills
 
-On the `main` line, output with all three opt-in flags enabled is:
+On the `main` line, the plugin list shows:
 
 ```text
 Plugins (1):
-  ✓ hermes-lcm-x v0.30.0 (16 tools)
+  ✓ hermes-lcm-x v0.30.0 (13 tools)
 
 Provider Plugins:
   Context Engine: lcm-x
@@ -489,12 +511,40 @@ best-effort git identity:
 The product-owned recall policy is distributed through the bundled
 `hermes-lcm` skill. It is deliberately not injected through the host's
 `pre_llm_call` user-context seam because current Hermes persists that context
-as user `api_content` and replays it on later turns. Bounded pre-answer
-evidence may still use the hook when explicitly enabled, but the hook never
-prepends the policy. The canonical file and digest source is
+as user `api_content` and replays it on later turns. The hook handles turn
+bookkeeping and returns no prompt context. The canonical file and digest source is
 `skills/hermes-lcm/references/recall-policy.md`.
 
 ## Troubleshooting
+
+### Unloading LCM-X in a running Hermes process
+
+When Hermes exposes `PluginContext.on_unload`, LCM-X drains background workers
+and pooled vector stores owned by that registration and releases all physical
+SQLite handles held by the registered prototype and its per-agent clones within
+the shared `LCM_SHUTDOWN_COMPACTION_WAIT_S` budget. An idle `lcm.db` can be
+moved or removed after unload, including on Windows. If an engine operation is
+still running when the unload deadline expires, its handles are released as
+soon as the last active lease on that engine exits.
+
+Plugin unload releases physical handles rather than calling permanent
+`LCMEngine.shutdown()`: surviving cached agent clones keep their logical
+session binding, cursor, compaction refusal state, and store helper identities,
+reopen the existing database transiently under a reference-counted storage
+lease for any late host call (without recreating a deleted database or
+re-entering a different profile), and release all SQLite and vector handles
+again when idle. New cloning from the unloaded prototype is refused. When no
+live registration remains in a loaded module, idle maintenance worker threads
+and exit hooks are stopped so repeated fresh-import reloads do not leak
+threads or clones. If the host lacks `on_unload` or rejects registration, stop
+Hermes to release the files.
+
+While the last registration for a profile is disabled, a cached clone can
+still store messages and recall them by text. New messages may not appear
+in semantic search yet: queued embedding work can be dropped at unload,
+and background embeddings and rollups pause. After you re-enable LCM-X
+for that profile, the next session start schedules catch-up for enabled
+embeddings and rollups, including on surviving clones.
 
 ### SQLite connection and descriptor counts
 
@@ -506,8 +556,7 @@ See [`engine.py`](../engine.py) (`_ensure_storage`, `_bind_storage`, `clone_for_
 and [`sqlite_session.py`](../sqlite_session.py) (`open_connection`), which opens
 the handles for the core stores.
 
-Enabled assertion and entity stores each add a connection; query views and
-adaptive retrieval share one `QueryViewStore`. Vector stores, tool reads,
+Vector stores, tool reads,
 integrity scans, stem backfill and embedding passes can add connections.
 Rollup maintenance opens a private DAG and rollup stores; a slow summarizer can
 keep them open past the maintenance budget. Pending session-end tails can retain
@@ -643,13 +692,10 @@ keep the default and appear in `config_source_warnings` in `lcm_status` JSON, in
 `LCM_SURVIVAL_FIT=flase` keeps `true` and reports the key, a representation of the
 raw value limited to 40 characters, and the value used. Empty or whitespace-only
 values in that loader keep the default without a warning.
-Range warnings (`LCM_CONTEXT_THRESHOLD`, `LCM_SURVIVAL_RESERVE`, `LCM_LEAF_CHUNK_TOKENS`, `LCM_SUMMARY_TIMEOUT_MS`), choice warnings (`LCM_EMBEDDING_PROVIDER`, `LCM_PREANSWER_EVIDENCE_MODE`, `LCM_EMBEDDING_STORAGE_DTYPE`, `LCM_SURVIVAL_FIT_NOTICE`), and dropped-input warnings (`LCM_EMPTY_LIFECYCLE_GC_MAX_AGE_HOURS`, `LCM_RECALL_ARM_WEIGHTS`, `LCM_MODEL_THRESHOLDS`) use the same channel without changing values or consumer fallbacks.
-`LCM_DEFERRED_MAINTENANCE_ENABLED` adds one deprecation warning on the same
-channel when enabled; it will be removed in v0.36.0. Its behavior is unchanged until
-removal (#1246), and `LCM_DEFERRED_MAINTENANCE_MAX_PASSES` only applies while it
-is on. The cache-friendly condensation and transcript GC keys were removed in
-v0.30.0; they are parsed and ignored, with one logger warning per process when
-each flag is true and no deprecation entry in `config_source_warnings`.
+Range warnings (`LCM_CONTEXT_THRESHOLD`, `LCM_SURVIVAL_RESERVE`, `LCM_LEAF_CHUNK_TOKENS`, `LCM_SUMMARY_TIMEOUT_MS`), choice warnings (`LCM_EMBEDDING_PROVIDER`, `LCM_EMBEDDING_STORAGE_DTYPE`, `LCM_SURVIVAL_FIT_NOTICE`), and dropped-input warnings (`LCM_EMPTY_LIFECYCLE_GC_MAX_AGE_HOURS`, `LCM_RECALL_ARM_WEIGHTS`, `LCM_MODEL_THRESHOLDS`) use the same channel without changing values or consumer fallbacks.
+LCM-X still reads the settings that were removed and ignores their values; the configuration reference names each with
+the release in which it went.
+It logs each removed setting once per process if its value differs from the shipped default or is invalid.
 
 `compression.target_ratio` and the host's other built-in-compressor ratios belong
 to the host's built-in compressor and are not read by LCM-X. How much one LCM-X
@@ -657,49 +703,31 @@ compaction summarises is set by `LCM_LEAF_CHUNK_TOKENS`, and how long it may tak
 `LCM_FOREGROUND_SOFT_SECONDS` / `LCM_FOREGROUND_HARD_SECONDS`; the summary DAG depth
 is `LCM_INCREMENTAL_MAX_DEPTH` (table below). The cover-note threshold follows the leaf chunk budget.
 
-With `LCM_TURN_START_DEFER_CEILING` enabled, LCM-X checks the ceiling against the
-live compaction trigger, including after Hermes or the LCM assembly cap lowers
-it. The effective ceiling is the lower of the configured ceiling and any
-assembly cap, where forced overflow takes over. LCM-X warns when the effective
-ceiling is at or below the trigger (inert) or above an absolute or lowered
-trigger (unanchored). Global and per-model ratio triggers below the effective
-ceiling are quiet while they retain their window-derived value. Both warnings
-include the token values and name the cap when it limits deferral. The first
-deferral in each episode logs at INFO and subsequent deferrals log at DEBUG.
-An episode runs from its first deferral until a foreground gate check that does not defer,
-the turn's final response, the turn end, a foreground pass or a session reset.
-`/lcm status` shows the configured ceiling as a share and in tokens beside the
-trigger, plus `turn_start_deferred_checks`, the number of gate checks deferred
-since the last session bind or reset (a side-channel session's bind resets it
-too).
-
 Useful environment variables:
 
 | Variable | Default | Use |
 |----------|---------|-----|
 | `LCM_CONTEXT_THRESHOLD` | `0.75` | Fraction of the context window that triggers LCM compaction; the survival fit (`LCM_SURVIVAL_FIT`) protects against overflow, so the trigger does not need to be low for safety |
-| `LCM_TURN_START_DEFER_CEILING` | `0` | Opt-in fraction of the current model window. Below this ceiling, the automatic gate defers a pass after a tool-use response: the Hermes `post_api_request` hook arms that phase when its `finish_reason` is `tool_use` or `tool_calls`, and each response that reports usage clears it until the hook re-arms it, so a dropped hook uses the normal gate. Hermes skips that usage call for a response without usage (unless a compaction verdict is pending), so such a response does not clear the phase. Its `post_api_request` hook still runs: a `tool_use` or `tool_calls` reason keeps the phase armed, any other reason for the host's current turn clears it and ends the deferral episode, and if no hook observation for the host's current turn reaches LCM-X (the hook was dropped, carried no session or turn id, or named another turn), the phase the previous tool response armed stays. Starting a foreground compaction pass clears that phase until the next tool-use response. So if a foreground pass at or above the ceiling, or on forced overflow, leaves the prompt above the trigger, the host's next pre-API check in the same turn can start another pass, as with the setting off. The host's progress latch and attempt cap bound it; that pass logs no deferral line and does not move `turn_start_deferred_checks`. Turn starts, forced overflow and pressure at or above the ceiling use the normal gates. |
 | `LCM_ABSOLUTE_THRESHOLD_TOKENS` | `0` | If `> 0`, force compaction at this absolute prompt-token count instead of `context_length × LCM_CONTEXT_THRESHOLD`. Cross-model context-health setpoint (common coding default: `130000`) so large windows do not delay compaction and degrade recall. Also settable as `lcm.context_threshold_tokens` in config.yaml; the environment variable wins when it holds an integer (`0` turns the YAML value off); an empty or non-integer value falls back to the YAML key. |
 | `LCM_MODEL_THRESHOLDS` | empty | Per-model threshold fractions, for example `"glm-5.3:0.115"`. Each key is matched as a substring of the active route's model name (the longest key wins) and takes priority over `LCM_CONTEXT_THRESHOLD`. Also settable as `lcm.model_thresholds` in config.yaml |
 | `LCM_FRESH_TAIL_COUNT` | `24` | Recent messages protected from compaction |
-| `LCM_FRESH_TAIL_MAX_TOKENS` | `24000` | Token cap for the protected fresh tail; while `LCM_FRESH_TAIL_COUNT` is nonzero it always retains the newest message and complete assistant/tool-result groups (`LCM_FRESH_TAIL_COUNT=0` keeps no fresh tail, whatever the cap). `0` removes the explicit cap (on a window of 50k tokens or more the engine then derives one at half the window) |
+| `LCM_FRESH_TAIL_MAX_TOKENS` | `24000` | Token cap for recent messages. Between turns, the automatic rule for large fixed prompts protects the last finished exchange (question, tool calls, results and answer) and the next question together. The usual limits apply if they exceed 24,000 tokens or if any tool call or result follows the latest question. While `LCM_FRESH_TAIL_COUNT` is nonzero it always retains the newest message and complete assistant/tool-result groups (`LCM_FRESH_TAIL_COUNT=0` keeps no fresh tail, whatever the cap). `0` removes the explicit cap (on a window of 50k tokens or more the engine then derives one at half the window) |
 | `LCM_FRESH_TAIL_PRESSURE_YIELD_ENABLED` | `true` | Default-on: when compaction is deadlocked because the count-protected tail covers the whole over-threshold session (#441), the tail yields to a derived token bound so compaction can progress; `false` restores the strict count tail (rollback switch) |
 | `LCM_FRESH_TAIL_PRESSURE_YIELD_MIN_OBSERVATIONS` | `3` | Consecutive tail-blocked compaction attempts under host-observed pressure before the yield engages; any attempt not blocked by the tail resets the count; `1` yields on first observation |
 | `LCM_INCREMENTAL_MAX_DEPTH` | `3` | Max DAG condensation depth (`-1` = unlimited, `0` = leaf only); enables hierarchical summarization |
-| `LCM_LEAF_CHUNK_TOKENS` | `24000` | Raw-backlog floor before leaf compaction; with dynamic chunking enabled, the base chunk target |
+| `LCM_LEAF_CHUNK_TOKENS` | `40000` | Defaults to 24000 with either preparation switch off. Base input size for the oldest messages in a leaf summary. |
 | `LCM_LEAF_TARGET_RATIO` | `0.20` | Leaf summary target as a share of the leaf's source tokens (`> 0` and `<= 1`); target = `min(MAX, max(MIN, int(source_tokens * RATIO)))` and the first summary call gets `max_tokens` = 2 × target (#614) |
 | `LCM_LEAF_TARGET_MIN_TOKENS` | `2000` | Floor of the leaf summary target (`>= 1`) |
 | `LCM_LEAF_TARGET_MAX_TOKENS` | `2000` | Cap of the leaf summary target (`>=` the floor); an out-of-range value of any of the three keys falls back to its default with a config warning |
-| `LCM_DYNAMIC_LEAF_CHUNK_ENABLED` | `false` | Enable backlog-sized leaf chunk targets; when off, one leaf takes at most max(`LCM_LEAF_CHUNK_TOKENS`, `LCM_DYNAMIC_LEAF_CHUNK_MAX`) of the oldest non-tail raw backlog, capped at 40% of a known window |
-| `LCM_DYNAMIC_LEAF_CHUNK_MAX` | `40000` | Upper bound for dynamic leaf chunk targets |
+| `LCM_DYNAMIC_LEAF_CHUNK_MAX` | `40000` | Outside a threshold sweep, one ordinary leaf takes at most the larger of this value and `LCM_LEAF_CHUNK_TOKENS`; in a known window of 50,000 tokens or more also at most 40% of it. A single long message, or a group that can't be split, may take more |
 | `LCM_THRESHOLD_FULL_SWEEP_ENABLED` | `true` | At threshold, run one synchronous bounded sweep that drains chunked raw history before publishing one new active context; `false` compacts only until pressure falls below the trigger |
-| `LCM_SUMMARY_PREFIX_TARGET_TOKENS` | `0` | Positive values override the ratio. When the tokens setting is not positive and the ratio is `0`, the sweep uses one leaf budget capped at a quarter of the compaction threshold. When the fixed part of the prompt (system prompt and tools, observed as the host's count minus the messages LCM-X counts) takes more than half of the threshold, and this budget and the fresh tail do not both fit into the rest, the cap is a quarter of the rest, and at least a twelfth of the threshold. If the fresh tail and two more turns do not fit beside that, the budget stays as it was. The largest fresh tail that a compaction met in the chat counts, and the largest size of a turn (fresh tail divided by the user messages in it) (#2854) |
+| `LCM_SUMMARY_PREFIX_TARGET_TOKENS` | `0` | Positive values override the ratio. When the tokens setting is not positive and the ratio is `0`, the sweep uses one leaf budget capped at a quarter of the compaction threshold. With the defaults, the between-turn rule can tighten this limit when the exchange fits the fresh tail, the trigger is above 24,000 tokens and instructions and tools leave less than 64,000 tokens below it. Automatic compaction then aims to use at most a quarter of the remaining space for summaries. When the fixed part of the prompt (system prompt and tools, observed as the host's count minus the messages LCM-X counts) takes more than half of the threshold, and this budget and the fresh tail do not both fit into the rest, the cap is a quarter of the rest, and at least a twelfth of the threshold. If the fresh tail and two more turns do not fit beside that, the budget stays as it was. The largest fresh tail that a compaction met in the chat counts, and the largest size of a turn (fresh tail divided by the user messages in it) (#2854). |
 | `LCM_SUMMARY_PREFIX_TARGET_RATIO` | `0` | Summary-frontier budget as a share of the model window, used when the tokens setting is not positive. Env only, valid from `0` up to but excluding `1` |
-| `LCM_BACKGROUND_LEAF_PREP_ENABLED` | `false` | #787 slice 1: after each turn, summarise the oldest raw backlog above the frontier off-turn (never the fresh tail) once the host count passes P = threshold − 0.15 × window. A stored preserved objective or task list can be included inside a leaf. If it would start the next leaf, preparation stops there. At the threshold crossing, publish matching prepared leaves with no model call. `/compress <topic>` asks the model itself; prepared summaries that still fit afterwards wait for the next compaction without a topic. If the host view implies different coverage, the mismatch ends promotion and foreground compaction resumes. The default low water is L = threshold − max(2 × chunk, 0.1 × window). During automatic threshold sweeps, preparation aims at a positive depth target below L. Promotion uses the active depth target when set and L otherwise. Prepared leaves are in memory only. Off on windows where P ≤ 0.30 × window or L ≤ 0, when `auxiliary.compression.max_concurrency` is 1, and while ignore-message patterns are set. `/lcm status` reports `background_leaf_prep` counters while on |
-| `LCM_BACKGROUND_LEAF_PREP_MAX_CALLS` | `8` | The background preparation's own spend guard: summariser calls per window (it also waits while the foreground guard has fewer than 2 calls left, and uses its own `prep:` circuit keys). At the limit preparation holds back and starts no backoff (#3443): the held job returns, and once the oldest call has left the window the next job can prepare again (the other admission checks still apply), so an idle session prepares nothing until its next turn. The `lcm_status` tool counts each job it holds back as `held_by_spend_guard` (under `background_leaf_prep`), and one INFO line per window says it is holding back. When a chat's prepared leaves are refused or passed over twice in a row, one leaf at a time is prepared for it until one is used (`brake_trips`) |
+| `LCM_BACKGROUND_LEAF_PREP_ENABLED` | `true` | #787 slice 1: after each turn, summarise the oldest raw backlog above the frontier (never the fresh tail) once the host count passes P = threshold − 0.15 × window. With merge preparation and a depth target it starts as soon as one whole leaf lies above the target, if that is earlier; a chat that ends before its next compaction then has made up to 32 summaries that nobody used. While a chat is more than 15 % of the window below the threshold, it leaves half of the calls to the other chats of the same database, as long as one of them ended a turn in the last ten minutes. A stored preserved objective or task list can be included inside a leaf. If it would start the next leaf, preparation stops there. At the threshold crossing, publish matching prepared leaves with no model call. `/compress` without a topic uses the prepared summaries too, also below the threshold: with a depth target and merge preparation it goes down to that target without a call. Above L it is content once the chat is down to L. Below L it asks the model only if the ready summaries cover less than its one call would. With both preparations and a depth target such a `/compress` stores the merges that are ready. Below the threshold it asks for one, at most, and only if no ready leaf fitted and the summaries take more than twice their target, so more small summaries can stay in the prompt than before. An immediate answer comes first: over L, such a `/compress` is content once the ready summaries bring the chat down to L, and over the threshold once it is down to the target, although its calls would have gone lower (at 60 % of 200,000 tokens with one ready summary 98,524 tokens instead of 82,121 afterwards; at 90 % 63,505 instead of 23,746). LCM-X uses no topic for automatic summaries or merges, but Hermes' own compressor derives one for ignored and stateless chats. Only `/compress <topic>` asks LCM-X to summarise and merge afresh with a topic. Prepared summaries that still fit afterwards wait for the next compaction without a topic. For either command, the default input budget for a new leaf summary is 24,000 tokens. Ready pieces keep their size. An explicit `LCM_LEAF_CHUNK_TOKENS` still applies. If the host view implies different coverage, the mismatch ends promotion and foreground compaction resumes. The default low water is L = threshold − max(2 × chunk, 0.1 × window). During automatic threshold sweeps, preparation aims at a positive depth target below L. Promotion uses the active depth target when set and L otherwise. What is prepared also lies in a small file per chat in `<database>.prepared` (readable by its owner only), so a restart doesn't lose it. At the next start each part is checked against its messages and the settings, and what no longer fits is dropped and prepared again. After a change of the model in Hermes (not in `LCM_SUMMARY_MODEL`), summaries that were prepared before are still used. The folder can be deleted at any time; deleting a session empties it. A version from before this folder doesn't know it, so after going back to one delete it by hand. Off on windows where P ≤ 0.30 × window or L ≤ 0, and while ignore-message patterns are set. Local, unknown and one-slot routes default to off. `/lcm status` reports `background_leaf_prep` counters while on |
+| `LCM_BACKGROUND_LEAF_PREP_MAX_CALLS` | `12` | The background preparation's own spend guard: summariser calls per window (it also waits while the foreground guard has fewer than 2 calls left, and uses its own `prep:` circuit keys). At the limit preparation holds back and starts no backoff (#3443): the held job waits and goes on once enough calls have left the window (the other admission checks still apply), also in a session that stays idle, until all is ready or its session goes on. A summary that failed, or found no call left for its next try, is begun once more. The `lcm_status` tool counts each job it holds back as `held_by_spend_guard` (under `background_leaf_prep`), and one INFO line per window says it is holding back. When a chat's prepared leaves are refused or passed over twice in a row, at most one leaf waits until one is used (`brake_trips`). If the chat gets ahead of the worker twice, preparation pauses until the time available for preparation grows by half (at least one second) or reaches ten minutes. On hosted routes, time during a turn can count |
 | `LCM_BACKGROUND_LEAF_PREP_WINDOW_S` | `600` | The window of that guard, in seconds |
-| `LCM_BACKGROUND_MERGE_PREP_ENABLED` | `false` | With leaf preparation enabled, the worker prepares merges after the leaf step, even when the leaf level rule prepares no leaves. Merges use at most half the shared call window, a merge call needs more than half of the limit left and at least two calls, so a limit of 1 allows none. That changes with a depth target once the prepared leaves are enough for the next compaction: due merges then go before further leaves and may use every call left in the window. A last-resort merge result is retried only after the sources or summary route change. Turn ends plan merges only when they already enqueue a preparation job. With both switches on, a threshold sweep promotes prepared leaves and publishes matching prepared merges without a call. If the prefix started over the cap and remains over it, the sweep runs foreground merges first and reserves time for one leaf. Otherwise it writes foreground leaves first and merges with the remaining budget. With `LCM_DEPTH_TARGET_RATIO` set as well, a compaction that used prepared leaves makes no model call once the prompt is at or below the low water L (or the depth target, if that is higher); a merge that is due then waits for the background until the summaries reach twice their budget (#3439). The merge counters appear in `/lcm status` when background leaf preparation is enabled |
-| Background preparation diagnostics | | No new preparation call is admitted during a marked turn or while `compress()` is running. An admitted call keeps its normal timeout. Post-call, engine turn completion or session end clears the turn mark, with a one-hour fallback when the host omits completion. Each model attempt logs an INFO line with the conversation, leaf or group number, elapsed seconds and estimated token counts. `/lcm status` reports `prepared_merges` (results cached), `cached_merges` (available now), `published_merges` and `dropped_merges` under `background_leaf_prep`. At most 64 chats wait for preparation in one process; past that the one waiting longest is dropped (`jobs_dropped`), and its next turn queues it again |
+| `LCM_BACKGROUND_MERGE_PREP_ENABLED` | `true` | With leaf preparation enabled, the worker prepares merges after the leaf step, even when the leaf level rule prepares no leaves. Merges use at most half the shared call window, a merge call needs more than half of the limit left and at least two calls, so a limit of 1 allows none. That changes with a depth target once the prepared leaves are enough for the next compaction: due merges then go before further leaves and may use every call left in the window. A last-resort merge result is retried only after the sources or summary route change. Turn ends plan merges only when they already enqueue a preparation job. With both switches on, a threshold sweep promotes prepared leaves and publishes matching prepared merges without a call. If the prefix started over the cap and remains over it, the sweep runs foreground merges first and reserves time for one leaf. Otherwise it writes foreground leaves first and merges with the remaining budget. With `LCM_DEPTH_TARGET_RATIO` set as well, an automatic compaction that used prepared leaves makes no model call once the prompt is at or below the low water L (or the depth target, if that is higher); a merge that is due then waits for the background until the summaries reach twice their budget; above that, a due merge is made in front (#3439). The merge counters appear in `/lcm status` when background leaf preparation is enabled |
+| Background preparation diagnostics | | During a marked turn, only hosted routes can start a background request. A manual opt-in on a local, unknown or single-slot route still waits for all turns to end. No new call starts during `compress()`. An admitted call keeps its normal timeout. Post-call, engine turn completion or session end clears the turn mark, with a one-hour fallback when the host omits completion. Each model attempt logs an INFO line with the conversation, leaf or group number, elapsed seconds and estimated token counts. `/lcm status` reports `prepared_merges` (results cached), `cached_merges` (available now), `published_merges` and `dropped_merges` under `background_leaf_prep`. A leaf or merge that is finished after a compaction has moved the chat on is kept if it still fits: a leaf that starts where the ready leaves end, a merge whose sources all still stand and went into no other merge. `late_leaf_kept`, `late_leaf_dropped`, `late_merge_kept` and `late_merge_dropped` count them, and an INFO line names the reason. At most 64 chats wait for preparation in one process; past that the one waiting longest is dropped (`jobs_dropped`), and its next turn queues it again |
 | Background preparation quota stop | | A provider quota or billing refusal pauses prep across the profile for `LCM_SUMMARY_SPEND_BACKOFF_SECONDS` (default `1800`). The call logs `outcome=quota_stop` and one WARNING with the conversation ID, leaf or group number and backoff duration. |
 | `LCM_FOREGROUND_SOFT_SECONDS` | `60` | Sweep soft target, counted from `compress()` entry: after the first stored leaf or condensed node, no summariser call starts unless its recent duration says it ends by then. A pass's first leaf is exempt, unless extraction is on (`0` = none; at most the hard bound) |
 | `LCM_FOREGROUND_HARD_SECONDS` | `120` | Sweep hard bound, counted from `compress()` entry: no summariser call starts unless it is expected to end, with a finalize reserve, by then, and none gets a timeout past it (`0` or invalid = `120`) |
@@ -710,20 +738,17 @@ Useful environment variables:
 | `LCM_SENSITIVE_PATTERNS_ENABLED` | `false` | **Unsupported/experimental: not maintained; do not enable.** Opt in to durable deterministic redaction before LCM storage, FTS indexing, summarization, active replay, and externalized ingest payloads; it does not control cloud embedding privacy |
 | `LCM_EMBEDDING_PRIVACY_ENABLED` | off (unset or `false`) | Experimental filter for provider-bound copies on known cloud embedding providers. Opt in with `true`. The default sends unfiltered input under the `privacy:off` vector revision. `LCM_EMBEDDING_PRIVACY_ENABLED` also governs the query and the candidate snippets that optional cloud rerank (`LCM_RERANK_ENABLED=true`, Voyage only, off by default) sends to Voyage. The privacy transform is off by default, so they are sent unfiltered unless it is `true`. |
 | `LCM_SENSITIVE_PATTERNS` | `api_key,bearer_token,password_assignment,private_key` | Comma-separated named sensitive pattern catalog entries to apply when redaction is enabled |
-| `LCM_HOST_ROW_RECOVERY_ENABLED` | `false` | Off by default because of two known issues: live-child recovery duplicates (#2624) and task-list user-row loss during catch-up reconciliation (#2042). `true` enables host-row recovery, recent unended failed-turn catch-up, and the ingest guard together; recovery uses background host reads and a strict durable proof. |
+| `LCM_HOST_ROW_RECOVERY_ENABLED` | `false` | This setting is about the older catch-up only. Whatever it says, LCM-X looks back once when a new chat begins in a chat app, and stores questions and finished tool rounds that a cut turn left only in Hermes' database (#3805). It reads at most 400 rows of that turn, tries once more at a later session of the same chat if its own database was busy (not after a restart), and doesn't look back in a shared database (`LCM_ALLOW_SHARED_DATABASE`). Off by default because of two known issues: live-child recovery duplicates (#2624) and task-list user-row loss during catch-up reconciliation (#2042). `true` enables host-row recovery, recent unended failed-turn catch-up, and the ingest guard together; recovery uses background host reads and a strict durable proof. |
 | `LCM_LARGE_OUTPUT_EXTERNALIZATION_ENABLED` | `true` | Store oversized ingest payloads, including tool results, media blocks, and generic raw content, in plugin-managed JSON files |
 | `LCM_LARGE_OUTPUT_EXTERNALIZATION_THRESHOLD_CHARS` | `12000` | Externalization threshold for normalized payload text |
 | `LCM_LARGE_OUTPUT_ACTIVE_REPLAY_STUBBING_ENABLED` | `true` | Replace token-heavy textual tool results with recoverable externalized refs in active replay; current-turn ingest is immediate and historical assembly respects the protected fresh tail; requires large-output externalization |
 | `LCM_LARGE_OUTPUT_ACTIVE_REPLAY_STUB_THRESHOLD_TOKENS` | `10000` | First-sight threshold: a new tool result over this many tokens is stubbed at ingest |
 | `LCM_LARGE_OUTPUT_ACTIVE_REPLAY_STUB_AGED_THRESHOLD_TOKENS` | `2000` | Aged tier: at a compaction, a tool result outside the fresh tail is stubbed from this many tokens (`0` = the first-sight threshold; never above it) |
-| `LCM_STUB_FIRST_EXIT_TARGET_RATIO` | `0` | Lowers the stub-first exit's target (#671) to min(built-in, int(ratio x threshold)); `0` keeps the built-in min(threshold - `LCM_LEAF_CHUNK_TOKENS`, 0.95 x threshold); `>= 0` and `<= 1`, else the built-in target with a config warning |
-| `LCM_DEPTH_TARGET_RATIO` | `0` | Whole-prompt target as a share of the model window for automatic threshold sweeps. Env only, off at `0`, and active only below the compaction trigger. While active (with the foreground settings at their defaults), it also enables a bounded catch-up: once the pass has stored progress, it may keep admitting summary calls up to about 210 s from `compress()` entry, minus the finalization reserve (at least 20 s); an enabled Hermes idle limit caps that window, and turns catch-up off when it leaves less than the 120 s hard bound; forced, overflow and recovery passes are not lengthened. Known issue with a target set: a pass can make more leaf calls, so each pass has more chances to meet [#2869](https://github.com/electricsheephq/lcm-x/issues/2869) (see the v0.31.0 release notes). |
-| `LCM_LARGE_OUTPUT_TRANSCRIPT_GC_ENABLED` | `false` | Removed in v0.30.0; parsed and ignored (#1246). Setting it true logs one warning per process; summarized tool rows are no longer rewritten |
-| `LCM_CRITICAL_BUDGET_PRESSURE_RATIO` | `0.0` | Disabled at `0.0`; when set, permits critical-pressure bypasses for bounded deferred catch-up only |
-| `LCM_SURVIVAL_FIT` | `true` | When compaction cannot bring the returned list under the model window (a publication failure, a sweep deadline, a lock), drop the oldest whole user turns from live context until it fits; an oversized newest turn gets a bounded projection. After the provider has rejected a request, finished tool steps of the newest turn can leave it too, oldest first. They also leave from the second compaction of one turn on that stored no summary while the request is over the threshold, because Hermes allows a turn three compactions and can close the chat after that (#3448). Nothing is deleted: the rows stay stored and reachable with `lcm_grep` / `lcm_load_session`. Logs `LCM survival fit applied`, warns the user once, and `/lcm doctor` reports `survival_fit` |
-| `LCM_SURVIVAL_FIT_NOTICE` | `chat` | Where the one-time warning about a survival fit goes. `chat` posts it into the conversation; `log` leaves it out of the chat, also in unattended runs. Either way every shortening fit is logged (`LCM survival fit applied`) and counted by `/lcm doctor`. An unsupported value warns and uses `chat` |
+| `LCM_DEPTH_TARGET_RATIO` | `0.60` | Whole-prompt target as a share of the model window for automatic threshold sweeps. Defaults to `0` with either preparation switch off. Env only, off at `0`, and active only below the compaction trigger. With the defaults and a trigger above 24,000 tokens, if fixed instructions and tools leave less than 64,000 tokens below the trigger, the between-turn rule aims to free half that space. If the measured overhead exceeds half the window and leaves less than 12,000 tokens below the trigger, a second request must confirm it first. It leaves running tool turns and exchanges over the tail cap unchanged. Keeping the last exchange can leave less space free. Otherwise the default target applies when preparation has helped this chat. While a pass has summarized only messages already out of view, bounded catch-up stays open until a summary covers visible messages (#4026). Otherwise, with the foreground settings at their defaults, an active target enables bounded catch-up: once the pass has stored progress, it may keep admitting summary calls up to about 210 s from `compress()` entry, minus the finalization reserve (at least 20 s); an enabled Hermes idle limit caps that window, and turns catch-up off when it leaves less than the 120 s hard bound; forced, overflow and recovery passes are not lengthened. Known issue with catch-up: a pass can make more leaf calls, so each pass has more chances to meet [#2869](https://github.com/electricsheephq/lcm-x/issues/2869) (see the v0.31.0 release notes). |
+| `LCM_SURVIVAL_FIT` | `true` | When compaction cannot bring the returned list under the model window (a publication failure, a sweep deadline, a lock), drop the oldest whole user turns from live context until it fits; an oversized newest turn gets a bounded projection. After the provider has rejected a request, finished tool steps of the newest turn can leave it too, oldest first. They also leave from the second compaction of one turn on that stored no summary while the request is over the threshold, because Hermes allows a turn three compactions and can close the chat after that (#3448). Nothing is deleted: the rows stay stored and reachable with `lcm_grep` / `lcm_load_session`. Logs `LCM survival fit applied`, warns the user once until summaries cover the messages that left, and `/lcm doctor` reports `survival_fit` |
+| `LCM_SURVIVAL_FIT_NOTICE` | `chat` | Where the warning about messages that a survival fit took out of the prompt goes. `chat` posts it into the conversation; `log` leaves it out of the chat, also in unattended runs. Either way every shortening fit is logged (`LCM survival fit applied`) and counted by `/lcm doctor`. An unsupported value warns and uses `chat` |
 | `LCM_SURVIVAL_RESERVE` | `0.15` | Share of the model window the survival fit keeps free for the response and host overhead (the fit target is window x (1 - reserve), minus the observed host overhead) |
-| `LCM_HOST_MESSAGE_UID` | `shadow` | `shadow`: on a host that sends `message_uid`, records the row each uid was bound to in the droppable `host_uid_bindings` table and counts agreement with the existing identity matching. It writes bindings and never skips a row on a uid alone. Right before messages are stored, one whose uid is already bound to a stored row that says literally the same (the forms the host itself makes of a text count as the same: its task list joined behind a message, its own rewrite of a prompt, and a large output that LCM-X or Hermes keeps in a file) is left out, a tool call and its results only together (#1674). LCM-X's own summary block, when it comes back as a user message under the id LCM-X gave it, is left out too. Neither applies while `LCM_IGNORE_MESSAGE_PATTERNS` is set, or while the store still holds replies to messages it ignored. The bindings are also read as evidence: store-complete copy exclusion (#1124), the NULL-stamp audit proof (#1403), the tail-rewind veto for a bound stored row, and tool-segment replay binding. In every mode, an incoming `message_uid` on a row vetoes the stamp-tail rewind. `/lcm doctor` reports `host_uid_*` counts. `off`: no capture, no table writes, no counts and no log line. Under `shadow` and `on`, canonical uid evidence can also exclude a proven hidden re-ingest copy of an assistant message from leaf summary input (the row stays stored and searchable); `off` disables that. `on` is opt-in in this release. It adds byte-proven UID replay recognition, maps live rows to their bound store rows first, removes node-covered live rows when a leaf publishes, excludes UID-proven copies from summariser input, and bounds the cold cursor search. With `on`, a tool result that comes back under the same message id with text equal to Hermes' saved form of the stored image result is kept once. When you edit an earlier message in Hermes' terminal interface, Hermes can give a new tool result the id of an older one. If the new result has exactly the same text, LCM-X keeps it once, as Hermes does. This match applies only to tool results. If Hermes sends back a user message with pictures and changed content under the same id, LCM-X stores it again, as before. Both modes record count-only alias UID-conflict diagnostics. `off` performs no UID/binding reads on this diagnostic path. One read is not gated: bindings stored by an earlier `shadow` run are still read as occurrence proof for NULL-stamp audit copies (#1403) after a switch to `off`. Unknown values behave as `shadow` and log one warning. Bindings are deleted with their messages, and lineage keys are namespaced by Hermes home, so one database shared by several homes keeps them apart |
+| `LCM_HOST_MESSAGE_UID` | `shadow` | `shadow`: on a host that sends `message_uid`, records the row each uid was bound to in the droppable `host_uid_bindings` table and counts agreement with the existing identity matching. It writes bindings and never skips a row on a uid alone. Right before messages are stored, one whose uid is already bound to a stored row that says literally the same (the forms the host itself makes of a text count as the same: its task list joined behind a message, its own rewrite of a prompt, and a large output that LCM-X or Hermes keeps in a file) is left out, a tool call and its results only together (#1674). LCM-X's own summary block, when it comes back as a user message under the id LCM-X gave it, is left out too. Neither applies while `LCM_IGNORE_MESSAGE_PATTERNS` is set, or while the store still holds replies to messages it ignored. The bindings are also read as evidence: store-complete copy exclusion (#1124), the NULL-stamp audit proof (#1403), the tail-rewind veto for a bound stored row, tool-segment replay binding, matching a saved picture or voice message joined to a summary after an emergency cut (#4013), and telling a reused tool call id apart after `/undo` (#3965; chats above the presence-window limits keep the previous behavior). With `off`, if the cut skipped an uncovered turn, LCM-X stores the joined message again as before. In every mode, an incoming `message_uid` on a row vetoes the stamp-tail rewind. `/lcm doctor` reports `host_uid_*` counts. `off`: no capture, no table writes, no counts and no log line. Under `shadow` and `on`, canonical uid evidence can also exclude a proven hidden re-ingest copy of an assistant message from leaf summary input (the row stays stored and searchable); `off` disables that. `on` is opt-in in this release. It adds byte-proven UID replay recognition, maps live rows to their bound store rows first, removes node-covered live rows when a leaf publishes, excludes UID-proven copies from summariser input, and bounds the cold cursor search. With `on`, a tool result that comes back under the same message id with text equal to Hermes' saved form of the stored image result is kept once. When you edit an earlier message in Hermes' terminal interface, Hermes can give a new tool result the id of an older one. If the new result has exactly the same text, LCM-X keeps it once, as Hermes does. This match applies only to tool results. If Hermes sends back a user message with pictures and changed content under the same id, LCM-X stores it again, as before. Both modes record count-only alias UID-conflict diagnostics. `off` performs no UID/binding reads on this diagnostic path. One read is not gated: bindings stored by an earlier `shadow` run are still read as occurrence proof for NULL-stamp audit copies (#1403) after a switch to `off`. Unknown values behave as `shadow` and log one warning. Bindings are deleted with their messages, and lineage keys are namespaced by Hermes home, so one database shared by several homes keeps them apart |
 | `LCM_SUMMARY_MODEL` | auxiliary | Override summarization model |
 | `LCM_INGEST_LEDGER` | `shadow` | Foreground ingest records bindings, stamp observations and view vectors inside its transaction. On a cold or reconciled start, `shadow` also uses the ledger's occurrence-proven prefix as a cursor candidate. It can only move the cursor forward past rows proven stored or skipped by `LCM_IGNORE_MESSAGE_PATTERNS`, so it can change which incoming rows are stored. Ordinary isolated ledger failures fail open; busy errors still retry the ingest, and a lost owner transaction or savepoint error still rolls it back. `off` disables setup, ledger writes and the candidate, and restores the legacy cursor choice; unknown values mean `shadow` with one warning per process. Tail drain, delegated children and compaction do not write the ledger at P1b-2b. |
 | `LCM_SUMMARY_FALLBACK_MODELS` | empty | Comma-separated summarization models tried after `LCM_SUMMARY_MODEL` or the auxiliary task default fails |
@@ -733,79 +758,88 @@ Useful environment variables:
 | `LCM_EXPANSION_MODEL` | summary model / auxiliary | Override `lcm_expand_query` synthesis model |
 | `LCM_EXPANSION_CONTEXT_TOKENS` | `32000` | Context budget used by the auxiliary LLM for `lcm_expand_query` |
 | `LCM_SUMMARY_TIMEOUT_MS` | `120000` | Timeout for one summarization call (inherits `auxiliary.compression.timeout` when that is set); the foreground time budget can cut a call shorter. While neither is set, a day rollup gets 300 seconds a call and a week or month rollup 600. For this, exactly 120 in the Hermes profile counts as not set, because older Hermes versions saved their default there. |
-| `LCM_SUMMARY_PROMPT_VERSION` | `1` | Selects version `1`, `2`, `3`, `4`, or `5`. Unsupported values fall back to `1` with a config warning. See [Summary prompt version](#summary-prompt-version). |
-| `LCM_SUMMARY_INPUT_STAMPS` | `false` | Add message IDs and times to leaf summary input and the current date and time to leaf and merge prompt policy. A tilde marks save times. Environment only. LCM-X ignores YAML entries for this setting and reports a warning in `/lcm status`. |
+| `LCM_SUMMARY_PROMPT_VERSION` | `4` | Selects version `1`, `2`, `3`, `4`, or `5`. Unsupported values fall back to `4` with a config warning. See [Summary prompt version](#summary-prompt-version). |
+| `LCM_SUMMARY_INPUT_STAMPS` | `true` for prompt 4 only | Add message IDs and times to leaf summary input and the current date and time to the leaf prompt. A tilde marks an estimate. Environment only. LCM-X ignores YAML entries for this setting and reports a warning in `/lcm status`. |
 | `LCM_SUMMARY_SENDER_PLATFORMS` | `telegram,discord,whatsapp,whatsapp_cloud,slack,signal,mattermost,matrix,sms,dingtalk,feishu,wecom,weixin,bluebubbles,qqbot,yuanbao,desktop,local` | Version `5` sender allowlist with stamps. Empty or invalid values warn and keep the default. Including `*` allows every platform. |
-| `LCM_SUMMARY_COVERAGE_LINE` | `false` | Prefix newly published leaf and condensed summaries with time and ID ranges computed from their stored source messages. Environment only. LCM-X ignores YAML entries for this setting and reports a warning in `/lcm status`. |
-| `LCM_SUMMARY_COVERAGE_LINE_LEGACY` | `false` | Show a `Covers:` line in the assembled prompt for summaries that lack one, using their stored source messages. Environment only. LCM-X ignores YAML entries for this setting and reports a warning in `/lcm status`. |
-| `LCM_SUMMARY_CITATION_DATES` | `false` | In a new summary that covers more than one local day, write the day beside a cited message number where the line shows no date. Needs `LCM_SUMMARY_COVERAGE_LINE=true`, `LCM_SUMMARY_INPUT_STAMPS=true` and prompt version `4` or `5`. Environment only. LCM-X ignores YAML entries for this setting and reports a warning in `/lcm status`. |
-| `LCM_SUMMARY_TIME_ZONE` | `UTC` | IANA display time zone for stamps, the prompt date and coverage lines. Unknown or unavailable zones fall back to UTC with a config warning. Environment only. LCM-X ignores YAML entries for this setting and reports a warning in `/lcm status`. It is also the first source of a new store's own time zone, and with `LCM_LOCAL_DAYS=true` it sets the days of any store; a change of days rebuilds the rollups. See [Local days](#local-days). |
-| `LCM_TEMPORAL_ROLLUPS_ENABLED` | `true` | Enable derived day/week/month summary rollups and their maintenance hooks |
+| `LCM_SUMMARY_TIME_ZONE` | `UTC` | New summaries follow the store’s days. This IANA setting supplies the clock where no store zone is recorded, otherwise UTC if unset. Unknown or unavailable zones fall back to UTC with a config warning. Environment only. LCM-X ignores YAML entries for this setting and reports a warning in `/lcm status`. It is also the first source of a new store's own time zone, and with `LCM_LOCAL_DAYS=true` it sets the days of any store; a change of days rebuilds the rollups. See [Local days](#local-days). |
+| `LCM_TEMPORAL_ROLLUPS_ENABLED` | `true` | Build day, week and month summaries after compactions and in other background passes, as with the previous defaults. |
 | `LCM_ROLLUP_PAGED_READ_ENABLED` | `true` | Enables paged reads in day, week and month rollup builds. Pages hold 4,096 rows, plus one where needed to detect another page or overflow. The build fails above 65,536 scope or aggregate sources, lineage roots, nodes or edges. Set to `false` to use the 4,096-row work limit. Command inspection, recent retrieval and the maintenance existence check still read a rollup's sources in one statement. |
 | `LCM_ROLLUP_DAILY_TARGET_TOKENS` | `5000` | Target size for daily rollup summarization; for a day built the older way, the prompt names at most half of the day's input (#3778) |
 | `LCM_ROLLUP_DAILY_MAX_TOKENS` | `15000` | Hard token ceiling for a daily rollup |
 | `LCM_ROLLUP_AGGREGATE_MAX_TOKENS` | `20000` | Hard token ceiling for weekly and monthly rollups; for a week or month built the older way, the prompt names at most half of the period's input (#3778) |
 | `LCM_ROLLUP_BUILDS_PER_PASS` | `2` | Maximum rollups built by one automatic pass or `/lcm rollups rebuild` command |
-| `LCM_ROLLUP_BUILDS_PER_TURN` | `0` | A positive value enables turn-end requests and sets the session's build-start allowance. Zero and negative values keep the default behavior. |
-| `LCM_ROLLUP_FROM_FIRST_LEVEL` | by store | Unset or invalid: on for a store whose rollup tables this release made, off for every store that already had them. `true` or `false` wins on every store. See [Which stores build from first-level summaries](#first-level-stores). When on, build day rollups from dated first-level summaries, weeks from ready days, and months from ready whole weeks and edge days. Existing rows stay readable. To replace older rows for a month, rebuild its content days first, its whole weeks second, and the month last. Each `/lcm rollups rebuild` command takes one date, in the days of the store. |
-| `LCM_LOCAL_DAYS` | by store | Unset or invalid: a store that Hermes opens empty and with rollups on counts in its own time zone, every other store in UTC days. `true`: the days of `LCM_SUMMARY_TIME_ZONE` on every store. `false`: UTC days on every store. See [Local days](#local-days). |
+| `LCM_ROLLUP_BUILDS_PER_TURN` | `0` | Limit on how many rollups could build after each completed turn. Removed in v0.36.0. LCM-X still reads and ignores it. |
+| `LCM_ROLLUP_FROM_FIRST_LEVEL` | by store | Unset or invalid: on for a store whose rollup tables this release made or that [moved to its own days](#existing-stores), off for other stores. `true` or `false` wins on every store. See [Which stores build from first-level summaries](#first-level-stores). When on, build day rollups from dated first-level summaries, weeks from ready days, and months from ready whole weeks and edge days. Existing rows stay readable. To replace older rows for a month, rebuild its content days first, its whole weeks second, and the month last. Each `/lcm rollups rebuild` command takes one date, in the days of the store. |
+| `LCM_LOCAL_DAYS` | by store | Unset or invalid: with rollups on, the store counts in its own time zone. Existing stores [move once](#existing-stores) if both day settings are unset. `true`: the days of `LCM_SUMMARY_TIME_ZONE` on every store. `false`: UTC days on every store. See [Local days](#local-days). |
+| `LCM_RECENT_OTHER_CHATS` | `true` | `lcm_recent` also brings the text of the other local chats at the computer, and of the earlier sessions of the same conversation elsewhere. `false`: nothing is added, it reads the running chat with its last finished session only. See [whose chats count](retrieval-tools.md#other-chats). |
 | `LCM_COVER_NOTES_ENABLED` | `false` | If hidden stored messages exceed the threshold (80,000 tokens at defaults), write cover notes so compaction can reach the visible chat sooner. A note records the date range and message count. Each pass writes up to eight notes. |
-| `LCM_ROLLUP_LOOKBACK_DAYS` | `90` | With per-turn builds on, bounds how far back automatic catch-up looks, measured from today's date in the store's days. Zero or negative removes the limit. |
+| `LCM_ROLLUP_LOOKBACK_DAYS` | `90` | Limit on how far back those post-turn passes searched for closed days. Removed in v0.36.0. LCM-X still reads and ignores it. |
 | `LCM_EXPANSION_TIMEOUT_MS` | `120000` | Timeout for one `lcm_expand_query` synthesis call |
 | `LCM_DATABASE_PATH` | auto | SQLite database path. Empty config resolves to `HERMES_HOME/lcm.db`; plugin installs or operators may set this env var to another profile-scoped path such as `${HOME}/.hermes/hermes-lcm.db`. |
 | `LCM_ALLOW_SHARED_DATABASE` | false | Allow a profile to deliberately open a database outside its own default path, even if the store has another profile's stamp. |
 | `LCM_SQLITE_MMAP_SIZE` | `268435456` | SQLite mapped-read size in bytes; `0` disables mapping. Invalid or negative values fall back with one WARNING per process. |
-| `LCM_FTS_INTEGRITY_CHECK_INTERVAL_HOURS` | `24` | Minimum hours between startup FTS5 deep integrity-checks (O(index size)). `0` checks every startup (previous behavior); a negative value never checks on startup. Structural checks always run regardless. |
+| `LCM_FTS_INTEGRITY_CHECK_INTERVAL_HOURS` | `24` | Hours after which an FTS5 deep integrity-check (O(index size)) is due when the store is opened. `0`: due at every opening; a negative value: never. A due check waits for a minute without a write and gives way to every write of its own Hermes process. Structural checks always run at the opening. |
 | `LCM_ENABLE_SLASH_COMMAND` | unset | Unset: `/lcm status`, `map`, `doctor` and `help` answer, in chat apps in a short form. `1` unlocks every `/lcm` command and the full answers for everybody who may type commands; `0` takes `/lcm` away |
 | `LCM_SENDER_CAPTURE` | `true` | Profile-aware, non-field toggle; `0` disables pending sender associations. Nullable columns remain; no historical backfill. Stores an unverified gateway session principal without changing stored or delivered text |
 | `LCM_EMBEDDINGS_ENABLED` | unset (local on) | Unset turns on local `fastembed` semantic recall; model warmup and index catch-up run in the background. `false` opts out without loading or downloading a model. Non-local providers need an explicit `true` |
-| `LCM_RERANK_WINDOW_LIMIT` | `0` | Optional positive cap on the `lcm_recall` rerank delivery window; `0` keeps the historical window unchanged, while a bound can stabilize the delivery set at `k ≤ limit` |
-| `LCM_RERANK_MARGIN` | `0.0` | Optional positive relevance-gap gate that holds the incoming rank-1 `lcm_recall` candidate unless the rerank challenger clears the margin |
+| `LCM_RERANK_WINDOW_LIMIT` | `0` | Removed in v0.36.0; still read, without effect, with one log line at start. The rerank step sees the first `limit` x 4 candidates, 50 at most. |
+| `LCM_RERANK_MARGIN` | `0.0` | Removed in v0.36.0; still read, without effect, with one log line at start. The order of the reranker is used as it is. |
 | `LCM_EMBEDDING_PROVIDER` | empty (`fastembed`) | Embedding provider: `voyage`, `ollama`, `fastembed`, or `openai-compatible` (`openai`/`siliconflow` aliases resolve to that provider identity) |
 | `LCM_EMBEDDING_MODEL` | empty | Provider model identifier. Configured cloud providers register it on session bind by default |
 | `LCM_EMBEDDING_BASE_URL` | empty | Required API root for `openai-compatible`; `/embeddings` is appended after trailing-slash normalization |
 | `LCM_EMBEDDING_API_KEY_ENV` | `LCM_EMBEDDING_API_KEY` | Name of the environment variable holding the OpenAI-compatible endpoint key; store the value in an operator secret manager, never in config/docs |
 | `LCM_EMBEDDING_STORAGE_DTYPE` | `float32` | Vector storage dtype for newly-registered embedding profiles: `float32` (byte-identical legacy path) or `int8` (per-vector quantization plus a sign-bit prescreen, a distinct profile identity). See [Vector storage scale options (v3)](#vector-storage-scale-options-v3) |
 | `LCM_EMBEDDING_STORE_DIM` | `0` | Optional Matryoshka truncation dimension for newly-registered profiles (`0` = full profile dim); truncated vectors are renormalized and are also a distinct profile identity |
-| `LCM_EMBEDDING_BINARY_PRESCREEN` | `false` | Write the sign-bit prescreen for float32 identities too (int8 identities always write it), unlocking the full-corpus two-stage KNN; flipping it on an already-populated identity mints a new, distinct identity rather than mutating the existing one |
+| `LCM_EMBEDDING_BINARY_PRESCREEN` | `false` | Removed in v0.36.0; still read, without effect, with one log line at start. An index that was built with it stays in use as it is. For a small, fast index use `LCM_EMBEDDING_STORAGE_DTYPE=int8`. |
 | `LCM_KNN_PRESCREEN_MULTIPLIER` | `4` | Stage-1 prescreen breadth for two-stage KNN: `M = multiplier × k` lowest-Hamming-distance survivors are exact-rescored |
 | `LCM_RERANK_ENABLED` | `false` | Let `lcm_recall` ask Voyage to rerank its bounded fused candidate window. Ordinary rerank failures preserve the incoming RRF order. When the embedding privacy residual detector refuses a candidate snippet, no rerank request is sent to Voyage (query embedding may already have run). The rerank stage keeps the incoming order and reports `provenance.rerank` as `skipped: privacy-withheld candidate (N of M)` (N refused snippets in a window of M); any other embedding privacy-policy error (a refused query, a policy revision mismatch, a dispatch-time check) fails the `lcm_recall` call instead. `lcm_grep` is unaffected. `LCM_EMBEDDING_PRIVACY_ENABLED` also governs the query and the candidate snippets that optional cloud rerank (`LCM_RERANK_ENABLED=true`, Voyage only, off by default) sends to Voyage. The privacy transform is off by default, so they are sent unfiltered unless it is `true`. |
 | `LCM_RERANK_MODEL` | `rerank-2.5-lite` | Voyage reranker model used by `lcm_recall`; set `rerank-2.5` for the quality-oriented model |
-| `LCM_RECALL_EXACT_RERUN_ENABLED` | `false` | Lets the recall tool retry full-text search for identifier and quoted queries whose full-text time share expired, even when semantic search returned hits. The optional rerun uses at most half the time left in the request (`recall_query_timeout_s`, default 8 s). Per-turn proactive recall and the pre-answer evidence hook skip this optional rerun. Example: `LCM_RECALL_EXACT_RERUN_ENABLED=false`. |
-| `LCM_RECALL_DELIVERY_ORDER` | `score` | Config field `recall_delivery_order`; `time` delivers the same selected hits oldest to newest by host observation time, then untimed hits and summaries in score order. Ties keep score order. Applies only to model-called hits delivery; session delivery and internal recall keep their existing order. Unknown values warn and use `score`. |
-| `LCM_RECALL_HIDE_COPIES` | `off` | Config field `recall_hide_copies`. Set `all` to group marked copies after fusion in agent-called `lcm_recall` with default delivery. Use `/lcm doctor dedupe mark` to populate markers. Grouping does not refill an arm's candidate slots. Unknown values use `off`. See [retrieval tools](retrieval-tools.md#grouping-marked-copies). |
-| `LCM_RECALL_GUIDANCE` | `v1` | `recall_guidance` (YAML `lcm.recall_guidance`; environment wins). `look` keeps the tool descriptions of `v1` and adds one paragraph to LCM-X's section of the system prompt that says when to search the store; see [when to look something up](retrieval-tools.md#when-to-look-something-up). `v2` adds guidance for questions spanning sessions and advertises `lcm_load_session` anchor parameters. With `detail="answer_ready"`, hits delivery reports `provenance.answer_ready.sessions_delivered` and `sessions_in_pool` (distinct sessions in the ranked pool plus delivered later-statement children). When fewer sessions were delivered than are in the pool, call again with `exclude_session_ids` set to the sessions already read. When a hit carries a `session_hint`, use it to read around that hit. Session delivery omits the hits-only provenance instruction. Values are stripped and lowercased; other values use `v1`. Internal recall is unchanged. See [retrieval tools](retrieval-tools.md). |
-| `LCM_RECALL_MIN_SESSIONS` | `0` | Int `recall_min_sessions` (YAML `lcm.recall_min_sessions`; environment wins), clamped 0..10. Opt-in session breadth for model-called recall; per-call `min_sessions` overrides it in either guidance mode. See [retrieval tools](retrieval-tools.md). |
-| `LCM_RECALL_SESSION_HINTS` | `false` | Bool `recall_session_hints` (YAML `lcm.recall_session_hints`; environment wins). Adds a callable `session_hint` to answer-ready hits and summary leads, using the anchor row's own session ID so it survives summary rollover. Independent of guidance version; internal recall is unchanged. See [retrieval tools](retrieval-tools.md). |
-| `LCM_RECALL_SUMMARY_EVENT_TIME` | `false` | Config field `recall_summary_event_time` (also `lcm.recall_summary_event_time` in config.yaml; the environment wins). `true` gives model-called `lcm_recall` summary hits and session-delivery summary leads `event_time_start`/`event_time_end`: the earliest and latest host `observed_at` over all their source messages, never LCM's write time, omitted when no source has one. A late or failed read omits them for every summary and sets `provenance.summary_event_time_unavailable` (`deadline` or `read_error`). Internal recall keeps its existing output. |
-| `LCM_EVENT_TIME_DATES` | `true` | Config field `event_time_dates`. On: the raw-message date filters of `lcm_grep`, `lcm_recall` and `lcm_load_session`, and `lcm_recent`'s by-day event-time checks (the empty-day check, and the replay check on days that already have content), use a message's host time when it is on or after January 1, 2000 UTC and at most five minutes after storage, else its stored time; before verifying an empty day, `lcm_recent` also checks the family's recorded predecessor sessions; in this check a row's host time counts only if its conversation ID is the current one or blank. `false` returns all of these to stored time, and by-day coverage checks only the current conversation family. With the switch off, the opt-in summary event-time display (`LCM_RECALL_SUMMARY_EVENT_TIME`) still shows event times read from host observed times, while a time-bounded search uses stored time. So a summary can show a day that a search bounded to that day does not return. |
-| `LCM_RECALL_ADJACENT_REPLY` | `false` | Bool config field `recall_adjacent_reply` (also `lcm.recall_adjacent_reply` in YAML; environment overrides YAML). In hits delivery, place the next stored same-session, same-conversation reply from the other role (user ↔ assistant, not older than its source) after the rank-1 raw message and any question among the top three. At most three single-row reads, under the recall deadline; tool/empty/subagent replies are skipped without walking further. Keeps the candidate pool and hit limit; existing citation, session-density and character caps still apply. Session delivery and internal recall skip it. Not a tool argument. |
-| `LCM_RECALL_SNIPPET_WINDOW_HITS` | `0` | `recall_snippet_window_hits` (env `LCM_RECALL_SNIPPET_WINDOW_HITS`, YAML `lcm.recall_snippet_window_hits`) is off by default (`0`). Set N (clamped to 25) to give the first N selected message-excerpt hits in `detail="snippets"`, from chunk (vector) or keyword search, windows of up to 2,400 characters centred on the matched chunk, else the keyword match, else the query match; shorter messages come back whole. Each window carries `snippet_window` offsets, lengths and truncation metadata. Summary hits, adjacent replies and hits without hydrated content keep their existing snippets. Ranking and selection are unchanged. Larger snippets can mean fewer hits fit under `response_char_cap`; the response then sets `response_cap_truncated: true`. A skipped window read keeps the original snippets and reports `snippet_window_skipped` (`deadline` or `read_error`). Proactive recall ignores this setting. `answer_ready` and `delivery_unit="session"` are unchanged. Invalid values (including bools and negatives) warn and use `0`; environment overrides YAML. |
-| `LCM_RECALL_LATER_STATEMENTS` | `0` | Integer `recall_later_statements` (YAML `lcm.recall_later_statements`; environment overrides YAML), clamped to 5; invalid/negative values warn and use 0. After final selection, place one later lexical match after each of the first N eligible message hits (chronological with time ordering), within scope and deadline, never after the call’s wall clock. Children need an exact ref unseen by the caller in delta mode and a citable ref in reference-strict mode. They bypass the per-session limit; a full window loses its last plain hit to the undelivered tail, never a linked source, another child, or the FTS-anchored hit. Children hydrate around their own match with their own allowance; expanded counts can exceed the expanded-hit limit. `response_char_cap` still applies. Read-only; source/child store-ID links and requested/searched/found/delivered/displaced/ms provenance, plus deadline/read errors. Internal recall and session delivery skip it. Default output and schemas stay unchanged. See [retrieval tools](retrieval-tools.md). |
-| `LCM_RECALL_EXTRA_ENTRIES` | `0` | `recall_extra_entries` (env `LCM_RECALL_EXTRA_ENTRIES`, YAML `lcm.recall_extra_entries`; environment overrides YAML) is off by default (`0`). The value is a cap (clamped to 25); a call appends at most min(cap, floor(L/2)) extras from ranks L+1.. in snippets-only hits delivery, where L is the call's delivered limit (`limit` clamped to 25): at cap 25, L=20 → 10 extras and L=25 → 12. Extras are not counted in `total_results`; the candidate pool and rerank window are still sized from L. Each extra has exactly `kind`, `store_id`, `session_id`, `event_time`, `window` (up to 300 characters centred like snippet windows), and `extra=true`; `event_time` is the row's own host time, or null for summaries, missing rows and rows whose time was carried from a neighbour; summaries and missing rows use their own snippet. Duplicates of full hits (including `duplicate_store_ids`) or earlier extras are skipped without refill. Full hits and existing envelope fields stay unchanged; extras are dropped from the end to fit the response cap. A skipped read reports `extra_entries_skipped` (`deadline` or `read_error`). Response-cap truncation of full hits or exhausted ranking gives no extras or reason flag. Internal recall, `answer_ready` and session delivery ignore it. Invalid values warn and use `0`. |
+| `LCM_RECALL_EXACT_RERUN_ENABLED` | `false` | Removed in v0.36.0; still read, without effect, with one log line at start. A full-text search cut short is still repeated when the search by meaning found nothing, and `incomplete` says when one was cut. |
+| `LCM_RECALL_DELIVERY_UNIT` | `hits` | Removed in v0.36.0; still read, without effect, with one log line at start. `lcm_load_session` with `after_store_id` reads on in that chat from any message. |
+| `LCM_RECALL_DELIVERY_ORDER` | `score` | Removed in v0.36.0; still read, without effect, with one log line at start. Hits come best first, and each says with `event_time` or `stored` how old it is. |
+| `LCM_RECALL_HIDE_COPIES` | `off` | Removed in v0.36.0; still read, without effect, with one log line at start. Replayed copies with the same host time are still grouped, as before. |
+| `LCM_RECALL_GUIDANCE` | `v1` | Removed in v0.36.0; still read, without effect, with one log line at start if it says anything but `v1`. What `v1` did is what everybody gets. |
+| `LCM_RECALL_MIN_SESSIONS` | `0` | Removed in v0.36.0; still read, without effect, with one log line at start. |
+| `LCM_RECALL_SESSION_HINTS` | `false` | Removed in v0.36.0; still read, without effect, with one log line at start. `expand_hint` opens a hit, and `lcm_load_session` with `after_store_id` reads on from it. |
+| `LCM_RECALL_SUMMARY_EVENT_TIME` | `true` | Config field `recall_summary_event_time` (under `lcm:` in config.yaml, with the environment taking precedence). `true` gives model-called `lcm_recall` summary hits `event_time_start`/`event_time_end`: the earliest and latest host `observed_at` over all their source messages, never LCM's write time, omitted when no source has one. A late or failed read omits them for every summary and sets `provenance.summary_event_time_unavailable` (`deadline` or `read_error`). Internal recall keeps its existing output. |
+| `LCM_EVENT_TIME_DATES` | `true` | Config field `event_time_dates`. On: the raw-message date filters of `lcm_grep`, `lcm_recall` and `lcm_load_session`, and `lcm_recent`'s by-day event-time checks (which day a message counts for, and the empty-day check), use a message's host time when it is on or after January 1, 2000 UTC and at most five minutes after storage, else its stored time; for its day, `lcm_recent` also asks that the message was stored at least five minutes after that day had ended ([the rule](retrieval-tools.md)); before verifying an empty day, `lcm_recent` also checks the family's recorded predecessor sessions; in this check a row's host time counts only if its conversation ID is the current one or blank. `false` returns all of these to stored time, and by-day coverage checks only the current conversation family. With the switch off, the summary event-time display (`LCM_RECALL_SUMMARY_EVENT_TIME`) still shows event times read from host observed times, while a time-bounded search uses stored time. So a summary can show a day that a search bounded to that day does not return. |
+| `LCM_RECALL_ADJACENT_REPLY` | `false` | Removed in v0.36.0; still read, without effect, with one log line at start. `lcm_load_session` with `after_store_id` reads what came after a message. |
+| `LCM_RECALL_SNIPPET_WINDOW_HITS` | `0` | Removed in v0.36.0; still read, without effect, with one log line at start. `lcm_expand` with the `store_id` of a hit reads the whole message. |
+| `LCM_RECALL_LATER_STATEMENTS` | `0` | Removed in v0.36.0; still read, without effect, with one log line at start. Both statements stay findable; `event_time` and `stored` say which one is newer. |
+| `LCM_RECALL_EXTRA_ENTRIES` | `0` | Removed in v0.36.0; still read, without effect, with one log line at start. A call can ask for up to 25 hits with `limit`. |
 | `LCM_RECALL_FTS_ANCHOR` | `true` | With two or more `lcm_recall` arms, keep the full-text arm's best match in the ranked window when fusion pushed it out (at most one session displaced; the hit keeps its own score). Reported under `provenance.fts_anchor` (`fired`, `position`, `delivered`). Embeddings-off output is unchanged; an `fts` weight of `0` turns it off; `false` restores the previous order. Managed (evaOS fleet) profiles can set it only after a provisioning release adds it to the environment allowlist. See [retrieval tools](retrieval-tools.md#fts-anchor-slot-lcm_recall_fts_anchor) |
 | `LCM_EMBEDDING_BACKFILL_BATCH_SIZE` | `32` | Documents claimed per backfill batch (`/lcm embed backfill` and state/chunk backfill). Non-positive or non-integer values fall back to the default. The effective value also clamps to the provider request-item ceiling — the lower of `LCM_EMBEDDING_MAX_BATCH_ITEMS` (normalized like the provider: non-positive means 1) and 1000 — so the dry-run estimate always matches real request splits |
 | `LCM_EMBEDDING_REQUEST_FILL` | `0` | Share of Voyage's request limits (0 to 1) to target with whole messages in a manual chunk backfill. At 0, use default batches. If a filled request is rate-limited, use default batches for its unpublished documents and the remaining selection |
 | `LCM_EMBEDDING_AUTO_CATCHUP_ENABLED` | `true` | Register missing or changed cloud profiles and catch up in bounded background passes; with FastEmbed and its model loaded, a turn that stored new messages also starts a background pass for them (at default settings not on machines with two CPUs or fewer); the turn does not wait, so they can be found by meaning a moment later. When catch-up is inactive, registered summary profiles use single-pass maintenance and cloud chunks require manual backfill |
-| `LCM_PROACTIVE_RECALL_ENABLED` | `false` | Opt in to proactive memory injection: at assembly, embed the newest user message and inject one budget-capped "relevant memories" block (needs `LCM_EMBEDDINGS_ENABLED`). Dates use the host's event time, or are marked `stored` when only LCM's write time is known. Default-off keeps assembly byte-identical |
-| `LCM_PROACTIVE_RECALL_MIN_SCORE` | `0.01` | Relevance floor for an injected memory on the RRF/composite scale (a top-of-arm hit is ~0.016). Reranking changes candidate order only and does not replace this score with Voyage's incompatible `0..1` relevance score |
-| `LCM_PROACTIVE_RECALL_BUDGET_TOKENS` | `500` | Hard token budget for the single injected block (1-3 items) |
-| `LCM_PROACTIVE_RECALL_PROVIDER` | empty | Embedding-provider override for the injection query only (e.g. keep a local `fastembed` provider offline even when search uses `voyage`). Empty reuses the main provider. The override provider must have embedded the corpus for its arms to return hits |
 | `LCM_DOCTOR_CLEAN_APPLY_ENABLED` | `false` | Permit destructive `/lcm doctor clean apply` in trusted operator contexts |
 | `LCM_EMPTY_LIFECYCLE_GC_ENABLED` | `true` | Master toggle for automatic pruning of lifecycle rows for sessions that never ingested any messages or summary nodes |
 | `LCM_EMPTY_LIFECYCLE_GC_THRESHOLD` | `200` | Number of lifecycle rows at which the GC pass fires (default 200 so fresh installs skip the work) |
 | `LCM_EMPTY_LIFECYCLE_GC_MAX_AGE_HOURS` | `24` | Automatic GC only deletes empty lifecycle rows at least this old; set `0` only in trusted/test environments that intentionally want immediate empty-row pruning |
 
-`lcm_status` reports a `proactive_recall` block with `injected`, `skipped`, `timeout`, and
-`privacy_policy_errors`. A nonzero `privacy_policy_errors` is a deterministic configuration
-fault, not load shedding: proactive injection is disabled until the embedding-privacy policy
-is fixed, one WARNING is logged per engine instance, and `lcm_recall` raises rather than degrading to
-full-text on the same fault (#370). A stale embedding identity instead returns degraded
-full-text hits and does not increment this counter (#387).
-
 ### Summary prompt version
 
-`LCM_SUMMARY_PROMPT_VERSION` (env only, default `1`) selects the summariser prompts for leaves, condensed nodes and
+If you said “yesterday” on Monday, the summary writer can now tell which Sunday you meant.
+Prompt 4 gives it the message number and time in the store's time zone. A tilde marks a save
+time or a time carried over from an earlier message. The writer can still omit or misread a date.
+`lcm_recall` shows the earliest and latest known message times for a summary in UTC.
+Those times describe the messages. An event they discuss can fall outside that range.
+The writer supplies dates. LCM-X leaves citations and ticket numbers as written.
+
+Times add text to each request to write a summary. The output limit stays the same.
+To restore the previous defaults, set these environment variables and restart the agent.
+
+```dotenv
+LCM_SUMMARY_PROMPT_VERSION=1
+LCM_SUMMARY_INPUT_STAMPS=false
+LCM_RECALL_SUMMARY_EVENT_TIME=false
+```
+
+LCM-X still reads `LCM_SUMMARY_CITATION_DATES`, `LCM_SUMMARY_COVERAGE_LINE` and `LCM_SUMMARY_COVERAGE_LINE_LEGACY`.
+Enabling a retired setting logs one warning per setting at startup and has no effect.
+Stored summaries keep their dates and wording. A range that used to appear only when displaying
+an old summary disappears when the prompt is rebuilt. LCM-X still recognizes that earlier prompt.
+
+`LCM_SUMMARY_PROMPT_VERSION` (env only, default `4`) selects the summariser prompts for leaves, condensed nodes and
 rollups. Version `1` is unchanged: the same prompts and the same output ceiling (2x the summary budget) as before.
 Version `2` is opt-in: level 1 asks for six fixed headings and exact values, the focus directives move from the
 untrusted topical data into the trusted policy (only the topic label stays in the transcript message, tagged
@@ -832,8 +866,8 @@ alone. If the stamped text cannot be coded, the summariser gets the labels witho
 A leaf stored whole has no per-call code.
 
 Versions `4` and `5` warn when `LCM_SUMMARY_INPUT_STAMPS` is off because the summariser is missing the current date.
-A leaf that fits the store-whole token bound only without stamps will need a summary call when stamps are enabled.
-A tilde marks a stored save time when a plausible host time is unavailable. Each provider call marks real leaf
+The text without stamps decides whether an unclipped leaf is small enough to be stored whole without a summary call, with or without a reachable model.
+A tilde marks a save time or a time carried over from an earlier message. Each provider call marks real leaf
 labels with a fresh code. LCM-X also quotes body lines that match a label pattern with `> `, including the first line.
 A merged message shows every source ID joined by `+` and the earliest usable time. If the earliest and latest
 usable times are at least one minute apart, the stamp shows both. Version `5` marks a user label
@@ -843,11 +877,13 @@ precedence. Enter a comma-separated list. Names are lowercased on load. Other ta
 `USER(NO SENDER)`. The tags appear when LCM-X finds sender evidence for the conversation and the call
 includes a tagged user line. A recorded sender identifies the account the host named, and establishing
 who typed the line requires separate evidence.
-Set `LCM_SUMMARY_TIME_ZONE=Asia/Tokyo` to display times in that zone. The default is UTC.
+The writer sees the zone name and current offset. Local times follow daylight saving changes.
+Moving the store to Bangkok changes the clock for new summaries to `+07`.
+The move leaves the dates and offsets in earlier summaries as written.
 
 ### Local days
 
-Hermes tells your agent the date in your time zone. A store that Hermes opens empty counts in the same days:
+Hermes tells your agent the date in your time zone. Your store counts in the same days:
 "yesterday" is your yesterday, and what you said at one in the morning stands under the day it was for you.
 
 **A new store has its own time zone.** When LCM-X opens an empty store with rollups on, it notes one zone in it.
@@ -864,8 +900,7 @@ It takes the first of these that it finds:
 **To change it,** set `timezone` in Hermes' `config.yaml`, for example `timezone: Asia/Bangkok`. If you have set
 `LCM_SUMMARY_TIME_ZONE`, change that instead, because it goes first. Then restart everything of Hermes that runs with
 this profile: the gateway, open terminals and the desktop app. The store takes the new zone when a restarted process
-opens it. A new zone costs about one model call for each day, week and month with content, because the rollups are
-built again.
+opens it. Stores that moved automatically use the [bounded rebuild below](#existing-stores).
 
 A gateway that was started with another `timezone` can hand the old one to the processes it starts, such as cron jobs
 (`HERMES_TIMEZONE`). Each of them then moves the store back, the next start with the new setting moves it forward
@@ -874,19 +909,38 @@ zone that LCM-X only found on the machine never changes the store: a laptop that
 Hermes tells your agent travels with the machine, though. Set `timezone` if both should stay together. For UTC days
 set `LCM_LOCAL_DAYS=false`.
 
-**A store that existed before this release stays as it is** and counts in UTC days; `/lcm rollups` says so in one line.
-So does a store made with rollups off, and one that something else filled before Hermes opened it, such as an import
-script or the Claude Code adapter. Only a store that holds no messages and never had rollups on still counts as new. To
-use your own days in an existing store, set both `LCM_LOCAL_DAYS=true` and `LCM_SUMMARY_TIME_ZONE`, for example to
-`Asia/Bangkok`, in the profile's `.env`, and restart Hermes. The cost is the same.
+<a id="existing-stores"></a>
+
+**Existing stores start using your time zone when LCM-X opens them after the update.** This applies with rollups on
+and both `LCM_LOCAL_DAYS` and `LCM_ROLLUP_FROM_FIRST_LEVEL` unset. Set either to `true` or `false` to keep your choice.
+If you are in UTC, there is no move.
+
+- "Yesterday" means your yesterday from the first question. Until the new texts are ready, `lcm_recent` uses that day's
+  evidence. Late messages follow the same [send-time rules](retrieval-tools.md) as on a new store.
+- The automatic batch covers up to 45 texts across the store, including the newest days across all chats and their
+  weeks and months. That was about 36 day texts in the offline replay. Older weeks and months can tell you less
+  until you ask. The answer says when it is incomplete. Asking for a month requests all its waiting days, including
+  in finished chats the answer reads. The week or month text follows as its days become ready.
+- Messages and conversation summaries stay as they were. A new day text replaces the old one. If no message falls
+  on that day in your time zone, the old text is removed.
+- `/lcm rollups` shows progress, for example `moving there: 12 of 36 days ready`.
+- **Restart every Hermes process for this profile after the update.** An older process can move the rollup texts back
+  to UTC days. If both versions keep running, they can rewrite the same texts and spend model calls again every
+  24 hours. While the new version waits, it still answers in your days. `/lcm rollups` shows when the texts can come back.
+- The first new time zone you set can take effect immediately. Further changes from competing processes wait out the
+  same 24-hour interval.
+
+To go back to UTC days, set `LCM_LOCAL_DAYS=false` on this version and restart every Hermes process for the profile.
+This keeps the bounded batch. Going back to v0.34.2 instead rebuilds all periods from its older summary sources and
+can spend a model call for every period with content. Its answers can also contain less detail for the days you ask about.
 
 **`LCM_LOCAL_DAYS` wins on every store.** `true` means the days of `LCM_SUMMARY_TIME_ZONE`, `false` means UTC days. A
-store that is made while it is set gets no zone of its own; without the setting it counts in UTC.
+store gets no zone of its own while it is set.
 
-One store has one zone. If processes start with two different zones set, each start moves the store once. If this
+One store has one zone. Run all processes for the profile in the same time zone. If this
 machine does not know the store's zone, `lcm_recent` answers in UTC days from summaries, says so in `time_zone_note`,
-and no rollup is built or changed. The zone of the store does not change the times that `LCM_SUMMARY_INPUT_STAMPS` and
-the coverage lines show; those follow `LCM_SUMMARY_TIME_ZONE`.
+and no rollup is built or changed. New summaries follow the stored day zone. Without a zone of its own,
+the store uses `LCM_SUMMARY_TIME_ZONE` for summary display, falling back to UTC.
 
 **What a local day is.** Weeks start on the local
 Monday and months on the local first. `today` and `yesterday` follow the zone, the response of
@@ -911,53 +965,42 @@ summaries with the reason `time_zone`. After it, each section of an answer uses 
 or summaries with the usual reasons, such as `rollups_unavailable` or `stale`. So a missing `time_zone`
 reason does not mean that the rebuild is done; `/lcm rollups` counts what is left for the current
 session. Except where Hermes allows [one compression call at a time](#rollups-one-compression-call), background passes
-do the rebuild. It costs about one model call for each period with content and follows the usual
-build limits; periods without content are removed without a call. `/lcm rollups` shows `time_zone`, and a note while the rollups belong to another zone.
+do the rebuild under the usual build limits, with the [45-text batch](#existing-stores) on stores that moved automatically.
+For new stores and with `LCM_LOCAL_DAYS=true`, a zone change costs about one model call for each period with content.
+Periods without content are removed without a call. `/lcm rollups` shows `time_zone`, and a note while the rollups belong to another zone.
 `/lcm rollups rebuild` then takes a local date and prints the zone.
 
 With `LCM_LOCAL_DAYS=true`, two processes with different zones on the same store move it back and forth,
 and each move rebuilds the rollups. Turning the setting off is a change to UTC and works the same way.
 
-A release from v0.33.1 on that does not know the store's own zone moves the rollups to UTC days, and this release
-moves them back to the store's days when you return. Each way costs about one model call for each period with content.
+A release from v0.33.1 on that does not know the store's own zone moves the rollups to UTC days and can rebuild every
+period. When you return to this release, a store that moved automatically uses the bounded batch again.
 Before you go back to a release older than v0.33.1, set `LCM_LOCAL_DAYS=false`, let one maintenance pass run and
 check that `/lcm rollups` shows `time_zone: UTC`. Such a release does not read the note and
 would serve rollups of local days as UTC days.
 
-`LCM_SUMMARY_COVERAGE_LINE=true` adds a line to new leaf and condensed nodes. A condensed node derives the
-range from its children's stored messages. Enabling the setting leaves existing summaries as written until
-level-3 repair recomputes the coverage line of a node it repairs.
-A leaf stored whole preserves source lines that look like the generated coverage line.
-Rollups strip any exact coverage lines copied to the start of their output.
-
-`LCM_SUMMARY_COVERAGE_LINE_LEGACY=true` derives the same time and ID range when a summary without a
-coverage line is assembled into the prompt. It uses `LCM_SUMMARY_TIME_ZONE` and stores the line in
-metadata for repeat renders. Summary text and message rows stay as written. Turning the setting off
-hides the derived line in newly assembled prompts. A derived line keeps the time zone it was written
-in: after a change to `LCM_SUMMARY_TIME_ZONE` only lines derived later use the new zone. A line is
-derived again only when the stored summary text changes.
-
-An older release does not recognize a summary that is still shown with a derived line. It stores the
+A release before v0.33.1 does not recognize a summary that is still shown with a derived line. It stores the
 messages around that summary a second time; no message is lost. Before you go back to a release
-without this setting, turn it off and let each chat compact once more. That normally removes the
+before v0.33.1, let each chat compact once more on the current release. That normally removes the
 derived lines from the prompt. A summary that LCM-X restores from a stored copy can keep its line,
 and such a chat can still store those messages twice. The same can happen after you restore a
 database backup that is older than the derived line while Hermes still holds the newer prompt.
 
-`LCM_SUMMARY_CITATION_DATES=true` writes the day beside a cited message number, for example
-`(#12 on 12-04)` or `(#12, #15 on 12-04 to 12-05)`. It applies to new summaries that cover more than one
-local day, because the coverage line already shows the day of the others. A line that already shows a
-date such as `2026-12-04`, `12-04`, `12/04` or `4 December` gets none, and neither does a line whose nearest
-heading shows that very day. LCM-X leaves message numbers between backticks or in fenced code blocks
-as written. When the model copied a day in this form beside a message number, LCM-X checks it against
-the stored message and corrects it. In a summary that covers one day it removes such a day instead,
-because the coverage line shows that day, and it also removes a day beside a message without a usable
-time. A tilde marks a day known only from the save time.
-The year appears only when the summary covers more than one year.
-The setting has an effect only with the coverage line, input stamps and prompt version `4` or `5`:
-without stamps the messages reach the model without their numbers. For the same reason LCM-X adds no
-days to a summary rewritten by level-3 repair. Existing summaries keep their text.
-An issue or pull request number written as `(#12)` also gets a day when the summary covers message 12.
+A number like `(#12)` can identify a ticket or a message. LCM-X leaves it as written.
+If the model rejects a labelled piece for size, LCM-X retries the same messages without labels
+using prompt version 1 before shortening the piece. Only prompt version 4 gets this retry.
+A level-3 copy always omits the labels, even when cut short. If no route is available,
+LCM-X stores a small piece whole when it fits without labels.
+When merging summaries, the writer gets no current clock and is asked to write “date unknown”
+where a source has no date. The first pass of day, week and month summaries isn't asked for that. LCM-X removes copied coverage lines from model-written merges.
+Verbatim merges keep old `Covers:` lines.
+
+A new summary ends with a line like `#670855-670901, 2026-12-26`, directly above its
+"Expand for details about:" line: the first and last message it covers, and their local day.
+A tilde marks an estimated day. There is no line where no day is known, where it would cost
+more than a tenth of the source, or where the summary would no longer be shorter than its
+source. A merge, verbatim or not, drops the lines of this form from its sources and gets one
+of its own under the same rule. Summaries that existed before the update get none.
 
 Versions `4` and `5` use their own merge contracts in the first temporal rollup prompt and their level-2
 contracts on retry. Level-3 repair uses version `1` prompts at the node's depth. Both paths use plain input
@@ -965,6 +1008,37 @@ and omit date and sender policy context.
 
 All versions keep the integrity envelope and the `Expand for details about:` closing line.
 `lcm_status` shows the active value as `summary_prompt_version` (#646).
+
+### How often did the reader get the date right?
+
+We tested the full set of date features, including the range line and dates beside message numbers.
+The tables compare that experiment with the earlier defaults. The smaller version has a separate test.
+
+In 36 fictional chats, a stand-in copied facts into summaries. It kept the time labels in two chats
+out of three. Some questions also came with search results.
+
+| Stand-in summaries | Earlier defaults | All features on |
+| --- | ---: | ---: |
+| Correct answers to 216 questions | 93 | 187 |
+| Wrong dates | 5 | 0 |
+| Other errors | 3 | 0 |
+| Answered “unknown” | 115 | 29 |
+
+In another 24 fictional chats, the same model wrote and read the summaries. Each chat had six date
+questions and twenty questions about other facts.
+
+| Model-written summaries | Earlier defaults | All features on |
+| --- | ---: | ---: |
+| Correct dates out of 144 | 48 | 142 |
+| Wrong dates | 0 | 0 |
+| Answered “unknown” on dates | 96 | 2 |
+| Other facts correct out of 480 | 480 | 480 |
+| Estimated tokens sent to the writer | 558,447 | 583,428 |
+| Estimated tokens in visible summaries | 53,550 | 53,329 |
+
+The writer received about 4.5% more text. The visible summaries were about the same length.
+Both versions kept every other fact, so that part of the test was easy. We used one model
+and supplied the evidence directly. We did not measure an agent deciding when or how to search.
 
 ### Summary circuit breaker
 
@@ -1062,69 +1136,28 @@ under `dag.nodes_by_escalation_level`. Nodes written before this change, and imp
 as `unrecorded`; they are not backfilled. The table sits beside `summary_nodes`, so the schema version does not
 change and a rollback to an older plugin still opens the store (the older build ignores the table).
 
-### Evidence and adaptive retrieval (0.21 RC)
+### Evidence tools
 
-When LCM is the active context engine, both native schemas and plugin-registry
-registration advertise 13 tools on a stock install. Dormant tools are hidden
-until their backing flag is on in the loaded process config:
+`lcm_compute`, `lcm_compile_evidence`, and `lcm_evidence_pack` are bounded
+operations over exact references. `LCM_DISABLED_TOOLS` can hide them and
+refuses direct calls to disabled tools.
 
-- `lcm_compute`, `lcm_compile_evidence`, and `lcm_evidence_pack` are bounded,
-  provider-neutral operations over caller-supplied exact refs. Calling them does
-  not enable a store, run an extractor, or activate an answering model.
-- `lcm_memory` is advertised only when `LCM_ENTITIES_ENABLED=1`; lookup/list read existing messages and optional assertion facts.
-- `lcm_query_state` is advertised only when `LCM_ASSERTIONS_ENABLED=true`
-  creates/binds the rebuildable assertion sidecar.
-- `lcm_retrieve` is advertised only when
-  `LCM_ADAPTIVE_RETRIEVAL_ENABLED=true`. The controller itself has no model or
-  provider client, but retrieval calls it dispatches retain their existing
-  embedding-provider behavior.
+They need exact references. `lcm_recall` gives them when it is called with `detail="answer_ready"` and `seen_refs=[]`:
 
-`LCM_DISABLED_TOOLS` still hides any named tool, including one whose backing
-flag is on, and refuses direct calls to it. A host calling a cached dormant
-schema still receives the handler's existing `status: disabled` response.
-Restart after changing the loaded flags. `plugin.yaml` continues to declare
-all 16 tools for manifest checks.
+```json
+{"query": "commute", "detail": "answer_ready", "seen_refs": []}
+```
 
-| Variable | Default | Use |
-|----------|---------|-----|
-| `LCM_ENTITIES_ENABLED` | `false` | Expose read-only `lcm_memory lookup/list` and create the `entity_memory_v1` family (six tables) on first flag-on open. Tables stay after the flag is turned off. Restart after changing the flag; see the [ADR rollback and forget boundary](entities-adr.md#d11-forget-e2). |
-| `LCM_ASSERTIONS_ENABLED` | `false` | Create and bind the same-DB assertion sidecar so `lcm_query_state` can return typed, source-cited state. This alone performs no extraction or backfill. |
-| `LCM_ASSERTION_EXTRACTION_ENABLED` | `false` | With assertions enabled, run bounded structured extraction over exact persisted rows before compaction. This may send source text to the configured extraction/summary model. |
-| `LCM_ASSERTION_EXTRACTION_MODEL` | empty | Extraction-model override; otherwise uses `LCM_EXTRACTION_MODEL`, then the summary model. |
-| `LCM_ASSERTION_EXTRACTION_MAX_SOURCES_PER_PASS` | `4` | Maximum exact source rows per extraction pass; runtime clamps to 1-8. |
-| `LCM_ASSERTION_EXTRACTION_TIMEOUT_SECONDS` | `30` | Timeout for each exact-source extraction call; runtime clamps to 0.1-120 seconds. |
-| `LCM_QUERY_VIEWS_ENABLED` | `false` | Create and bind demand-shaped evidence views without invoking a model or retrieval provider. |
-| `LCM_ADAPTIVE_RETRIEVAL_ENABLED` | `false` | Enable `lcm_retrieve` and bind query views for evidence reuse. Episodes are bounded to existing retrieval tools and store evidence/traces, never final prose. |
-| `LCM_PREANSWER_EVIDENCE_ENABLED` | `false` | Enable the automatic pre-answer evidence hook. Disabled preserves the ordinary hook context and performs no retrieval or computation. |
-| `LCM_PREANSWER_EVIDENCE_MODE` | empty | When the master flag is enabled, empty selects legacy selective behavior; explicit values are `off`, `legacy_selective`, or `requirements_v1`. |
-| `LCM_SELECTIVE_COMPILER_ENABLED` | `false` | Separately opt into the semantic selector for code-derived closed operations. Disabling the selective compiler does not prevent the pre-answer hook from retrieving a baseline. |
-| `LCM_SELECTIVE_COMPILER_MODEL` | empty | Optional model override for the selective compiler. |
+Each hit then has an `exact_ref` such as `lcm:412:0-25`. Pass them on as objects; `lcm_compile_evidence` in `auto` mode
+also takes the bare strings:
 
-Entity rows use the profile name resolved by Hermes; if no name resolves, they
-use the resolved profile home path. Moving or copying a home under the same
-profile name keeps its entity scope. Renaming a profile starts a new entity
-scope; a rekey path is a follow-up. Readers older than D11 do not honor forgets,
-so rollback can expose forgotten rows again: forget is not purge (see the
-[ADR boundary](entities-adr.md#d11-forget-e2)).
+```json
+{"question": "How long is my commute?", "baseline_refs": [{"exact_ref": "lcm:412:0-25"}]}
+```
 
-Installs or roots whose profiles resolve to the same Hermes name and share one
-`database_path` share an entity scope; a home outside `profiles/` with no
-resolvable name falls back to its resolved path.
-
-When no caller-supplied baseline is available, routed pre-answer turns may call
-`lcm_recall` to build one. If embeddings are enabled, this retrieval inherits
-the configured embedding provider and may send the current question to that
-provider. Disabling the selective compiler prevents its selector and answering
-model calls; it does not disable this retrieval path.
-
-Privacy boundary: assertion and query-view records live in the selected
-profile's existing `lcm.db` and may include exact quotes, spans, and dependency
-refs. Provider-neutral evidence tools do not upload them by themselves.
-Embedding-backed retrieval, including automatic pre-answer baseline retrieval,
-assertion extraction, and the optional selective compiler can send configured
-content to their selected providers. Review those provider and redaction settings before opting in. Durable sensitive-pattern
-redaction is default-off and forward-only. The separate experimental cloud embedding
-filter is opt-in and applies only to provider input.
+`lcm_compute` takes numbers and dates together with the exact places they stand in. When one of these tools searches by
+meaning, it uses the configured embedding provider, which then receives the question. With a cloud provider, read
+[what is sent there](../README.md#cloud-embedding-privacy) first.
 
 Advanced compaction, assembly, and extraction knobs are defined in `config.py`.
 
@@ -1157,10 +1190,9 @@ leave those slots available. A closed day is eligible once a check proves that
 summaries cover all of its messages, or once it has been closed for 24 hours. The check covers at most 2,000
 messages per session, so a larger day waits the 24 hours. Until a ready daily summary can answer for a closed day,
 `lcm_recent` answers for it from the day's stored summaries instead, within the same length limit; the
-[retrieval tools](retrieval-tools.md) page describes those responses and their uncovered-message handles.
+[retrieval tools](retrieval-tools.md) page describes those responses and how they give messages that no summary covers.
 Automatic attempts use the
-rollup spend guard and a 60-minute cooldown per row. With the default
-`LCM_ROLLUP_BUILDS_PER_TURN=0`, after compaction,
+rollup spend guard and a 60-minute cooldown per row. After compaction,
 maintenance runs additional bounded passes for the remaining closed days, weeks
 and months and the eligible early retries. It requests another pass only while the rollup
 spend guard has more calls left than twice the larger of the calls this pass
@@ -1179,6 +1211,9 @@ ceiling for that period.
 
 In a store that counts in [local days](#local-days), passes that did not follow a compaction request further passes,
 too, as long as a closed day, week or month waits that was never built. The limits above apply to them as well.
+
+A day requested by `lcm_recent` is lost from the request if the queue refuses it or the pass
+expires before seeding it ([#3640](https://github.com/electricsheephq/lcm-x/issues/3640)).
 
 <a id="rollups-one-compression-call"></a>
 
@@ -1216,94 +1251,11 @@ LCM-X reads this value from the profile's own `config.yaml` as written. `true`, 
 broken while Hermes runs can mean `1` to Hermes and nothing to LCM-X. Rollups are
 then still built in the background. Write the number itself.
 
-Set `LCM_ROLLUP_BUILDS_PER_TURN` above zero to give each completed turn's
-session a fresh allowance of that many build starts and request a background
-pass. Each turn end replaces any unused allowance. A build spends one slot
-when it first calls the summarizer. Restores, deferrals before summarization,
-deletions of rollup rows with no sources, and re-parks use no slot. With no
-allowance, a pass can still drain invalidations, reclaim expired leases and
-seed rows. The per-pass build limit, time budget and spend guard still apply.
-
-At the end of each completed turn, LCM-X compares the prompt size it last
-recorded with the compaction threshold. With a positive threshold, it
-withdraws the allowance and skips the background pass request when the
-recorded size is at or over the threshold. A threshold of zero or less leaves
-the allowance available. A turn that does not reach this step, such as an
-interrupted one, leaves the allowance as it was.
-
-The recorded size changes in these ways:
-
-- A response that Hermes reports with usage for the session's own
-  conversation sets it to the prompt size in that report.
-- A compaction that Hermes completes (an automatic one, an overflow
-  recovery or a manual `/compress`) clears it, and the pause then cannot
-  start again until a response with usage is reported. An attempt that
-  Hermes rejects, for example because it made no progress, leaves it as it
-  was.
-- A response without usage never raises it. Hermes skips the usage report
-  for such a response unless a compaction verdict is pending; in that one
-  case the report sets the size to zero.
-- A switch to another session or conversation, or a reset, sets it to
-  zero. A model switch leaves it as it was.
-
-So a provider that never reports usage does not start the pause. The
-exception is a switch from a model whose provider did report: the old size
-stays until the next compaction or session change.
-
-The recorded size excludes the turn's final answer and the next user message.
-If their addition brings the prompt to the threshold, the pause misses that
-crossing and a rollup model call can run alongside compaction. The per-turn
-allowance still applies.
-
-A session whose turns keep ending with a recorded size at or over the
-threshold stays paused, and no automatic rollup build starts in this mode.
-An operator's rebuild still runs.
-
-An admitted build that has yet to call the summarizer defers. A model call
-already running finishes, and a pass still makes short store transactions for
-claims, publication and invalidation drains.
-
-In per-turn mode, all automatic passes use the allowance. Builds and early
-retries go by most recent period end first. When periods end on the same day,
-the day goes first, then the week, then the month.
-Passes request no follow-ups. Work still pending after the
-session's last turn waits for its next completed turn. A session bind has no
-allowance of its own. Each process keeps allowances for at most 256 sessions.
-If the process drops a session's allowance, automatic passes for that session
-build nothing until its next completed turn. When requests with different
-settings share a queued job, the first job's settings apply. A queued job with
-the setting at zero retains the default behavior, including follow-up passes
-bounded by the spend guard. A turn-end request adds at most one queued job
-per session and can be refused when the 64-job queue is full. A day requested
-by `lcm_recent` is lost from the request if the queue refuses it or the pass
-expires before seeding it ([#3640](https://github.com/electricsheephq/lcm-x/issues/3640)).
-
-With per-turn builds on, catch-up discovers missing closed days with summary content
-inside `LCM_ROLLUP_LOOKBACK_DAYS`. The window includes its edge day, today's
-date minus the look-back. A look-back of 1 covers yesterday, 13 covers the last
-full week on any weekday, and 61 covers the last full month. If a session can sit
-idle for days, add that many days to the look-back.
-A pass checks up to 31 days and creates up to 16 missing rows during discovery.
-Coverage is kept in memory per session and database, so a restart walks the dates
-again. Existing day rows, reader requests and invalidation remain eligible outside
-the window.
-
-Automatic weeks and months must lie entirely inside the window and the dates
-discovery has covered. They need at least one day row, with all day rows ready.
-A parked or failed day blocks the period. In per-turn mode, automatic maintenance skips
-building or rebuilding a week or month outside the window or crossing its edge, even if a
-day rebuild makes it stale. Readers fall back to its days. In a store that counts in local days, such weeks and months
-are built, too.
-
-`/lcm rollups rebuild` builds directly at any age. In per-turn mode, automatic
-passes finish a week or month that the rebuild deferred or did not attempt only
-if the period lies entirely inside the window. For a period outside the window,
-run the rebuild for that week or month again once its days are ready, or set the
-look-back to 0. Where Hermes allows [one compression call at a time](#rollups-one-compression-call), no automatic pass
-finishes them.
+`/lcm rollups rebuild` builds directly at any age. Where Hermes allows [one compression call at a time](#rollups-one-compression-call), no automatic pass
+finishes the periods the rebuild deferred or did not attempt.
 
 An idle week spanned only by a merged summary has no day row and gets no rollup.
-Discovery checks the day's sources and a builder checks the summary frontier.
+A builder checks the summary frontier.
 If the builder finds an additional content day, it defers and seeds the missing row as before.
 
 <a id="first-level-stores"></a>
@@ -1314,32 +1266,48 @@ decides. LCM-X notes a store as new just before it first creates the rollup
 tables there, and such a store builds its rollups from first-level summaries.
 This includes a store with a long history in which rollups were never on, and one
 whose broken rollup tables a schema repair removed. A store that already had the
-tables keeps the older way, also if they are empty, and nothing is written to it.
+tables changes to the new way when it [moves to its own days](#existing-stores). With
+`LCM_LOCAL_DAYS` set it does not move and keeps the older way.
 `true` or `false` wins on every store. The line `days_built_from` in
 `/lcm rollups` shows which way a store builds and whether the store or the
 setting decided it; `lcm_inspect` has the same field.
 
 **How exact a day is.** By default LCM-X writes one first-level summary for about
-24,000 tokens of conversation (`LCM_LEAF_CHUNK_TOKENS`). In a chat with less than that
+40,000 tokens of conversation (24,000 without preparation, set by `LCM_LEAF_CHUNK_TOKENS`). In a chat with less than that
 a day, one summary covers two or more days, and up to about twice that, many still cross
-midnight. In place of such a summary, a day built from first-level summaries reads its
-own messages. They are prepared as for a first-level summary: long tool results are
+midnight. A summary can also hold messages that Hermes stored again, or stored a day after they were sent. In place
+of such a summary, a day built from first-level summaries reads its own messages, and never the summary itself
+([which day a message counts for](retrieval-tools.md)). They are prepared as for a first-level summary: long tool results are
 shortened, and secrets are redacted if you switched that on.
 
-A day is still written from the whole summaries, and facts of a neighbouring day can
-then stand under it, as they can in the older way, if:
+The request for such a day may be twice as long as `LCM_LEAF_CHUNK_TOKENS`, so about 80,000 tokens with preparation or 48,000 without it. If the
+day's own messages do not fit, what tools returned is shortened to its first 200 characters each. A summary whose messages
+still do not fit, or can't be read, is left out, the newest summary first. If the day has nothing else to tell, they
+are cut to that length: long ones first, then every second pair is left out until they fit.
 
-- The day is longer than `LCM_LEAF_CHUNK_TOKENS`, with the messages behind all its
-  summaries. Long tool results behind a summary of this day alone count in full. A day
-  whose size is not recorded, or whose messages would have to be cut, counts as longer.
-- The request with its own messages brings no usable answer. LCM-X makes one such
-  request, to the first available model only, and then asks from the summaries in the
-  same build. So a fallback model normally gets the summaries. While the first model is
-  paused after failures, the next one gets that one request with the messages.
-- A long tool result has lost its saved file. Then only that summary keeps its text.
+If the first available model brings no usable answer, for example because its window is smaller, LCM-X asks again in the
+same build. After a request that was longer than `LCM_LEAF_CHUNK_TOKENS`, the day's messages in each such summary get a
+request of their own, no longer than that, and the day is then made of these answers and its whole summaries. If that
+fails, too, or if there are more than six such summaries, LCM-X asks from the day's whole summaries alone, or, if it has none, from so many of its messages as have at
+most 4,000 tokens with their headings; only this last request goes to the fallback models as well. While the first model
+is paused after failures, the next one gets the requests with the messages.
 
-A day written from its summaries stays so until something makes it stale or you rebuild
-it.
+`lcm_recent` names the messages that a text lacks beside it, also those that were cut, but not a tool result shortened to
+200 characters; search finds the whole one. The texts of its week and month are
+made of the texts of days, so they lack them, too.
+
+A message that was stored after its day stands beside the text as well; it makes no text stale. A text that holds a
+message of another day, because an older release wrote it or a sending time was filled in later, is written anew with
+its week and month once `lcm_recent` is asked for that day. This takes one to three requests for the day, with a
+small window one more for each night, and one or two each for the week and the month. An older release marks no text that shares a summary with another day, so such a text
+is written anew once, too. A chat whose summaries cross every midnight loses the texts of its months for a while that way:
+30 such days took 15 passes of the background worker and 30 requests, and until then the answer for the month held 10 of
+the 30 days and named the others in `more_days`.
+
+With `LCM_EVENT_TIME_DATES=false` a message counts for the day it was stored. A day's own messages still stand in for
+a shared summary, but only if all of them fit; else its text is made of all its summaries whole, and can hold another
+day's news. A text made with the setting on that takes a summary apart or leaves one out is written anew once, when its
+day is asked for.
 
 A day that shares a first-level summary with another day and has at most 512 tokens with
 its own messages is stored in its own words, without a model call, unless a tool result,
@@ -1362,8 +1330,7 @@ until one of its days or your settings change. In our tests with made-up chats a
 together, it is not. If the texts take longer than the week's time limit, the week is tried
 again at growing intervals, at last once a day. Its month waits with it.
 
-Days that were built before this change stay as they are until something makes them
-stale or you rebuild them. A day gets no rollup before a compaction has summarised it.
+A day gets no rollup before a compaction has summarised it.
 
 Do not switch a new store to `false` and later back to unset. The days that were
 built the older way then hold up their week and month until you rebuild those days,
@@ -1580,23 +1547,11 @@ API-key environment name.
 
 ### Cache policy boundary
 
-`LCM_CACHE_FRIENDLY_CONDENSATION_ENABLED` and
-`LCM_CACHE_FRIENDLY_MIN_DEBT_GROUPS` were removed in v0.30.0 (#1246); both are
-parsed and ignored. Setting the flag true logs one warning per process.
-
 LCM is not fully cache-aware. Current cache usage counters are retrospective
 status data only; they do not tell the plugin whether the next prompt mutation will
 break a hot provider cache. For that reason LCM does **not** implement
 provider/model TTL heuristics, provider-family detection, cache-touch/cache-break
 tracking, TTL delays, or full cache-aware deferred compaction.
-
-`LCM_CRITICAL_BUDGET_PRESSURE_RATIO` is a narrow escape hatch. It is disabled by
-default (`0.0`). When set, LCM compares prompt pressure against the context
-window and only at or above that ratio may bypass the existing polite gates for
-bounded deferred maintenance catch-up.
-Below that pressure, simpler existing behavior is preserved. Revisit full
-cache-aware deferred compaction only after Hermes core exposes reliable cache
-state / cache-break signals.
 
 ### Threshold ownership
 
@@ -1803,13 +1758,13 @@ The current runtime preset dry-run previews are:
 # codex_gpt_long_context: near-272k GPT/Codex routes
 LCM_CONTEXT_THRESHOLD=0.75
 LCM_FRESH_TAIL_COUNT=24
-LCM_LEAF_CHUNK_TOKENS=24000
+LCM_LEAF_CHUNK_TOKENS=40000
 LCM_LEAF_TARGET_MAX_TOKENS=2000
 
 # codex_spark_context: near-128k GPT-5.3 Codex Spark routes
 LCM_CONTEXT_THRESHOLD=0.75
 LCM_FRESH_TAIL_COUNT=16
-LCM_LEAF_CHUNK_TOKENS=24000
+LCM_LEAF_CHUNK_TOKENS=40000
 LCM_LEAF_TARGET_MAX_TOKENS=2000
 ```
 
@@ -1822,7 +1777,7 @@ unchanged. LCM-X budgets against the window Hermes reports for the route
 [FINDING-F59](../bench/FINDING-F59-COMPACTION-PILOT-P0.md) recommends
 single-session LCM for long runs and records the measured regime guidance.
 
-The presets no longer carry `target_after_compaction`; the v0.27.1 low-water mark is part of background preparation (#787) and is off by default.
+The presets no longer carry `target_after_compaction`; the v0.27.1 low-water mark is part of background preparation (#787).
 
 For dashboards and agents, `lcm_status` also exposes the same information under
 `preset_suggestion` as read-only JSON: suggested preset name/family, selection
@@ -1880,6 +1835,48 @@ starts compaction at `750000` prompt tokens, so pick a row above, or set
 `LCM_MODEL_THRESHOLDS` / `LCM_ABSOLUTE_THRESHOLD_TOKENS`, if that is later than
 you want.
 
+LCM-X can prepare summaries and merges while you or a helper are working
+if both the chat model and the summary route are hosted. Hermes can fall
+back to the chat model if a summary request fails.
+One background request at a time can run in each
+process. It uses older messages stored before the turn and leaves the recent
+end of the chat alone. Compaction still takes priority.
+A provider with a shared limit can delay your request. If a background call
+hits a rate or quota limit during a turn, preparation pauses for the profile
+and that route goes back to working only between turns.
+If your provider allows very few requests at a time and your answers wait,
+`LCM_BACKGROUND_LEAF_PREP_ENABLED=false` switches preparation off.
+When a long chat fills up, it can reuse that work and answer sooner. This can
+send more text to the summary model, including work the chat never uses.
+To turn both steps off, set `LCM_BACKGROUND_LEAF_PREP_ENABLED=false` and restart Hermes.
+
+Preparation stays off by default if Hermes allows only one compression request
+at a time, or if the summary model or a fallback has a local, private or unknown
+address. A provider name alone can be misleading. For example,
+`DEEPSEEK_BASE_URL=http://localhost:8000` points to a local server.
+Container and home addresses ending in `.internal`, `.lan`, `.home.arpa` or
+`.ts.net` also count as local. When summaries follow the chat model, `/model`
+checks the new route without a network lookup. See `/lcm status` for the
+reason. To opt in on a server with spare capacity, set
+`LCM_BACKGROUND_LEAF_PREP_ENABLED=true` and restart Hermes.
+
+With either preparation switch off, the default piece size is 24,000 tokens
+and the depth target is off. Explicit settings still win. Typing `/compress` can
+use ready pieces. Typing `/compress <topic>` asks for fresh summaries.
+Both commands keep the usual 24,000-token input budget for new leaf summaries unless you set a different size.
+
+When enabled, the worker aims for 40,000 tokens per piece and reduces that size for slower
+or smaller models. Without usable work for this chat, automatic compaction
+follows the same schedule as with preparation off. A queued or refused piece
+doesn't count. A pass that publishes a prepared leaf or merge, or follows a
+background publication for this chat, uses ready summaries toward 60% of the
+window. A new foreground leaf uses 24,000 tokens by default, or your explicit
+piece size. After one visible leaf, the pass can continue if the prompt still
+reaches the trigger or a cut would hide unsummarized messages. This can take it past the
+60-second soft target. The usual 120-second limit applies once a visible
+leaf is covered. While only hidden messages have been summarized, bounded
+catch-up stays open until a summary covers visible messages (#4026).
+
 What the main knobs do:
 
 - `LCM_CONTEXT_THRESHOLD` decides when compaction starts. Lower values build the
@@ -1887,7 +1884,7 @@ What the main knobs do:
 - `LCM_FRESH_TAIL_COUNT` protects recent messages from compaction. Raise it if
   your agent often needs the last few tool calls or planning turns verbatim.
 - `LCM_LEAF_CHUNK_TOKENS` is the raw-backlog floor before a leaf compaction pass
-  starts. With the default `LCM_DYNAMIC_LEAF_CHUNK_ENABLED=false`, one leaf takes
+  starts. Outside a full sweep, one ordinary leaf takes
   the oldest non-tail raw backlog up to max(`LCM_LEAF_CHUNK_TOKENS`,
   `LCM_DYNAMIC_LEAF_CHUNK_MAX`), capped at 40% of a known window (see below).
   When old messages are still stored but no longer shown in the chat, a recovery
@@ -1896,10 +1893,6 @@ What the main knobs do:
   successful leaf summaries to size the request for the time left. Each larger
   block gets one model request. If it brings no summary for any reason, this
   model gets the normal size in all chats for a day, or until Hermes restarts.
-  Larger blocks are disabled when fact or assertion extraction is enabled.
-- `LCM_DYNAMIC_LEAF_CHUNK_ENABLED=true` changes leaf passes into chunk-sized
-  work. In that mode `LCM_LEAF_CHUNK_TOKENS` is the base target and
-  `LCM_DYNAMIC_LEAF_CHUNK_MAX` is the upper bound for a dynamic chunk target.
 - `LCM_LEAF_TARGET_RATIO`, `LCM_LEAF_TARGET_MIN_TOKENS` and
   `LCM_LEAF_TARGET_MAX_TOKENS` set how long one leaf summary may be:
   `min(MAX, max(MIN, int(source_tokens * RATIO)))`, and the first summary call
@@ -1915,9 +1908,10 @@ What the main knobs do:
   The sweep then condenses an oversized summary frontier toward the configured
   prefix budget. With leaf and merge preparation and a depth target, a sweep that
   used prepared leaves ends without a further model call once the estimate is at or
-  below the low water (`stop_reason` `prepared_leaves_promoted`, the line in
-  `prepared_stop_line_tokens`). The prompt then stays above the depth target, so
-  `depth_target_met` is false although nothing went wrong; the log says
+  below the low water, or the depth target if that is higher (`stop_reason`
+  `prepared_leaves_promoted`, the line in `prepared_stop_line_tokens`).
+  `depth_target_met` is false only if it ends above the depth target. After such a
+  stop nothing went wrong; the log says
   "LCM compaction ended on prepared summaries". The whole invocation is bounded to 12 summary calls,
   persists each completed DAG pass,
   and publishes one active context at the end. It remains synchronous and does
@@ -1938,7 +1932,9 @@ What the main knobs do:
   `LCM_FOREGROUND_HARD_SECONDS` (`120`) less a finalize reserve (5-20 s, from
   recent finalize steps). After a stored leaf or condensed node, a call starts
   only if its recent duration (p90 of the route's last 8 calls, 15 s floor, 30 s
-  before any) says it ends, with the reserve, by the hard bound and by
+  before any; kept for each chat and summary model until Hermes restarts, also when
+  the chat gets a new engine after an idle hour) says it ends, with the
+  reserve, by the hard bound and by
   `LCM_FOREGROUND_SOFT_SECONDS` (`60`; `0` turns the soft target off); the stop
   reason is then `soft_target_reached`, a partial stop in `lcm_status`. Each call's timeout is at
   most the usable time left, and on a host that offers `aux_stream_deadline` a
@@ -1946,19 +1942,20 @@ What the main knobs do:
   leaf leaves that leaf the usual time of one call, and the soft target does not
   stop that leaf, its retries or its fallback models: only a leaf takes messages
   out of the prompt (#2955). Such a pass takes one summary longer, retries
-  included, up to the hard bound. With `LCM_EXTRACTION_ENABLED` the
-  soft target still stops that leaf, because its extraction call would have no
-  time left. Where the last condensation
+  included, up to the hard bound. Where the last condensation
   did not fit into the rest, the two take turns: the leaf goes first, and the
   condensation gets a whole pass when less than a full leaf is waiting or half a
   leaf would be enough. After five passes without it, it is tried beside the leaf
   again (#3450). If single calls regularly need more than a minute, set the hard
-  bound a little above twice the slowest one: then both run in one pass. With
-  `LCM_EXTRACTION_ENABLED`, raise the soft target as well. The
+  bound a little above twice the slowest one: then both run in one pass. The
   plugin cannot interrupt a step that is already running (a store step, the
   host's stream read between two chunks, assembly, the fit), so a compaction can
   still end past the hard bound; the INFO line `LCM compaction stop:` gives the
-  reason, the leaves and the seconds before, during and after the calls. With
+  reason, the leaves and the seconds before, during and after the calls. When merges or
+  prepared leaves were involved, a line `LCM compaction work:` follows: `merges_made` in
+  this compaction, `merges_ready` from the background, `pieces_used` and
+  `pieces_refused` of the prepared leaves, `calls` of the model while waiting, and
+  `summary_tokens` in the prompt afterwards. With
   `reason=error`, a trailing `failure=` field names the cause when known, such as
   `publication_invariant_conflict` or `exception:RuntimeError` (one token). A call
   cut by the budget is not a summary-route failure, and a compaction uses one
@@ -2018,8 +2015,7 @@ per prompt, pick a row from the table above.
 
 Usually no. Start with `LCM_CONTEXT_THRESHOLD`, `LCM_FRESH_TAIL_COUNT`, and large
 output externalization. Only tune leaf chunking after checking `lcm_status` and
-understanding whether your workload is dominated by huge raw backlog passes. If
-you want chunk-sized leaf passes, enable dynamic leaf chunking explicitly.
+understanding whether your workload is dominated by huge raw backlog passes.
 
 **Does compacting earlier hurt recall?**
 
@@ -2058,9 +2054,12 @@ after the first short answer, `Last real prompt` is about the size of Hermes' ow
 the next answer, a negative `Headroom to trigger` means that the prompt is still above the 75%.
 
 **If summaries take too long.** A compaction stops a summary call after at most 115 seconds. A summary can read
-about 24,000 tokens and aims at 2,000. A model too slow for that never finishes one, and older messages leave the
-prompt without a summary (in the test below, up to 368 of 400). The log line `LCM compaction stop:` shows the seconds as `calls=`. Turn off thinking for
-summaries first; not every model server obeys:
+about 40,000 tokens in the background or 24,000 for an ordinary foreground leaf and aims at 2,000. If the next question queues
+behind a summary, turn preparation off. For a slow model, try a smaller input such as
+`LCM_LEAF_CHUNK_TOKENS=12000` before extending the timeout. Smaller inputs can mean more calls.
+A model too slow to finish even one summary leaves older messages out of the
+prompt without a summary (in the test below, up to 368 of 400). The log line `LCM compaction stop:` shows the seconds as `calls=`. You can also turn off thinking for
+summaries. Some servers ignore this setting.
 
 ```bash
 hermes config set LCM_SUMMARY_REASONING_EFFORT none
@@ -2212,7 +2211,7 @@ recovery does not recursively create another drilldown step.
 An automatic compaction whose input reached the threshold first tries these free
 cuts (#671): it assembles the summary prefix, the externalized placeholders and the
 aged-tier stubs without a model call and, when the host-measured list is at or under
-min(threshold - `LCM_LEAF_CHUNK_TOKENS`, 0.95 x threshold), returns it with no leaf,
+min(threshold - min(`LCM_LEAF_CHUNK_TOKENS`, 24,000), 0.95 x threshold), returns it with no leaf,
 no condensation and no summariser call. The rows no leaf summarised stay stored and
 are recorded as raw backlog; the stop reason `stub_first_exit` is a partial stop in
 `lcm_status` (`last_stub_first_exit`, and the threshold sweep record when the sweep is
@@ -2222,19 +2221,18 @@ and a trailing `failure=` field names the known cause (#1180). Recovery attempts
 below the threshold never take this exit; when the cuts miss the target the
 compaction runs as before.
 
-A published retained-occurrence escape logs one WARNING per pass naming the stored rows and the host/store order mismatch (#1162). The stop line adds `escaped=store_id:<id>,role:<role>,kind:<shown|mapped>,n:<count>` for published escapes only. The host copies stay live and the source rows stay stored; a failed summary emits neither this WARNING nor the token.
+When the summary then fails and the list is over the limit of the survival fit, the fit takes the aged-tier stubs before
+it drops any message. If they bring the list under that limit, nothing is dropped. Otherwise the drop starts from the
+list with the stubs. In the first compaction of a turn, while the list without the stubs is under the model window minus
+its 15 % reserve, only turns that a summary covers may leave, as before. If nothing can leave, the stubs alone are
+returned when the list is then under the threshold and more than 5 % smaller (Hermes calls less no progress); if not,
+the fit works on the list without the stubs, except that the last shortening of one very long turn above that reserve
+starts from the list with them. `last_survival_fit` in `lcm_status`
+shows `dropped_rows: 0` and the number of `references` when stubs alone were returned. A recovery attempt after the
+provider's own "too long" error, a compaction that failed with an exception and a summary that could not be saved fit the
+list as before.
 
-`LCM_STUB_FIRST_EXIT_TARGET_RATIO` (default `0`, env only) lowers that target to a
-share of the threshold: the exit is taken only when the list is at or under
-min(threshold - `LCM_LEAF_CHUNK_TOKENS`, 0.95 x threshold, int(ratio x threshold)),
-and cuts that stay over it take the leaf path as before. `0` keeps the built-in
-target and a value of 0.95 or more changes nothing; a negative value, a value over
-`1` or a non-number keeps the built-in target with a config warning. The target in
-`last_stub_first_exit` and on the stop line is the one applied. It matters on a large
-window: with a 750,000-token threshold the built-in target is 712,500, so an exit can
-leave a live list of 600,000 tokens that reaches the threshold again soon, while `0.2`
-takes the exit only at 150,000 tokens or under. The share follows the active model's
-threshold, so a smaller window gets a smaller target and takes the leaf path more often.
+A published retained-occurrence escape logs one WARNING per pass naming the stored rows and the host/store order mismatch (#1162). The stop line adds `escaped=store_id:<id>,role:<role>,kind:<shown|mapped>,n:<count>` for published escapes only. The host copies stay live and the source rows stay stored; a failed summary emits neither this WARNING nor the token.
 
 `lcm_grep` keeps history-only behavior by default. Operators and agents may opt
 into bounded active-session payload search with
@@ -2259,7 +2257,8 @@ the original text inline rather than dropping data.
 `lcm_doctor` reports the effective SQLite database path, core schema-table
 presence, SQLite `journal_mode`, `quick_check`, database/WAL sizes, the largest
 content/tool-call rows, suspicious inline `data:*;base64` rows, suspicious long
-base64-looking rows, and aggregate externalized-payload stats.
+base64-looking rows, aggregate externalized-payload stats, and the number of saved
+files that are damaged or can't be read.
 Doctor output is metadata-only for these scans; it intentionally does not print
 raw payload previews.
 
@@ -2269,11 +2268,13 @@ The `embedding_provider_health` check warns when the configured provider cannot 
 
 The `lcm_doctor` check `compaction_progress` warns at three hidden-only passes and shows the streak and latest pass, including `hidden_rows_left`. `/lcm doctor` shows the streak and estimate as an observation at the same point. Compaction works through these stored messages first, so the chat gets shorter only once the walk reaches messages the host still shows. Use `/new` to start a fresh chat while keeping this one searchable with `lcm_recall` or `lcm_grep` with `session_scope=all`.
 
+When the prompt is too large and the emergency shortening is not enough (only possible with `LCM_MAX_ASSEMBLY_TOKENS` or `LCM_RESERVE_TOKENS_FLOOR` set), `lcm_status` reports `overflow_recovery_failed: true` and `overflow_recovery_failed_at` (UTC ISO-8601). `/lcm status` shows both fields while a warning or a timestamp is present. `lcm_doctor` and `/lcm doctor` warn only while the flag is set. Stored messages are safe. The warning clears when the chat falls below the compaction threshold, an ordinary compaction pass or `/compress` finishes without failure, a later emergency pass succeeds, or a session starts. No new summary is required. The timestamp stays until session reset or a restart, which clear both fields.
+
 When a session has cover notes, `lcm_status` reports their node and message counts in `dag.cover_notes`. `/lcm status` and `/lcm doctor` show the same counts as `cover_notes`. The message count covers stored source rows without a summary. Cover notes are excluded from the compression ratio and summary-quality diagnostics. If the note figures cannot be read, `lcm_status` reports both `dag.compression_ratio` and `dag.cover_notes` as `"unknown"`. With cover notes off, both commands name `LCM_COVER_NOTES_ENABLED` when their hidden-backlog estimate exceeds the note threshold. The estimate uses the active session’s rows. See the setting table before opting in.
 
 Cover notes contain counts and dates. Use `lcm_expand` on a note or `lcm_grep` to read the stored messages. A message covered by a note leaves the prompt if the host sends it again. It stays stored and reachable through both tools. Daily rollups omit stretches covered by notes. Retention preview counts those stretches as covered and can list a session consisting entirely of notes as an archive candidate. Review that behavior before enabling archive apply or making notes the default.
 
-Forced overflow can write notes. Extraction or assertion extraction disables note creation for the chat. The note path still requires an available summary route. The #628 level-3 merge restriction concerns model summaries. Cover notes contain only metadata and stay out of merges.
+Forced overflow can write notes. The note path still requires an available summary route. The #628 level-3 merge restriction concerns model summaries. Cover notes contain only metadata and stay out of merges.
 
 An older LCM-X version can merge a cover note as a regular leaf. After an upgrade back, a note merged by the older version can appear in daily rollup wording. The stored messages remain accessible.
 
@@ -2312,9 +2313,16 @@ You can type `/lcm status`, `/lcm map`, `/lcm doctor` and `/lcm help` right afte
 nothing themselves. Typed in a chat app, status and doctor give a short form without folders, chat keys or other chats;
 Hermes' terminal and desktop app show the full one. The short doctor also leaves out two checks, because
 chats would wait for them: SQLite's check of the file, and the full check of the word index. The full doctor in the
-terminal or desktop app runs both. LCM-X also runs the full check of the word index by itself, when it opens
-the store at a start and the last one is at least a day old. `LCM_FTS_INTEGRITY_CHECK_INTERVAL_HOURS` changes that
-time; a negative value means never.
+terminal or desktop app runs both. LCM-X also runs the full check of the word index by itself. It becomes due when
+Hermes opens the store and the last one is at least a day old (`LCM_FTS_INTEGRITY_CHECK_INTERVAL_HOURS` changes that
+time; a negative value means never), and it starts when nobody has written to the store for a minute. So a Hermes that
+is never open and idle for that long does not run it. As soon as this Hermes writes, the check stops. It tries again
+after a longer quiet, which grows to about an hour. Another Hermes process that writes just then waits for it, so the check also stops after four seconds.
+
+The line `index_checks` in `/lcm doctor` says when the last of these checks passed; a full doctor is not counted there.
+`overdue` means that it is more than eight days ago (a week longer than the time between two checks) and the next one still
+waits for a quiet time. `too large` means that four seconds were not enough for this index. LCM-X then tries again only
+after the next start. The full doctor checks it to the end, and nobody can write while it does.
 
 All other `/lcm` commands list, copy, change or delete stored data and are locked. Hermes lets everybody who may
 talk to the agent type them, also in a group, unless you list admins there (`group_allow_admin_from`). This
@@ -2330,8 +2338,13 @@ All commands, once unlocked:
 
 - `/lcm` or `/lcm status` - current runtime/session status
 - `/lcm doctor` - read-only health checks
-- `/lcm doctor clean` - read-only scan for obvious junk/noise session candidates
-- `/lcm doctor clean apply` - backup-first cleanup for safe pattern-matched candidates; requires `LCM_DOCTOR_CLEAN_APPLY_ENABLED=true`
+- `/lcm doctor clean` previews chats that match your ignore or stateless patterns. Both preview and apply report the count, total size and folder of saved files whose chat is absent from this database. They stay in place, including files from earlier deletions. Another database may use them.
+- `/lcm doctor clean apply` requires `LCM_DOCTOR_CLEAN_APPLY_ENABLED=true`. Run it while the agent is quiet, with three times the database size free. In a test with 600,000 messages and 100 files, cleanup paused saving new messages for up to 10 seconds while it rebuilt search.
+  - After a backup, it deletes eligible chats’ messages, their own summaries and search vectors, dated summaries for those sessions, and private session and conversation records. It rebuilds search even if no chat matches. A busy reader can leave text in the journal until the database reopens.
+  - A saved result moves from `lcm-large-outputs` (or `LCM_LARGE_OUTPUT_EXTERNALIZATION_PATH`) to `<backup_path>.files/` only if its header names a session being deleted, no chat continues from that session and no remaining message, tool call, summary, expansion hint or prepared summary names the file. Shared summaries can still quote the chat. A surviving chat can also keep its parent links, conversation records and replay history, including session names.
+  - If two databases share a folder and the same session ID, as after a copy, cleaning one can move a file the other still needs.
+  - If a move fails, the file stays in place. Run apply again to retry. If you have removed the backup folder, apply reports the missing folder, drops the pending moves and continues.
+  - **The backup still holds chat data.** To restore it, restore the database and its `.records` copy if present, then copy the files from `.files/` back into the output folder. To discard this backup, remove all three together. Older backups and Hermes’ own history are separate copies.
 - `/lcm doctor clean lifecycle` - read-only scan for lifecycle rows with zero messages/nodes
 - `/lcm doctor clean lifecycle apply` - backup-first cleanup of empty lifecycle rows; requires `LCM_DOCTOR_CLEAN_APPLY_ENABLED=true`
 - `/lcm doctor dedupe` - read-only report of exact-copy markers: rows, rows hashed and not yet hashed, marked copies by role, and markers no longer in effect.
@@ -2554,9 +2567,6 @@ some exactness for full-corpus reach at much lower query cost:
   truncated to that many leading dimensions and renormalized before
   storage/quantization and before scoring search queries. The stored dimension is also part of the profile
   identity hash, so truncated vectors never mix with full-dimension ones.
-- `LCM_EMBEDDING_BINARY_PRESCREEN` (default `false`) writes the sign-bit
-  Hamming prescreen for float32 identities too (int8 identities always write
-  it), unlocking the two-stage KNN described below.
 - `LCM_KNN_PRESCREEN_MULTIPLIER` (default `4`) sets the two-stage KNN's stage-1
   prescreen breadth: `M = multiplier × k` lowest-Hamming-distance survivors are
   loaded and exact-rescored in stage 2. Larger values widen the approximate
@@ -2571,19 +2581,16 @@ whole corpus was reached, but stage-1 keeps only the closest `M` candidates
 before the exact rescore, so the result is an approximate top-k rather than the
 exhaustive top-k that exact-scan `coverage='full'` gives.
 
-**Safety design (flipping the prescreen flag never silently truncates a
-corpus).** `LCM_EMBEDDING_BINARY_PRESCREEN` growing a companion sign-bit table
-means a prescreen corpus must never be read as if it were a legacy
-binary-free float32 corpus. Flipping the flag on an already-populated float32
-identity therefore mints a **new, distinct profile identity** (folded into the
-identity hash) rather than adding sign-bits to the existing one in place. As a
-second, independent guard, the two-stage path only engages when the sign-bit
-table is a **complete** mirror of the vector table for that identity — every
-stored vector has a matching sign-bit row. If the two tables disagree (a
-partially-populated prescreen, or none at all), `knn` falls back to the
-existing exact bounded/full scan and reports honest `bounded`/`full` coverage
-instead of silently dropping rows the sign-bit table doesn't cover while still
-claiming `coverage='full'`.
+**An index from `LCM_EMBEDDING_BINARY_PRESCREEN`.** Up to v0.35.0 this setting wrote
+sign bits beside float32 vectors too. It was removed in v0.36.0. An index that was
+built with it stays in use, new vectors still get their sign bits, and nothing is
+embedded again. New indexes never get them. **Before going back to v0.35.0 or older,
+set it to `true` again:** without it the old version starts a new, empty index and
+embeds everything again. A
+cloud index gets no new sign bits, so it goes back to the exact scan with its first
+new vector. The two-stage path only engages when every stored vector has its
+sign-bit row; otherwise `knn` uses the exact bounded/full scan and reports honest
+`bounded`/`full` coverage.
 
 **Measured trade-offs (C1 bench, 92,997-vector real chunk archive, Voyage
 `voyage-context-3`, dim 1024):**
@@ -2591,21 +2598,19 @@ claiming `coverage='full'`.
 | Path | Coverage | Query latency (warm) | Peak RSS | recall@10 vs. exact |
 |---|---|---|---|---|
 | float32 full-scan (default) | `full` | ~195ms | ~3.3GB | — (exact) |
-| float32 + binary prescreen, two-stage | `full_approx` | ~67ms | ~279MB | 0.96 |
+| float32 with sign bits (index from before v0.36.0), two-stage | `full_approx` | ~67ms | ~279MB | 0.96 |
 | int8, two-stage | `full_approx` | ~65ms | ~279MB | 0.84 |
 
 The int8 path trades additional recall for roughly a quarter of the disk
 footprint of stored vectors (quantized bytes vs. float32), making it the option
-for installs with limited disk space; the float32+binary path keeps full-precision
-vectors on disk and gives up less recall for the same query-time and RAM win.
+for installs with limited disk space or memory.
 
-**Current limitation.** Enabling `LCM_EMBEDDING_BINARY_PRESCREEN` (or switching
-to `int8`) on an archive that is already fully embedded requires a full
+**Current limitation.** Switching to `int8` on an archive that is already fully embedded requires a full
 re-backfill under the newly-minted identity — there is no shipped operator path
-yet to derive the prescreen bits (or quantized vectors) locally from the
+yet to derive the quantized vectors locally from the
 existing float32 corpus without re-registering and re-running
 `/lcm embed backfill --apply` against the new identity. A local-derive
-migration path (computing sign-bits/quantization from already-stored float32
+migration path (computing quantization from already-stored float32
 vectors, no provider re-call) is planned but not yet built.
 
 ## Use LCM-X memory from Claude Code (read-only)
@@ -2714,7 +2719,10 @@ In `pre_llm_call`, Hermes can hold two texts for the current user message: the
 clean one in `user_message`, and the one the model sees in the last user row of
 `conversation_history` (with an image description, a quoted reply or a restart
 note, for example). LCM-X stores one or the other, depending on when it first
-reads the turn. If the two differ, make a key for each and try both.
+reads the turn. If the two differ, make a key for each and try both. If both keys
+answer and the rows differ, treat the message as unresolved: nothing says which one
+is right. For a message with an image link that also got context from a plugin, it
+can happen that neither key answers.
 
 Use `b` if you stamp before storage. It returns the earliest match from 5 seconds
 before the stamp to 24 hours after it. Use `a` if you stamp after storage. It
@@ -2722,10 +2730,14 @@ returns the latest match from 24 hours before the stamp to 5 seconds after it.
 Both windows include their endpoints and use the exact session ID. Under `a`,
 a copy stored again at a restart can be the answer. It holds the same text.
 
-An answer names a stored message with the same session, role and text. If that
-text occurs more than once in the window, it can be another occurrence: a "Done."
+An answer names a stored message of the same session and role whose text has this
+hash. If the text occurs more than once in the window, it can be another occurrence: a "Done."
 repeated within 5 seconds of the stamp, or an earlier or later one when the
-message itself was not stored with the same text.
+message itself was not stored with the same text. The 12 hex digits are the start of
+a hash. They make a chance match very unlikely, but they don't prove that the text
+is the same. If it matters, compare the stored text: `lcm_expand` takes the number
+behind `lcm:` as `store_id`. Start with `content_offset=0`, and while `has_more` is
+true, go on at `next_content_offset`.
 
 Some messages can remain unresolved because storage changes the content: text of
 more than about 100,000 characters or 25,000 tokens, tool results over the

@@ -89,7 +89,6 @@ class Transcript:
 
 @pytest.fixture
 def bind(tmp_path, monkeypatch):
-    monkeypatch.setenv("LCM_EXTRACTION_ENABLED", "false")
     monkeypatch.setenv("LCM_EMBEDDINGS_ENABLED", "false")
     monkeypatch.setenv("LCM_DATABASE_PATH", str(tmp_path / "lcm.db"))
     config = LCMConfig.from_env()

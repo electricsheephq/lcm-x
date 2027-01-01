@@ -445,8 +445,12 @@ def test_stub_vectors_are_no_measurement(tmp_path):
         assert not out.exists()
 
 
-def test_command_closed_schema(tmp_path):
+@pytest.mark.parametrize("legacy_block", [False, True])
+def test_command_closed_schema(tmp_path, legacy_block):
     data = record([ordinary(1, 0, changed(), changed()), ordinary(2, 1, changed(), changed())])
+    if not legacy_block:
+        for row in data["arms"]["rows"]:
+            del row["block"]
     source, output = tmp_path / "input.json", tmp_path / "output"
     source.write_text(json.dumps(data))
     args = ["stage0-read", "--record", str(source), "--split-seed", "0", "--out", str(output)]
@@ -454,6 +458,7 @@ def test_command_closed_schema(tmp_path):
     assert sorted(p.name for p in output.iterdir()) == ["stage0-reading.json", "stage0-reading.txt"]
     value = json.loads((output / "stage0-reading.json").read_text())
     read.validate(value, reading.PUBLIC, "output")
+    assert ("built" in value) is legacy_block
     report = (output / "stage0-reading.txt").read_text()
     assert len(report.splitlines()) <= 150
     assert "1 of 1" in report and reading.LOCAL in report and reading.GROUPS in report

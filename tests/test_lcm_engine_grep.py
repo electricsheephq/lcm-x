@@ -2215,7 +2215,7 @@ class TestHandleGrepExternalizedPayloads:
 
         assert "error" in searched
         assert "not readable" in searched["error"]
-        assert "not found" in expanded["error"]
+        assert "damaged" in expanded["error"]
 
     @pytest.mark.parametrize("sort", ["relevance", "hybrid"])
     def test_explicit_payload_limit_applies_after_native_byte_position_ordering(

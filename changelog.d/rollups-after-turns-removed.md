@@ -1,0 +1,1 @@
+- Changed: `LCM_ROLLUP_BUILDS_PER_TURN` (0 by default: more day, week and month texts after each turn) and `LCM_ROLLUP_LOOKBACK_DAYS` (how far back those builds looked) are gone. Both are still read, change nothing, and give one line in the log if they hold a non-default or invalid value. The texts are built after compactions and in the background, as before.

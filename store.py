@@ -10,9 +10,11 @@ retain their row identity (`store_id`) for DAG/source lookup.
 
 
 import hashlib
+import heapq
 import json
 import logging
 import math
+import re
 import secrets
 import sqlite3
 import threading
@@ -34,7 +36,12 @@ from .db_bootstrap import (
     configure_connection,
     ensure_external_content_fts,
     ensure_message_stem_fts,
+    ensure_message_trigram_fts, catch_up_trigrams, trigram_tail, dispatch_background_stem_backfill,
+    _failed_trigrams,
+    existing_sqlite_target,
     held_checkpoint,
+    writer_connection,
+    require_existing_db,
     mark_migration_step_complete,
     hold_store_locks,
     put_store_on_host_list,
@@ -65,6 +72,7 @@ from .search_query import (
     sanitize_like_query,
     AGE_DECAY_RATE,
     should_apply_directness_rank_adjustment,
+    SPACED_WORD_END, TRIGRAM_SCRIPT_RANGES, TRIGRAM_SCRIPT_RE, is_spaced_word, trigram_terms,
     widen_cyrillic_terms,
 )
 from .message_content import canonical_value, count_surrogates
@@ -83,6 +91,7 @@ from .head_copy import (
     _head_copy_candidate,
     _head_copy_shape_sql,
     exclude_head_copies,
+    head_copies_in_list,
     is_known_head_copy,
     known_head_copy_ids,
 )
@@ -130,7 +139,8 @@ def ledger_digest(salt: bytes, *parts) -> bytes:
 
 
 _MESSAGE_ROLE_BIAS_SQL = "CASE m.role WHEN 'user' THEN 0 WHEN 'assistant' THEN 1 WHEN 'tool' THEN 2 ELSE 1 END"
-_OWN_TOOL_NAMES = frozenset(spec.name for spec in TOOL_REGISTRY)
+# Stored answers from tools removed in v0.36.0 still rank as copies of their source rows.
+_OWN_TOOL_NAMES = frozenset({*(spec.name for spec in TOOL_REGISTRY), "lcm_memory", "lcm_query_state", "lcm_retrieve"})
 _OPENED_OUTPUT = "externalized_ref"  # stands in the first 40 characters of an answer that opens a saved output
 _MESSAGE_TIME_COLUMNS = ("ingested_at", "observed_at", "observed_at_source")
 _MESSAGE_SELECT_COLUMNS = (
@@ -297,6 +307,10 @@ def _fetch_ranked_search_rows(conn: sqlite3.Connection, sql: str, args: list[Any
 
 _RANK_FIRST_KEYS = 20_000  # Best-ranked ids kept before any message row is read.
 _RANK_FIRST_RANGE_IDS = 100_000  # A larger range passes enough of the best ids without its own set.
+# Reading a message for a question costs 6 + its pieces in looks, and one look as much as three places of a short word
+# in the index. The cheaper way answers. Measured with 200,000 Chinese messages of 300 characters. Counting all places
+# of a very common character takes 0.14 s there; up to 240,000 looks (0.2 s) a few of them have to be enough.
+_SCAN_BASE, _WALK_PLACES, _SCAN_PAGE, _FEW_LOOKS = 6, 3, 500, 240_000
 _RANK_FIRST_FEW_MATCHES = 1_000  # Up to here, finding the messages of a range can cost more than it saves.
 _RANK_FIRST_RANGE_SESSIONS = 10_000  # With more sessions, finding them all costs more than the range saves.
 
@@ -331,6 +345,17 @@ def _written_range_sql(
     size = conn.execute(f"SELECT count(*) FROM (SELECT 1 FROM ({sql}) LIMIT ?)",
                         [*args, _RANK_FIRST_RANGE_IDS + 1]).fetchone()[0]
     return (sql, args) if size <= _RANK_FIRST_RANGE_IDS else None
+
+
+@dataclass(frozen=True)
+class _AskedPieces:
+    """A question for ``MessageStore._best_by_pieces``."""
+    pieces: list[str]  # texts to find anywhere in a message
+    words: list[str]  # words and quoted phrases for the word index
+    first: int  # the first and the last id
+    last: int
+    indexed: bool  # look into the trigram index, or read every message between the two ids
+    by_places: bool  # every place of a piece counts one point; else the piece counts once, by how rare it is
 
 
 def _range_ids_sql(
@@ -678,6 +703,19 @@ def build_message_stem_fts_spec() -> ExternalContentFtsSpec:
     )
 
 
+def build_message_trigram_fts_spec(write_lock=None) -> ExternalContentFtsSpec:
+    """Pad by two spaces so even the last character begins a searchable piece."""
+    script = f"GLOB '*[{TRIGRAM_SCRIPT_RANGES}]*'"
+    return ExternalContentFtsSpec(
+        table_name="messages_fts_tri", content_table="messages_tri_text",
+        content_rowid="store_id", indexed_column="content", tokenize="trigram",
+        state_key="fts_tri", partial=True, write_lock=write_lock,
+        setup_sql="CREATE VIEW IF NOT EXISTS messages_tri_text AS "
+                  f"SELECT store_id, content || '  ' AS content FROM messages WHERE content {script}",
+        trigger_sqls=(),  # No reader or other writer depends on a trigram tokenizer.
+    )
+
+
 def delete_message_relations(conn: sqlite3.Connection, rows_sql: str, args: tuple = ()) -> None:
     """#436 T7: the ``message_relations`` of rows about to be deleted (``rows_sql`` selects their
     store_ids) go with them, on the caller's connection and transaction: a store_id reused after the
@@ -850,10 +888,152 @@ def register_session_purge(name: str, purge: Callable[[sqlite3.Connection, str, 
     _SESSION_PURGES[name] = purge  # keyed by name: a reloaded module replaces its purge
 
 
-def run_session_purges(
-    conn: sqlite3.Connection, sessions_sql: str, args: tuple = (), *, preserve_summary_nodes: bool = False,
-) -> None:
+_DELETED_WORDS = "deleted_words_pending"
+
+
+@contextmanager
+def session_deletion(store):
+    """Keep row scrubbing inside the owner's transaction. Merge search segments only after it commits."""
+    with store._write_lock:
+        conn = store.connection
+        previous = conn.execute("PRAGMA main.secure_delete").fetchone()[0]
+        try:
+            conn.execute("PRAGMA main.secure_delete=ON")
+            # A caller may catch a failed deletion inside its own atomic block. It must never
+            # commit blank text in place of a message that the DELETE failed to remove.
+            nested = TransactionOwner.owns_connection(conn)
+            isolate = _sqlite_savepoint(conn, abort_on_cleanup_failure=True) if nested else nullcontext()
+            with store.atomic(immediate=True), isolate:
+                yield
+                if getattr(store, "_trigram_usable", False):
+                    _delete_trigrams(conn)
+                if (conn.execute("PRAGMA database_list").fetchone()[2]
+                        and _records_has_table(conn, "metadata") and _records_has_table(conn, "messages_fts")):
+                    # A second deletion during a merge must keep its own retry. No session text in this marker.
+                    conn.execute("INSERT OR REPLACE INTO metadata(key,value) VALUES(?,?)",
+                                 (_DELETED_WORDS, secrets.token_hex(16)))
+        finally:
+            conn.execute("PRAGMA main.secure_delete=" + ("FAST" if previous == 2 else str(previous)))
+
+
+def delete_message_rows(conn, predicate, args=()):
+    # SQLite 3.45.1 can move rows through the free area of a live leaf while rebalancing, even with
+    # secure_delete. Blank their text at the same byte lengths before any row leaves the tree. The
+    # original text reaches the index triggers and the records purge has already captured its owners.
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(messages)")}
+    # Keep the exact row ids for both statements. Blanking the owner invalidates the session predicate.
+    ids = conn.execute(f"SELECT json_group_array(store_id) FROM messages WHERE {predicate}", args).fetchone()[0]
+    predicate, args = "store_id IN (SELECT value FROM json_each(?))", (ids,)
+    fields = ("session_id", "conversation_id", "content", "tool_calls", "tool_call_id",
+              "tool_name", "sender_id", "sender_source")
+    blank = ", ".join(f"{key}=CAST(zeroblob(length(CAST({key} AS BLOB))) AS TEXT)"
+                      for key in fields if key in columns)
+    if blank:
+        blanked = conn.execute(f"UPDATE messages SET {blank} WHERE {predicate}", args).rowcount
+    cur = conn.execute(f"DELETE FROM messages WHERE {predicate}", args)
+    if _records_has_table(conn, "lcm_chunk_meta"):
+        gone = "SELECT chunk_id,identity_hash FROM lcm_chunk_meta WHERE store_id NOT IN (SELECT store_id FROM messages)"
+        for table in ("lcm_chunk_vectors", "lcm_chunk_binary", "lcm_chunk_meta"):
+            if _records_has_table(conn, table):
+                conn.execute(f"DELETE FROM {table} WHERE (chunk_id,identity_hash) IN ({gone})")
+        conn.execute("UPDATE lcm_embedding_profile SET data_version=data_version+1")
+    if blank and blanked != cur.rowcount:
+        raise sqlite3.IntegrityError("incomplete session deletion")
+    return cur
+
+
+def _delete_trigrams(conn):
+    # The normal queue is connection-local. Losing it between commits would leave orphaned postings.
+    deleted = "SELECT id FROM tri_changes WHERE NOT EXISTS (SELECT 1 FROM messages WHERE store_id=id)"
+    if not conn.execute(deleted + " LIMIT 1").fetchone():
+        return
+    # SQLite 3.45.1 reports a malformed external index after secure-delete of its last trigram row.
+    # Use ordinary delete records here and merge them like the other indexes. Restore the writer option.
+    conn.execute("INSERT INTO messages_fts_tri(messages_fts_tri, rank) VALUES('secure-delete',0)")
+    conn.execute(f"""INSERT INTO messages_fts_tri(messages_fts_tri,rowid,content)
+        SELECT 'delete', id, prior || '  ' FROM tri_changes WHERE id IN ({deleted})
+        AND id IN (SELECT id FROM messages_fts_tri_docsize)""")
+    conn.execute(f"DELETE FROM tri_changes WHERE id IN ({deleted})")
+    conn.execute("INSERT INTO messages_fts_tri(messages_fts_tri, rank) VALUES('secure-delete',1)")
+
+
+def _finish_deleted_words(path):
+    """No changes to the ordinary FTS5 file format, including on rollback to an older reader."""
+    database, uri = existing_sqlite_target(path)
+    with closing(writer_connection(database, uri=uri, timeout=0.05, isolation_level="IMMEDIATE")) as conn:
+        marker = conn.execute("SELECT value FROM metadata WHERE key=?", (_DELETED_WORDS,)).fetchone()
+        if not marker:
+            return
+        conn.execute("PRAGMA main.secure_delete=ON")
+        for name in ("messages_fts", "messages_fts_stem", "nodes_fts", "messages_fts_tri"):
+            if not _records_has_table(conn, name):
+                continue
+            # FTS5 incremental optimize. The negative first chunk includes every existing segment.
+            # Give another writer time to acquire the lock between chunks, even with SQLite's busy backoff.
+            pages = -16
+            while True:
+                before = conn.total_changes
+                with conn:
+                    conn.execute(f"INSERT INTO {name}({name},rank) VALUES('merge',?)", (pages,))
+                if conn.total_changes - before < 2:
+                    break
+                pages = 16
+                time.sleep(0.002)
+        # On SQLite with the WAL-reset bug only a guarded PASSIVE checkpoint is safe. Recycle the
+        # copied frames with the next write, just as _flush_trigrams does. A pinned reader defers cleanup.
+        if not held_checkpoint(conn, wait=0, mode="TRUNCATE"):
+            logger.warning("LCM deletion committed. A busy journal needs cleanup on the next open.")
+            return
+        conn.execute("PRAGMA journal_size_limit=0")
+        with conn:
+            conn.execute("DELETE FROM metadata WHERE key=? AND value=?", (_DELETED_WORDS, marker[0]))
+        held_checkpoint(conn, wait=0, mode="TRUNCATE")
+
+
+def _resume_deleted_words(conn):
+    try:
+        if not _records_has_table(conn, "metadata") or not conn.execute(
+                "SELECT 1 FROM metadata WHERE key=?", (_DELETED_WORDS,)).fetchone():
+            return
+        path = conn.execute("PRAGMA database_list").fetchone()[2]
+        if path and not conn.in_transaction:
+            _finish_deleted_words(path)
+            # On SQLite 3.45.1 integrity_check reads stale segment data after a merge on another
+            # connection until FTS5 sees the new data version through its normal query path.
+            for name in ("messages_fts", "messages_fts_stem", "nodes_fts", "messages_fts_tri"):
+                if _records_has_table(conn, name):
+                    conn.execute(f"SELECT rowid FROM {name} WHERE {name} MATCH 'x' LIMIT 1").fetchone()
+    except (sqlite3.Error, OSError) as exc:
+        logger.warning("LCM deletion committed. Word cleanup deferred (%s).", type(exc).__name__)
+
+
+def session_purges_committed(conn: sqlite3.Connection, *, doctor=False) -> None:
+    """Both delete paths call this once the deletion is stored: only now does no other process see the rows any more.
+    A purge with something left to do then has it as its ``after_commit``."""
+    if TransactionOwner.owns_connection(conn):
+        owner = next(item for item in TransactionOwner._active_owners.get() if item.owns(conn))
+        owner.on_commit.append(lambda: session_purges_committed(conn))
+        return
     for name, purge in tuple(_SESSION_PURGES.items()):
+        if doctor and name == "prepared_summaries":
+            continue
+        getattr(purge, "after_commit", lambda _conn: None)(conn)
+    _resume_deleted_words(conn)
+
+
+def run_session_purges(
+    conn: sqlite3.Connection, sessions_sql: str, args: tuple = (), *, preserve_summary_nodes: bool = False, doctor=False
+) -> None:
+    if not preserve_summary_nodes and _records_has_table(conn, "lcm_rollups"):
+        # Invalidating a rollup alone leaves its full text in the live row.
+        if _records_has_table(conn, "lcm_rollup_sources"):
+            conn.execute("DELETE FROM lcm_rollup_sources WHERE rollup_id IN "
+                         f"(SELECT rollup_id FROM lcm_rollups WHERE scope IN ({sessions_sql}))", args)
+        conn.execute(f"DELETE FROM lcm_rollups WHERE scope IN ({sessions_sql})", args)
+    for name, purge in tuple(_SESSION_PURGES.items()):
+        # Doctor deletes coverage with each node and checks prepared pieces against the surviving rows.
+        if doctor and name in ("legacy_coverage_line", "prepared_summaries"):
+            continue
         if preserve_summary_nodes and name == "legacy_coverage_line":
             continue
         purge(conn, sessions_sql, args)
@@ -1007,6 +1187,7 @@ class RecordsWriter:
         return None
 
     def _complete(self, canonical, token=None):
+        self.connection.execute("PRAGMA main.secure_delete=ON")
         # Absence of a matching owner only completes an explicit purge intent.
         # An unattached record with no intent is NEVER swept.
         query = "SELECT * FROM _records_purge_intents" + (" WHERE token=?" if token is not None else "")
@@ -1170,6 +1351,7 @@ def _purge_records(conn, sessions_sql, args):
                 raise RecordsFormatError(version)
         with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True,
                                      timeout=RECORDS_PURGE_BUSY_MS / 1000)) as side:
+            side.execute("PRAGMA main.secure_delete=ON")
             side.execute("BEGIN IMMEDIATE")
             try:
                 version = side.execute("PRAGMA user_version").fetchone()[0]
@@ -1240,7 +1422,8 @@ class MessageStore:
             register_store_check_name(self.db_identity)  # the owner probe opens the resolved path
         if store_guard is not None:
             store_guard(self.db_identity)
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        if not require_existing_db():
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._ingest_protection_config = ingest_protection_config or LCMConfig(database_path=str(self.db_path))
         if event_time_dates is None:
             event_time_dates = (
@@ -1278,22 +1461,37 @@ class MessageStore:
 
     def hold_locks(self) -> None:
         """For a process in which other code may open the store's files: see ``hold_store_locks``. ``close`` ends it."""
+        self._held_locks_enabled = True
         if not self._file_locks:
             self._file_locks = {}
             hold_store_locks(self._conn, self.db_identity, self._file_locks)
 
-    def _init_db(self):
+    def _open_store_connection(self, *, require_existing: bool = False) -> None:
+        target_path = self.db_path if str(self.db_path) == ":memory:" else Path(self.db_identity)
+        if require_existing or require_existing_db():
+            database, use_uri = existing_sqlite_target(target_path)
+        else:
+            database, use_uri = str(target_path), False
+        connect_kwargs: tuple[tuple[str, object], ...] = (
+            ("timeout", 5.0), ("check_same_thread", False), ("isolation_level", "IMMEDIATE"),
+        )
+        if use_uri:
+            connect_kwargs = (*connect_kwargs, ("uri", True))
         # #1159: reserve the write lock before FTS5 can read during re-prepare.
         open_connection(ConnectionPolicy(
-            database=str(self.db_path),
-            connect_kwargs=(
-                ("timeout", 5.0), ("check_same_thread", False), ("isolation_level", "IMMEDIATE"),
-            ),
+            database=database,
+            connect_kwargs=connect_kwargs,
             before_row_factory=(refuse_schema_version_too_new, configure_connection),
             row_factory=None,
             on_open=lambda conn: setattr(self, "_conn", conn),
             on_setup_error=None,
         ))
+
+    def _init_db(self):
+        self._open_store_connection(require_existing=False)
+        self._init_schema()
+
+    def _init_schema(self):
         self._conn.executescript("""
             CREATE TABLE IF NOT EXISTS messages (
                 store_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1345,6 +1543,12 @@ class MessageStore:
         self._conn.commit()
         # False: a busy writer deferred stem init, so this handle reads only the plain index.
         self._stem_usable = ensure_message_stem_fts(self._conn, build_message_stem_fts_spec())
+        self._setup_trigrams()
+        _resume_deleted_words(self._conn)
+
+    def _setup_trigrams(self):
+        # The change queue and both triggers belong to this connection, even on an existing store.
+        self._trigram_usable = ensure_message_trigram_fts(self._conn, build_message_trigram_fts_spec(self._write_lock))
 
     def _ensure_source_column(self) -> None:
         columns = {
@@ -1698,7 +1902,7 @@ class MessageStore:
 
     def delete_session_messages(self, session_id: str) -> int:
         """Delete all messages for a session. Returns count deleted."""
-        with self.atomic(immediate=True):
+        with session_deletion(self):
             delete_ingest_ledger_rows(self._conn, "SELECT store_id FROM messages WHERE session_id = ?", (session_id,))
             delete_message_relations(self._conn, "SELECT store_id FROM messages WHERE session_id = ?", (session_id,))
             delete_host_uid_bindings(self._conn, "SELECT store_id FROM messages WHERE session_id = ?", (session_id,))
@@ -1706,12 +1910,10 @@ class MessageStore:
             delete_chunk_inflight(self._conn, "SELECT store_id FROM messages WHERE session_id = ?", (session_id,))
             delete_session_lineage(self._conn, "SELECT ?", (session_id,))
             run_session_purges(self._conn, "SELECT ?", (session_id,), preserve_summary_nodes=True)
-            cur = self._conn.execute(
-                "DELETE FROM messages WHERE session_id = ?",
-                (session_id,),
-            )
+            cur = delete_message_rows(self._conn, "session_id = ?", (session_id,))
             deleted = cur.rowcount if cur.rowcount is not None else 0
-            return deleted
+        session_purges_committed(self._conn)
+        return deleted
 
     def gc_externalized_tool_result(
         self,
@@ -1951,16 +2153,7 @@ class MessageStore:
             time_to=time_to,
         )
         with self._read_snapshot():
-            exclude_head_copies(where, args, self._session_load_copy_ids(session_id, roles, where, args))
-            return self._count_session_rows(where, args)
-
-    def _session_load_copy_ids(self, session_id, roles, where, args):
-        if roles and "user" not in roles:
-            return set()
-        has_candidate = self._conn.execute(
-            f"SELECT 1 FROM messages WHERE {' AND '.join(where)} AND {_head_copy_shape_sql()} LIMIT 1", args
-        ).fetchone()
-        return known_head_copy_ids(self._conn, session_id) if has_candidate else set()
+            return self._count_session_rows(where, args) - len(head_copies_in_list(self._conn, where, args)[0])
 
     def _count_session_rows(self, where, args):
         return int(
@@ -1971,12 +2164,15 @@ class MessageStore:
         )
 
     def load_recall_session_page(self, session_id, *, after_store_id, limit, roles, time_from, time_to):
-        """Return the recallable row count and page from one read snapshot."""
+        """Return the recallable row count, the page and where the words begin behind a stored summary head,
+        by row id, from one read snapshot."""
         where, args = self._session_load_where(session_id, roles=roles, time_from=time_from, time_to=time_to)
         with self._read_snapshot():
-            exclude_head_copies(where, args, self._session_load_copy_ids(session_id, roles, where, args))
-            total = self._count_session_rows(where, args)
-            return total, self._load_session_page(where, args, after_store_id, limit)
+            copies, starts = head_copies_in_list(self._conn, where, args)
+            total = self._count_session_rows(where, args) - len(copies)
+            exclude_head_copies(where, args, copies)
+            rows = self._load_session_page(where, args, after_store_id, limit)
+            return total, rows, starts
 
     def load_session_page(
         self,
@@ -2168,8 +2364,12 @@ class MessageStore:
     def write_generation(self) -> tuple:
         """A token that changes whenever a committed write may have changed rows this connection reads:
         this connection's own writes (``total_changes``) and another connection's commits
-        (``PRAGMA data_version``)."""
-        return self._conn.total_changes, self._conn.execute("PRAGMA data_version").fetchone()[0]
+        (``PRAGMA data_version``), scoped by reopen epoch after connection release."""
+        data_version = self._conn.execute("PRAGMA data_version").fetchone()[0]
+        epoch = getattr(self, "_connection_epoch", 0)
+        if epoch:
+            return self._conn.total_changes, (epoch, data_version)
+        return self._conn.total_changes, data_version
 
     # -- #436 identity anchor: host-time lookup and message relations ---------
 
@@ -2376,23 +2576,42 @@ class MessageStore:
                 out.setdefault(str(uid), []).append((int(store_id), str(kind)))
         return out
 
-    def stuck_window_uid_witnesses(self, lineage_key: str | None, uids) -> dict[str, int]:
-        """Only a single canonical stored_new binding for both the uid and its row qualifies."""
+    def stuck_window_uid_witnesses(self, lineage_key: str | None, uids, sessions=None) -> dict[str, int]:
+        """Only a single canonical stored_new binding for both the uid and its row qualifies.
+
+        When ``sessions`` is provided, both the candidate row and any competing binding for the same
+        lineage/uid must live in those sessions (missing message rows still fail closed).
+        """
         if not lineage_key or not uids or not self._host_uid_table_exists():
             return {}
-        uids, out = sorted(uids), {}
+        scope_json = None
+        if sessions is not None:
+            scope = sorted({str(s) for s in sessions if s})
+            if not scope:
+                return {}
+            scope_json = json.dumps(scope)
+        scoped = scope_json is not None
+        cte = "WITH scope(session_id) AS (SELECT value FROM json_each(?)) " if scoped else ""
+        row_join = "JOIN messages bm ON bm.store_id = b.store_id " if scoped else ""
+        row_scope = "AND bm.session_id IN (SELECT session_id FROM scope) " if scoped else ""
+        other_join = "LEFT JOIN messages om ON om.store_id = other.store_id " if scoped else ""
+        other_scope = "AND (om.store_id IS NULL OR om.session_id IN (SELECT session_id FROM scope))" if scoped else ""
+        scope_args = (scope_json,) if scoped else ()
+        uids, out = sorted(set(uids)), {}
         for start in range(0, len(uids), 500):
             chunk = uids[start:start + 500]
-            for uid, store_id in self._conn.execute(
-                f"SELECT b.uid, b.store_id FROM host_uid_bindings b "
+            sql = (
+                f"{cte}SELECT b.uid, b.store_id FROM host_uid_bindings b {row_join}"
                 f"WHERE b.lineage_key = ? AND b.uid IN ({','.join('?' * len(chunk))}) "
                 "AND b.kind = 'canonical' AND b.proof_kind = 'stored_new' "
+                f"{row_scope}"
                 "AND NOT EXISTS (SELECT 1 FROM host_uid_bindings other "
                 "WHERE other.store_id = b.store_id AND other.rowid != b.rowid) "
-                "AND NOT EXISTS (SELECT 1 FROM host_uid_bindings other "
-                "WHERE other.lineage_key = b.lineage_key AND other.uid = b.uid AND other.rowid != b.rowid)",
-                [lineage_key, *chunk],
-            ):
+                f"AND NOT EXISTS (SELECT 1 FROM host_uid_bindings other {other_join}"
+                "WHERE other.lineage_key = b.lineage_key AND other.uid = b.uid AND other.rowid != b.rowid "
+                f"{other_scope})"
+            )
+            for uid, store_id in self._conn.execute(sql, [*scope_args, lineage_key, *chunk]):
                 out[uid] = int(store_id)
         return out
 
@@ -2561,6 +2780,31 @@ class MessageStore:
                     canonical_stamps[int(store_id)] = row.get("observed_at")
                     found[(int(store_id), float(stamp))] = {**row, "observed_at": float(stamp)}
         return _ObservedAtRows([found[key] for key in sorted(found)], canonical_stamps)
+
+    def find_user_texts_at(self, conversation_id: str, session_id: str, observed_ats: List[float]) -> Dict[float, List[str]]:
+        """``{observed_at: [text, ...]}`` of the session's user rows whose own host clock is one of ``observed_ats``, in
+        store order. Waits for an open ingest of another thread: a row it takes back was never there. Goes by the clock when
+        the index for it is there (made for the identity anchor, on first use, maybe by an earlier process), else by the
+        session."""
+        found: Dict[float, List[str]] = {}
+        values = sorted(set(observed_ats))
+        with self._write_lock:
+            for start in range(0, len(values), 500):
+                chunk = values[start:start + 500]
+                params = [_normalize_conversation_id_value(conversation_id), session_id, *chunk]
+                sql = (
+                    "SELECT observed_at, content FROM messages INDEXED BY {} WHERE conversation_id IN (?, '') "
+                    f"AND session_id = ? AND role = 'user' AND observed_at IN ({','.join('?' * len(chunk))}) ORDER BY store_id"
+                )
+                try:
+                    rows = self._conn.execute(sql.format("idx_msg_conversation_observed"), params)
+                except sqlite3.OperationalError as exc:  # not made yet: a statement that names it is not prepared
+                    if "no such index" not in str(exc):
+                        raise
+                    rows = self._conn.execute(sql.format("idx_msg_session"), params)
+                for observed_at, text in rows:
+                    found.setdefault(observed_at, []).append(text or "")
+        return found
 
     def add_message_relations(self, groups: List[List[tuple]]) -> int:
         """Append relation GROUPS; each group is ``[(store_id, kind, related_store_id, ordinal,
@@ -3011,6 +3255,77 @@ class MessageStore:
     def _commit(self) -> None:
         """Commit a standalone helper; an enclosing atomic block owns its commit."""
         self._transaction_owner.commit(self._conn)
+        self._flush_trigrams()
+
+    def _catch_up_for_search(self, deadline: float = math.inf) -> bool:
+        # Leave room for a page and the search itself. A busy writer owns even the connection's reads.
+        if getattr(self, "_trigram_readonly", False):
+            return not trigram_tail(self._conn)
+        if deadline - time.monotonic() < 0.1 or not self._write_lock.acquire(blocking=False):
+            dispatch_background_stem_backfill(self.db_identity, build_message_trigram_fts_spec(self._write_lock))
+            return False
+        try:
+            if not trigram_tail(self._conn):
+                return True
+            if self._conn.in_transaction or self._conn.execute("PRAGMA query_only").fetchone()[0]:
+                return False
+            with _temporary_sqlite_busy_timeout([self._conn], 50):
+                if catch_up_trigrams(self._conn, build_message_trigram_fts_spec()):
+                    return True
+            self._index_after_turn()
+            return False
+        finally:
+            self._write_lock.release()
+
+    def _index_after_turn(self) -> None:
+        if self._trigram_usable and trigram_tail(self._conn):
+            dispatch_background_stem_backfill(self._conn, build_message_trigram_fts_spec(self._write_lock))
+
+    def _flush_trigrams(self):
+        # Even SQLITE_FULL can roll the transaction back. Wait for the outermost commit.
+        conn = self._conn
+        if not getattr(self, "_trigram_usable", False):
+            return
+        if self.db_identity in _failed_trigrams or conn.in_transaction:
+            return
+        try:
+            # A Python callback from a trigger could deadlock a reader on this shared connection (#2293).
+            if not conn.execute("SELECT 1 FROM tri_changes LIMIT 1").fetchone():
+                return
+            # On SQLite with the WAL-reset bug held_checkpoint only permits PASSIVE. Let SQLite
+            # retire the old frames on the next write, unless a reader still needs them.
+            limit = conn.execute("PRAGMA journal_size_limit").fetchone()[0]
+            with suppress(sqlite3.Error):
+                held_checkpoint(conn, wait=0)
+            conn.execute("PRAGMA journal_size_limit=0")
+            try:
+                with conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    conn.execute("""INSERT INTO messages_fts_tri(messages_fts_tri, rowid, content)
+                        SELECT 'delete', id, prior || '  ' FROM tri_changes WHERE prior IS NOT NULL
+                        AND id IN (SELECT id FROM messages_fts_tri_docsize)""")
+                    conn.execute("""INSERT INTO messages_fts_tri(rowid, content)
+                        SELECT store_id, content FROM messages_tri_text WHERE store_id IN (SELECT id FROM tri_changes)
+                        AND store_id NOT IN (SELECT id FROM messages_fts_tri_docsize)""")
+                    conn.execute("DELETE FROM tri_changes")
+            finally:
+                conn.execute(f"PRAGMA journal_size_limit={limit}")
+            with suppress(sqlite3.Error), _temporary_sqlite_busy_timeout([conn], 0):
+                held_checkpoint(conn, wait=0, mode="TRUNCATE")
+        except sqlite3.Error as exc:
+            with suppress(sqlite3.Error), _temporary_sqlite_busy_timeout([conn], 50):
+                with conn:
+                    conn.execute("UPDATE metadata SET value='reset' WHERE key='fts_tri_state'")
+                    conn.execute("DELETE FROM tri_changes")
+                if conn.execute("SELECT 1 FROM messages_fts_tri_data WHERE id=1").fetchone():
+                    dispatch_background_stem_backfill(conn, build_message_trigram_fts_spec(self._write_lock))
+                    return
+            self._trigram_usable = False
+            _failed_trigrams.add(self.db_identity)
+            logger.warning("Trigram writes disabled until restart: %s", exc)
+            with suppress(sqlite3.Error):
+                for event in ("update", "delete"):
+                    conn.execute(f"DROP TRIGGER IF EXISTS temp.msg_fts_tri_{event}")
 
     def _ingest_transaction_lost(self, conn=None):
         """True when a required transaction is gone (SQLite aborted it). A lazy ingest attempt before its first
@@ -3280,6 +3595,7 @@ class MessageStore:
                     raise
                 if not self._transaction_owner.owns_connection(conn):
                     self._publish_ingest_schemas()
+                    self._flush_trigrams()
                 if self._manual_chunk_backlog_pending:
                     self._mark_manual_chunk_backlog()
         return marked()
@@ -3517,10 +3833,11 @@ class MessageStore:
         )
 
     def _stem_state(self) -> str:
-        if not getattr(self, "_stem_usable", True):
-            return ""
+        return self._index_state("fts_stem_state") if getattr(self, "_stem_usable", True) else ""
+
+    def _index_state(self, key: str) -> str:
         try:
-            row = self._conn.execute("SELECT value FROM metadata WHERE key='fts_stem_state'").fetchone()
+            row = self._conn.execute("SELECT value FROM metadata WHERE key=?", (key,)).fetchone()
         except sqlite3.Error:
             return ""
         return str(row[0]) if row else ""
@@ -3534,10 +3851,259 @@ class MessageStore:
         not answer as complete, so the plain index answers instead."""
         if term_notes is not None:
             kwargs["term_notes"] = term_notes
+        if stemmed and kwargs.get("allow_operators") and not kwargs.get("agent_operators"):
+            results = self._search_trigrams(query, *args, **kwargs)
+            if results is not None:
+                return results
         results = self._search_fts(query, *args, stemmed=stemmed, **kwargs)
         if self._last_fts_index == "stem" and self._stem_state() != "ready":
             results = self._search_fts(query, *args, stemmed=False, **kwargs)
         return results
+
+    def _search_trigrams(self, query: str, *args: Any, **kwargs: Any) -> List[Dict[str, Any]] | None:
+        """Also ask the word index about other scripts. Return None to use the ordinary search."""
+        pieces, pairs, words = trigram_terms(query)
+        usable = getattr(self, "_trigram_usable", True) and getattr(self, "_fts_usable", True)
+        if not (pieces or pairs) or not usable or self._index_state("fts_tri_state") != "ready":
+            return None
+        first, last, count = self._trigram_range(*args, **kwargs)
+        # Short words alone are ranked as the character scan ranks them. It finds nothing for a whole sentence.
+        by_places = not (pieces or words or any(map(is_spaced_word, pairs)) or contains_risky_fts_ascii(query))
+        like = {key: value for key, value in kwargs.items() if key not in ("allow_operators", "agent_operators")}
+        like["_include_excerpt"] = like.pop("_include_like_excerpt", False)
+        try:
+            if not self._catch_up_for_search():
+                return None
+            if len(pieces) > 48:
+                # The vocabulary lists only triples. Reserve whole quoted phrases for the exact MATCH.
+                quoted = [p for p in pieces if len(p) > 3 and TRIGRAM_SCRIPT_RE.search(p)]
+                pieces = self._rarest_pieces(pieces)
+                if not (pieces or pairs or words):
+                    return None
+                pieces = (quoted + pieces)[:48 - len(pairs)]
+            indexed = self._index_is_quicker(pairs, count * (_SCAN_BASE + len(pieces) + len(pairs)))
+            asked = _AskedPieces([*pieces, *pairs], words if len(words) <= 48 else words[:24] + words[-24:],
+                                 first, last, indexed, by_places)
+            results = self._search_like(query, *args, _pieces=asked, **like)
+        except (sqlite3.Error, ValueError) as exc:  # ValueError: a stored text that is no text
+            if getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_INTERRUPT:
+                raise
+            logger.warning("Trigram index not readable, searching without it: %s", exc)
+            return None
+        if self._index_state("fts_tri_state") != "ready":
+            return None
+        self._last_fts_index = "trigram" if indexed else "plain"
+        return results
+
+    def _trigram_range(self, first_filter: str | None = None, *_: Any, session_id: str | None = None,
+                       time_from: float | None = None, time_to: float | None = None, **__: Any) -> tuple[int, int, int]:
+        """(first id, last id, how many) of the messages that a session and a time range let through; without either all.
+        Counted in the time indexes where these can, which may give a few more."""
+        if (session_id := first_filter if session_id is None else session_id) is None and time_from is None and time_to is None:
+            newest = self._conn.execute("SELECT max(store_id) FROM messages").fetchone()[0] or 0
+            return 0, newest, newest
+        has_observed_at = "observed_at" not in self._search_missing_time_columns()
+        # The word index's MATCH and write-time shortcuts don't describe a question split into pieces.
+        listed = None if session_id is not None or not has_observed_at else _dated_ids_sql(
+            self._conn, time_from, time_to, event_time=self._event_time_dates)
+        each = "DISTINCT store_id"
+        if listed is None:
+            each = "*"
+            where, args = ["session_id = ?"] if session_id is not None else [], [session_id] if session_id is not None else []
+            event_time = _message_event_time_sql(enabled=self._event_time_dates, has_observed_at=has_observed_at)
+            for limit, compare in ((time_from, ">="), (time_to, "<=")):
+                if limit is not None:
+                    where.append(f"{event_time} {compare} ?")
+                    args.append(limit)
+            listed = f"SELECT store_id FROM messages WHERE {' AND '.join(where)}", args
+        count, first, last = self._conn.execute(
+            f"SELECT count({each}), min(store_id), max(store_id) FROM ({listed[0]})", listed[1]).fetchone()
+        return first or 0, last or 0, count
+
+    def _best_by_pieces(self, where: str, args: list[Any], asked: "_AskedPieces", limit: int,
+                        sort: str | None) -> dict[int, tuple[float, list[str]]]:
+        """The ``limit`` best messages: id -> (score, its pieces, the rarest first).
+
+        A piece counts once a message, and more the fewer messages hold it; or every place of it counts one point.
+        With words of another script there are two rankings, merged by place: the messages that share something of the
+        question's own script, and those that share such a word, by these first. One in English shares nothing else.
+        Rows come packed, since every single one fetched can cost a wait for Python's lock."""
+        pieces, first, last = [piece.lower() for piece in asked.pieces], asked.first, asked.last
+        held: dict[int, int] = {}  # message -> its pieces, one bit each
+        points: Counter[int] = Counter()
+        rows: list[list[Any]] = []
+
+        def read(sql: str, values: list[Any]) -> list[Any]:
+            return json.loads(self._conn.execute(f"SELECT json_group_array(json_array({sql}", values).fetchone()[0])
+
+        texts, with_word = list(pieces), Counter()
+        for word in asked.words:
+            text = word.strip('"').lower()
+            if text not in texts:
+                texts.append(text)
+            bit = 1 << texts.index(text)
+            for store_id in self._messages_with_word(word, first, last):
+                with_word[store_id] |= bit
+        if asked.indexed:
+            count = last - first + 1  # the messages between the two ids: these are looked up, whatever their dates
+            held.update(with_word)
+            for bit, piece in enumerate(pieces):
+                found = self._messages_with_piece(piece, first, last, every_place=asked.by_places)
+                if asked.by_places:
+                    points.update(found)
+                else:
+                    for store_id in found:
+                        held[store_id] = held.get(store_id, 0) | 1 << bit
+            if asked.by_places and len(pieces) == 1:
+                points.update(dict.fromkeys(self._messages_that_say_only(pieces[0]), 0.5))
+        else:
+            looks = [(1 << bit, piece, re.compile(re.escape(piece) + SPACED_WORD_END).search
+                      if len(piece) < 3 and is_spaced_word(piece) else None) for bit, piece in enumerate(pieces)]
+            letters = any(piece != piece.upper() for piece in pieces)
+            native = sum(1 << bit for bit, piece in enumerate(pieces) if TRIGRAM_SCRIPT_RE.search(piece))
+            count, seen, page = 0, first - 1, [None] * _SCAN_PAGE
+            while len(page) == _SCAN_PAGE:
+                page = read(f"""store_id, timestamp, role, content)) FROM (
+                    SELECT store_id, timestamp, role, content FROM messages
+                    WHERE store_id > ? AND store_id <= ? AND {where} ORDER BY store_id LIMIT {_SCAN_PAGE})""", [seen, last, *args])
+                for store_id, timestamp, role, content in page:
+                    text, bits = content.lower() if letters else content, 0
+                    if asked.by_places:
+                        if bits := sum(map(text.count, pieces)):
+                            points[store_id] = bits + 0.5 * (text == pieces[0] and len(pieces) == 1)
+                    else:
+                        for bit, piece, ends in looks:
+                            if piece in text and (ends is None or ends(text)):
+                                bits |= bit
+                        # The trigram index holds no message that is in other scripts altogether.
+                        if not bits & native and bits and not TRIGRAM_SCRIPT_RE.search(text):
+                            bits = 0
+                        if bits := bits | with_word[store_id]:
+                            held[store_id] = bits
+                    if bits:
+                        rows.append([store_id, timestamp, role])
+                count += len(page)
+                seen = page[-1][0] if page else seen
+
+        parts: dict[int, list[int]] = {}
+        if not asked.by_places:
+            kinds, holders = Counter(held.values()), Counter()
+            for bits, messages in kinds.items():
+                parts[bits] = [bit for bit in range(len(texts)) if bits >> bit & 1]
+                holders.update(dict.fromkeys(parts[bits], messages))
+            weight = {bit: math.log(1 + max(0, count - n + 0.5) / (n + 0.5)) for bit, n in holders.items()}
+            score = {bits: round(sum(weight[bit] for bit in parts[bits]), 9) for bits in kinds}
+            points.update({store_id: score[bits] for store_id, bits in held.items()})
+        relevance = normalize_search_sort(sort) == "relevance"
+
+        def take(ids: list[int], order: str = "") -> None:
+            rows.extend(read(f"""store_id, timestamp, role)) FROM (SELECT store_id, timestamp, role FROM messages
+                WHERE store_id IN (SELECT value FROM json_each(?)) AND {where}{order})""", [json.dumps(ids), *args]))
+
+        def best(points: dict[int, float]) -> list[int]:
+            if asked.indexed:
+                rows.clear()
+                groups: dict[float, list[int]] = {}
+                for store_id, value in points.items():
+                    groups.setdefault(value, []).append(store_id)
+                wanted: list[int] = []
+                for value in sorted(groups, reverse=True):
+                    if relevance and len(wanted) >= _SCAN_PAGE:
+                        take(wanted)
+                        wanted = []
+                    if relevance and len(rows) >= limit:
+                        break
+                    if relevance and len(groups[value]) > 10 * _SCAN_PAGE:  # so many with one score: SQLite sorts them
+                        take(wanted)
+                        wanted = []
+                        take(groups[value], f" ORDER BY {_MESSAGE_ROLE_BIAS_SQL.replace('m.', '')}, timestamp DESC, store_id DESC LIMIT {limit}")
+                    else:
+                        wanted += groups[value]
+                take(wanted)
+            return [row[0] for row in heapq.nsmallest(limit, (row for row in rows if row[0] in points), key=lambda row: (
+                *_fallback_result_sort_key({"_fallback_score": points[row[0]], "timestamp": row[1], "role": row[2]}, sort), -row[0]))]
+
+        others = sum(1 << bit for bit, text in enumerate(texts) if not TRIGRAM_SCRIPT_RE.search(text))
+        if others and not asked.by_places and normalize_search_sort(sort) != "recency":
+            by_words = {bits: round(1e6 * sum(weight[bit] for bit in parts[bits] if others >> bit & 1) + score[bits], 6)
+                        for bits in kinds if bits & others}
+            places: Counter[int] = Counter()
+            for ranking in (best({store_id: points[store_id] for store_id, bits in held.items() if bits & ~others}),
+                            best({store_id: by_words[bits] for store_id, bits in held.items() if bits & others})):
+                for place, store_id in enumerate(ranking, 1):
+                    places[store_id] += 1 / (60 + place)
+            points, order = places, [store_id for store_id, _ in places.most_common(limit)]
+        else:
+            order = best(points)
+        return {store_id: (points[store_id], pieces if asked.by_places else [
+                    texts[bit] for bit in sorted(parts[held[store_id]], key=weight.get, reverse=True)])
+                for store_id in order}
+
+    def _piece_list(self, kind: str) -> str:
+        """FTS5's list of the trigram index's pieces, ``row`` (each once) or ``instance`` (each place of each)."""
+        read_only = self._conn.execute("PRAGMA query_only").fetchone()[0]
+        try:
+            if read_only:  # it lies in this connection's own temporary space, nothing in the store
+                self._conn.execute("PRAGMA query_only=OFF")
+            self._conn.execute(f"CREATE VIRTUAL TABLE IF NOT EXISTS temp.messages_fts_tri_{kind} "
+                               f"USING fts5vocab(main, messages_fts_tri, {kind})")
+        finally:
+            if read_only:
+                self._conn.execute("PRAGMA query_only=ON")
+        return f"temp.messages_fts_tri_{kind}"
+
+    def _index_is_quicker(self, pairs: list[str], looks: int) -> bool:
+        """Whether walking over all places of these texts of up to two characters costs less than so many looks."""
+        few = looks <= _FEW_LOOKS
+        left = looks if few else looks * _WALK_PLACES
+        for pair in pairs:
+            span = pair.lower(), pair.lower() + "\U0010ffff"
+            left -= self._conn.execute(
+                f"SELECT count(*) FROM (SELECT 1 FROM {self._piece_list('instance')} WHERE term >= ? AND term <= ? LIMIT ?)"
+                if few else f"SELECT total(cnt) FROM {self._piece_list('row')} WHERE term >= ? AND term <= ?",
+                (*span, left) if few else span).fetchone()[0]
+            if left <= 0:
+                return False
+        return looks > 0
+
+    def _messages_with_piece(self, piece: str, first: int, last: int, *, every_place: bool = False) -> list[int]:
+        """The messages between two ids that hold this text, from the trigram index: each once, or once a place.
+
+        Up to two characters are the beginning of a piece. One walk over all of these takes a few milliseconds for
+        10,000 messages, asking for each of them far longer."""
+        if len(piece) > 2:
+            sql = "SELECT json_group_array(rowid) FROM messages_fts_tri WHERE messages_fts_tri MATCH ? AND rowid BETWEEN ? AND ?"
+            return json.loads(self._conn.execute(sql, (f'"{piece}"', first, last)).fetchone()[0])
+        ends = [(piece, piece + "\U0010ffff")]
+        if is_spaced_word(piece):  # with another letter behind it, it is another word
+            ends = [(term, term) for (term,) in self._conn.execute(
+                f"SELECT term FROM {self._piece_list('row')} WHERE term >= ? AND term <= ?", ends[0]) if not is_spaced_word(term[len(piece)])]
+        sql = f"""SELECT json_group_array({'' if every_place else 'DISTINCT '}doc) FROM {self._piece_list('instance')}
+            WHERE term >= ? AND term <= ? AND doc BETWEEN ? AND ?"""
+        return [store_id for span in ends for store_id in json.loads(self._conn.execute(sql, (*span, first, last)).fetchone()[0])]
+
+    def _messages_with_word(self, word: str, first: int, last: int) -> list[int]:
+        """The messages between two ids in which the word index has this word or quoted phrase, or a form of it."""
+        table = "messages_fts_stem" if self._stem_state() == "ready" else "messages_fts"
+        return json.loads(self._conn.execute(
+            f"SELECT json_group_array(rowid) FROM {table} WHERE {table} MATCH ? AND rowid BETWEEN ? AND ?",
+            (widen_cyrillic_terms(sanitize_fts5_query(word, allow_operators=True)), first, last)).fetchone()[0])
+
+    def _messages_that_say_only(self, text: str) -> list[int]:
+        """The messages that are this text and nothing else. The index knows where a message ends: two spaces follow."""
+        return [store_id for (store_id,) in self._conn.execute(
+            """SELECT fts.rowid FROM messages_fts_tri fts CROSS JOIN messages m ON m.store_id = fts.rowid
+               WHERE messages_fts_tri MATCH ? AND LOWER(m.content) = ?""", (f'"{text}  "', text))]
+
+    def _rarest_pieces(self, pieces: list[str]) -> list[str]:
+        """The 48 rarest pieces of a long question: they tell the messages apart, and hundreds of common ones would
+        not be done in time in a big store. Of a pasted text the beginning and the end count, where the question stands."""
+        messages: dict[str, int] = {}
+        for piece in dict.fromkeys(pieces[:150] + pieces[-150:]):
+            row = self._conn.execute(f"SELECT doc FROM {self._piece_list('row')} WHERE term = ?", (piece.lower(),)).fetchone()
+            if row:  # a longer word is no single piece; the word index is asked for it
+                messages[piece] = row[0]
+        return sorted(messages, key=messages.__getitem__)[:48]
 
     @_search_with_head_copy_filter
     def _search_fts(self, query: str, session_id: str | None = None,
@@ -3552,7 +4118,8 @@ class MessageStore:
                     agent_operators: bool = False,
                     stemmed: bool = False,
                     matching_names: Collection[str] | None = None,
-                    _include_like_excerpt: bool = False, _memory=None, *, hide_copies: bool = False,
+                    _include_like_excerpt: bool = False, _memory=None, *,
+                    hide_copies: bool = False,
                     hide_copies_same_observed_at: bool = False, _copy_ids=None,
                     term_notes: dict | None = None) -> List[Dict[str, Any]]:
         """FTS5 search across raw messages.
@@ -3822,7 +4389,8 @@ class MessageStore:
                      matching_names: Collection[str] | None = None,
                      _include_excerpt: bool = False, _memory=None, hide_copies: bool = False,
                      hide_copies_same_observed_at: bool = False, _copy_ids=None,
-                     term_notes: dict | None = None) -> List[Dict[str, Any]]:
+                     term_notes: dict | None = None,
+                     _pieces: "_AskedPieces | None" = None) -> List[Dict[str, Any]] | None:
         # LIKE keeps every character the index cannot spell (emoji, punctuation)
         # because substring matching is the only way to find those rows.
         if _memory is not None:
@@ -3833,7 +4401,7 @@ class MessageStore:
         phrases, _ = limit_like_terms([phrase for phrase in extract_quoted_phrases(safe_query) if phrase in kept_terms])
         if skipped and term_notes is not None:
             term_notes["skipped"] = max(skipped, term_notes.get("skipped", 0))
-        if not terms:
+        if not terms and _pieces is None:
             return []
 
         missing_time_columns = (
@@ -3875,10 +4443,10 @@ class MessageStore:
             where.append(f"{event_time} <= ?")
             args.append(time_to)
         like_clauses = []
-        for term in terms:
+        for term in terms if _pieces is None else ():
             like_clauses.append("content LIKE ? ESCAPE '\\'")
             args.append(f"%{escape_like(term)}%")
-        where.append("(" + " OR ".join(like_clauses) + ")")
+        where.append("(" + (" OR ".join(like_clauses) or "1") + ")")
         if hide_copies:
             k_names, k_name_args = _matching_names_filter(matching_names, "k.")
             copy_clause, copy_args = hidden_copy_clause(
@@ -3890,6 +4458,55 @@ class MessageStore:
                 where.append(copy_clause)
                 args.extend(copy_args)
         base_args = list(args)
+        if _pieces is not None:
+            by_places = _pieces.by_places
+            cap = compute_search_candidate_cap(limit) if by_places else limit
+
+            def page():
+                best = self._best_by_pieces(" AND ".join(where), args, _pieces, cap, sort)
+                rows = self._conn.execute(
+                    f"SELECT {select_columns} FROM messages WHERE store_id IN (SELECT value FROM json_each(?)) "
+                    f"AND {' AND '.join(where)}", [json.dumps(list(best)), *args])
+                return best, {row[0]: row for row in rows}
+
+            best, found = page()
+            own = {i for i, row in found.items() if role is None and is_own_answer(self._row_to_dict(row))}
+            if own and len(best) == cap and len(found) - len(own) < limit:
+                # The window can contain only old answers. Keep them behind the second page, as in the scan below.
+                where.append(f"NOT {_own_answer_sql()}")
+                more, rows = page()
+                best = {**more, **{i: value for i, value in best.items() if i in own}}
+                found.update(rows)
+            if _copy_ids is None and any(_could_be_head_copy(row[3], row[4]) for row in found.values()):
+                raise _HeadCopySearchNeeded(session_id)
+            hits: List[Dict[str, Any]] = []
+            for store_id, (score, held) in best.items():
+                # Another writer can change or delete a hit before the next background check.
+                if store_id not in found:
+                    continue
+                text = (found[store_id][4] or "").lower()
+                if _pieces.indexed and not any(piece.lower() in text for piece in held) and not any(
+                        store_id in self._messages_with_word(word, store_id, store_id) for word in _pieces.words):
+                    continue
+                # A word that stands there in another form is shown by its beginning.
+                texts = terms if by_places else [*held, *(text[:max(3, len(text) * 2 // 3)] for text in held)]
+                snippet, start, end = build_snippet_with_span(found[store_id][4], texts)
+                hits.append({**self._row_to_dict(found[store_id]), "search_rank": -score, "snippet": snippet})
+                if _include_excerpt:
+                    hits[-1]["_like_excerpt"] = {"snippet": found[store_id][4][start:end], "content_offset": start}
+                if by_places:  # the last step of the scan below, which repeated words and JSON of a tool set back
+                    hits[-1]["_fallback_score"] = float(sum(count_term_matches(found[store_id][4], term) for term in terms))
+                    hits[-1]["search_rank"] = -hits[-1]["_fallback_score"]
+                    hits[-1]["_directness_score"] = _message_directness_score(found[store_id][3], found[store_id][4], terms, phrases)
+            if len(hits) < limit and len(hits) < len(best):
+                return None  # A stale posting took a place. Let the previous search fill the page.
+            if by_places:
+                hits.sort(key=lambda hit: _fallback_result_sort_key(hit, sort))
+                for hit in hits:
+                    hit.pop("_fallback_score")
+            if own:
+                hits.sort(key=is_own_answer)
+            return hits[:limit]
         normalized_sort = normalize_search_sort(sort)
         results: List[Dict[str, Any]] = []
         collapse_risky_repeats = contains_risky_fts_ascii(query)
@@ -4169,20 +4786,65 @@ class MessageStore:
 
     # -- Lifecycle ----------------------------------------------------------
 
-    def close(self) -> None:
+    def _reopen_connection(self, *, require_existing: bool = True) -> None:
+        """Reopen the underlying SQLite handle in place while keeping this store's identity and state.
+
+        Callers hold ``LCMEngine._storage_lock`` (never ``_write_lock`` inside
+        ``_storage_lock``, preserving the codebase's ``_write_lock -> _storage_lock`` order).
+        """
+        if self._conn is not None:
+            return
+        was_released = bool(getattr(self, "_released_by_unload", False))
+        try:
+            self._open_store_connection(require_existing=require_existing)
+            has_messages = self._conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'messages'"
+            ).fetchone()
+            if has_messages is None:
+                self._init_schema()
+            else:
+                self._setup_trigrams()
+            if getattr(self, "_held_locks_enabled", False):
+                self.hold_locks()
+            self._connection_epoch = getattr(self, "_connection_epoch", 0) + 1
+            self.__dict__.pop("_released_by_unload", None)
+        except BaseException:
+            self._close_connection(checkpoint_wait=0.0)
+            if was_released:
+                self._released_by_unload = True
+            raise
+
+    def _close_connection(self, *, checkpoint_wait: float | None = None) -> None:
+        self.__dict__.pop("_released_by_unload", None)
         conn = getattr(self, "_conn", None)
         if conn:
             # Graceful shutdown hygiene: checkpoint committed WAL frames before
             # releasing the connection.  This does not run on crash/kill, and
             # PASSIVE can leave frames behind when another reader is active.
-            try:
-                held_checkpoint(conn)
-            except sqlite3.Error:
-                pass  # best-effort only; don't let this mask the real close()
+            if checkpoint_wait is None or checkpoint_wait > 0:
+                try:
+                    if checkpoint_wait is None:
+                        held_checkpoint(conn)
+                    else:
+                        held_checkpoint(conn, wait=min(0.2, checkpoint_wait))
+                except sqlite3.Error:
+                    pass  # best-effort only; don't let this mask the real close()
             if self._file_locks:
                 release_store_locks(self._file_locks)
             conn.close()
             self._conn = None
+            carried = getattr(self, "_carried_relation_connections", None)
+            if carried is not None:
+                carried.discard(conn)
+            mem_conns = self.__dict__.get("_memory_relation_connections")
+            if isinstance(mem_conns, dict):
+                mem_conns.pop(conn, None)
+            mem_gens = self.__dict__.get("_memory_relation_generations")
+            if isinstance(mem_gens, dict):
+                mem_gens.pop(conn, None)
+
+    def close(self) -> None:
+        self._close_connection()
 
     def __del__(self) -> None:  # pragma: no cover - defensive resource cleanup
         try:

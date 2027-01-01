@@ -14,6 +14,7 @@ import hermes_lcm.tokens as tokens
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.engine import LCMEngine
 from hermes_lcm.dag import SummaryNode
+from hermes_lcm.summary_stamps import without_span
 
 PAD = " alpha beta gamma delta epsilon" * 40
 SUMMARY = "Earlier ordinary turns.\nExpand for details about: ordinary turns"
@@ -52,7 +53,7 @@ def _provider(monkeypatch, status=400):
 
 def _engine(tmp_path, window=200_000, **overrides):
     config = {"database_path": str(tmp_path / "lcm.db"), "fresh_tail_count": 2,
-              "leaf_chunk_tokens": 800, "dynamic_leaf_chunk_enabled": False,
+              "leaf_chunk_tokens": 800,
               "context_threshold": 0.001, "threshold_full_sweep_enabled": False,
               "l3_truncate_tokens": 128, "summary_circuit_breaker_failure_threshold": 2,
               "temporal_rollups_enabled": False,  # the fake provider's call sequence is compaction-only
@@ -94,11 +95,13 @@ def test_content_filter_stores_l3_then_l1_and_advances_backlog(tmp_path, monkeyp
         nodes = sorted(engine._dag.get_session_nodes("S"), key=lambda node: node.node_id)
         assert len(nodes) >= 2
         first = nodes[0]
-        assert first.summary == escalation._deterministic_truncate(summaries[0][0], 128)
+        text = summaries[0][0]
+        assert " · #" in text and " · #" not in first.summary  # The model saw date labels, the copy has none.
+        assert without_span(first.summary) == escalation._deterministic_truncate(text.plain, 128)
         assert summaries[0][1]["content_filter_error"] is True
         assert engine._dag.get_node_provenance(first.node_id) == {
             "escalation_level": 3, "model": "deterministic"}
-        assert nodes[1].summary == SUMMARY
+        assert without_span(nodes[1].summary) == SUMMARY
         assert engine._dag.get_node_provenance(nodes[1].node_id)["escalation_level"] == 1
         assert "[Y]" in calls[2] and "[X]" not in calls[2]
         assert min(nodes[1].source_ids) > max(first.source_ids)

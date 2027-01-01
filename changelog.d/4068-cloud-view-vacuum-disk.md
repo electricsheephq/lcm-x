@@ -1,0 +1,1 @@
+- Fix: reserve three times the database size before building a filtered cloud view copy, covering `VACUUM`'s rollback journal alongside the copy and its temp file (Refs #4068).

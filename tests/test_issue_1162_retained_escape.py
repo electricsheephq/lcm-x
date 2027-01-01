@@ -135,7 +135,9 @@ def _reorder(tmp_path, sweep, *, bound=True, tool=False):
 def _restore(tmp_path, sweep):
     """The host replaces an older tool output with new, non-salvage content: the ingest stores it and the
     unstamped rows after it again at the END, and the oldest host row binds to a newer store id."""
-    engine = _engine(tmp_path, sweep, fresh_tail_count=4, leaf_chunk_tokens=400)
+    # Keep the pre-rewrite split that leaves the replaced tool result in the retained list.
+    engine = _engine(tmp_path, sweep, fresh_tail_count=4, leaf_chunk_tokens=400,
+                     summary_input_stamps=False, summary_prompt_version=1)
     view = [row for i in range(1, 13) for row in _turn(f"T{i}", 100.0 * i, tool=True)]
     view = engine.compress(view, current_tokens=10_000)
     engine.note_turn_complete()

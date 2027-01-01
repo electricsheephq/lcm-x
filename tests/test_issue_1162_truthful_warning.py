@@ -332,6 +332,7 @@ def test_status_drops_previous_session_fit(no_call, boundary):
                          ({"count": 0}, False), ({"count": 1, "projected_count": 0}, True),
                          ({"count": 0, "count_lost": True}, True),
                          ({"count": 0, "projected_count": 1}, True), ({"count": "damaged"}, True)])
+@pytest.mark.usefixtures("no_native_compaction_setting")
 def test_doctor_surfaces_agree(tmp_path, record, expected):
     engine = retained._engine(tmp_path, False, context_threshold=0.75, embeddings_enabled=False)
     try:

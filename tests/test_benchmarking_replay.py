@@ -24,7 +24,6 @@ def _small_policy(**overrides):
         "leaf_chunk_tokens": 20,
         "condensation_fanin": 4,
         "incremental_max_depth": 1,
-        "dynamic_leaf_chunk_enabled": False,
     }
     values.update(overrides)
     return LCMPolicy(**values)

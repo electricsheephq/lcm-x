@@ -29,8 +29,8 @@ from .stores import Stores
 # Embedding identity/privacy and ingestion settings stay bound to the frozen store.
 RECALL_CONFIG_KEYS = frozenset({
     "recall_scan_max_rows", "recall_scan_budget_s", "recall_scan_rows", "recall_reference_strict",
-    "recall_query_timeout_s", "recall_arm_weights", "recall_fts_anchor", "rerank_window_limit",
-    "rerank_enabled", "rerank_model", "rerank_margin", "embeddings_enabled",
+    "recall_query_timeout_s", "recall_arm_weights", "recall_fts_anchor",
+    "rerank_enabled", "rerank_model", "embeddings_enabled",
 })
 
 

@@ -18,7 +18,7 @@ from .escalation import (
 )
 from .maintenance import backup_database
 from .message_content import canonical_text
-from .summary_stamps import warn_summary_annotation, with_coverage_line
+from .summary_stamps import with_span, without_span
 from .tokens import count_messages_tokens, count_tokens
 from .vector_store import VectorStore
 
@@ -146,7 +146,8 @@ def _summarise_group(engine, rows, group, result, spend_guard) -> tuple[dict[int
                     children.append((child.summary, child.token_count))
                 else:  # never an ancestor from a subset of its children (#667 review M1)
                     return {}, f"source node {child_id} of node {node_id} is missing"
-            text, source_tokens = "\n\n---\n\n".join(c[0] for c in children), sum(c[1] for c in children)
+            text = "\n\n---\n\n".join(without_span(c[0]) for c in children)
+            source_tokens = sum(c[1] for c in children)
             budget, new_source_tokens = max(1000, int(source_tokens * 0.40)), source_tokens
         result["calls"] += 1
         provenance: dict = {}
@@ -155,7 +156,7 @@ def _summarise_group(engine, rows, group, result, spend_guard) -> tuple[dict[int
                 text=text, source_tokens=source_tokens, token_budget=budget, depth=depth, model=cfg.summary_model,
                 fallback_models=cfg.summary_fallback_models, reasoning_effort=cfg.summary_reasoning_effort,
                 circuit_breaker=engine._summary_circuit_breaker, spend_guard=spend_guard,  # never the live budget
-                prompt_version=version, provenance=provenance,
+                prompt_version=version, provenance=provenance, parts=0 if source_type == "messages" else len(children),
                 **({"prompt_scope": "repair"} if version in (4, 5) else {}),
                 timeout=cfg.summary_timeout_ms / 1000, l2_budget_ratio=cfg.l2_budget_ratio,
                 l3_truncate_tokens=cfg.l3_truncate_tokens, custom_instructions=cfg.custom_instructions,
@@ -165,6 +166,7 @@ def _summarise_group(engine, rows, group, result, spend_guard) -> tuple[dict[int
             return {}, f"summariser error at node {node_id}: {exc}"
         if level == 3:  # a truncation or a verbatim copy: never written by a repair
             return {}, f"summary route refused at node {node_id} (level 3)"
+        summary = with_span(engine._dag.connection, source_ids, source_type, summary, cfg, source_tokens)
         new[node_id] = (summary, count_tokens(summary), level, new_source_tokens, str(provenance.get("model") or ""))
     return new, ""
 
@@ -172,27 +174,14 @@ def _summarise_group(engine, rows, group, result, spend_guard) -> tuple[dict[int
 def _commit_group(engine, rows, group, new) -> str:
     """Replace the group's texts in place in one transaction; return why it was rolled back, or "" once committed."""
     conn, group_json = engine._dag.connection, json.dumps(group)
-    cfg = engine._config
     tables = {row[0] for row in conn.execute(
         "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('nodes_fts', ?)", (_PROVENANCE_TABLE,))}
     with engine._dag._db_lock:
-        # A failed optional coverage query can make SQLite roll back the transaction.
-        # Finish annotations before opening the transaction for the group.
         updates = []
         for node_id in group:
             text, tokens, level, source_tokens, model = new[node_id]
             text = canonical_text(text)
             expand_hint = engine._extract_expand_hint(text)
-            if getattr(cfg, "summary_coverage_line", False):
-                try:
-                    source_ids, source_type = rows[node_id][5:7]
-                    annotated = with_coverage_line(
-                        conn, json.loads(source_ids), source_type, text, getattr(cfg, "summary_time_zone", "UTC"),
-                    )
-                    tokens = count_tokens(annotated)
-                    text = annotated
-                except Exception as exc:
-                    warn_summary_annotation("repair coverage line", exc)
             updates.append((node_id, text, tokens, expand_hint, level, source_tokens, model))
 
         conn.execute("BEGIN IMMEDIATE")

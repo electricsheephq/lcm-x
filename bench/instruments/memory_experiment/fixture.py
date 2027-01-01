@@ -92,7 +92,7 @@ def _repair(w):
 
     engine = LCMEngine(w.cfg, hermes_home=w.home)
     engine._store, engine._dag = w.store, w.dag
-    engine._lifecycle = engine._assertions = engine._query_views = None
+    engine._lifecycle = engine._assertions = None
     engine._storage_ready = True
     with patch.object(escalation, "_call_llm_for_summary", side_effect=lambda *a, **k: REPAIRED):
         result = repair_level3_fragments(engine)

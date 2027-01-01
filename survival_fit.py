@@ -335,10 +335,21 @@ def _older_step_ends(body, start):
 class SurvivalFitMixin:
     """Mixed into LCMEngine; reads ``self._store``, ``self._config`` and ``self.context_length``."""
 
-    def _survival_measure(self, messages) -> int:
-        host = _host_estimate(messages)
-        counted = count_messages_tokens(messages)
+    def _in_tool_turn(self, messages):
+        # A user row right after a tool result can be a notice in the same turn.
+        return next((row.get("role") != "user" or (i < len(messages) and messages[-i - 1].get("role") == "tool")
+                     for i, row in enumerate(reversed(messages), 1)
+                     if row.get("role") in ("user", "tool") or row.get("tool_calls")), False)
+
+    def _survival_measure(self, messages, budget=None) -> int:
+        messages = self._as_the_host_shows(messages, budget)
+        host, counted = _host_estimate(messages), count_messages_tokens(messages)
         return counted if host is None else max(host, counted)
+
+    def _as_the_host_shows(self, messages, budget=None):
+        """#3774: these rows of the pass as they go back, with the send times. ``budget``: that of the pass, once it is over."""
+        as_shown = getattr(budget or getattr(self, "_foreground_budget", None), "as_shown", None)
+        return as_shown(messages) if as_shown else messages
 
     def _survival_fit_budget(self, messages, observed_tokens, window_cap: Optional[int] = None,
                              request_cap: Optional[int] = None) -> Optional[int]:
@@ -357,6 +368,7 @@ class SurvivalFitMixin:
 
     def _survival_host_overhead(self, messages, observed_tokens) -> int:
         """Largest observed overhead for this binding, capped at half the window (#1012 F4, #671)."""
+        messages = self._as_the_host_shows(messages)
         counted = _host_estimate(messages)
         counted = count_messages_tokens(messages) if counted is None else counted
         overhead = max(0, int(observed_tokens or 0) - counted)
@@ -453,7 +465,55 @@ class SurvivalFitMixin:
         if before <= budget and (retry is None or retry[0] == 1 or (
                 retry[1] is not None and self._survival_measure(result[_survival_list_start(result):]) <= retry[1])):
             return result
-        if exit_fit and window_budget is not None and before > window_budget:
+        at_risk, plan = exit_fit and window_budget is not None and before > window_budget, None
+        doubt = retry or refit_without_omission or after_exception or self._last_compression_status == "error"
+        lighter = result if doubt or not any(isinstance(row, dict) and row.get("role") == "tool" for row in result) else (
+            self._stub_large_tool_results_for_active_replay(result))
+        if fit_cause == "held" and window_budget is not None and not self._in_tool_turn(messages):
+            size = before if lighter is result else self._survival_measure(lighter)
+            if size > budget and self._summary_frontier_nodes():
+                plan, persisted = self._plan_survival_fit(
+                    messages, lighter, observed_tokens, size, budget, "exit_fit:held", exit_fit=True, log_skip=False)
+            if plan and self._survival_measure(plan.fitted) <= window_budget:
+                result, before, budget = lighter, size, window_budget
+                reason, exit_fit = reason.removeprefix("exit_fit:"), False
+            elif size <= window_budget:
+                self._last_compression_status = "sanitized" if size < before else "noop"
+                return lighter if size < before else result
+            else:
+                plan = None
+        if any(row is not old for row, old in zip(lighter, result)) and (size := self._survival_measure(lighter)) < before:
+            # Before messages leave: the old large tool outputs as references (#671); a cut starts from that list. Never
+            # alone at or over the threshold (during a hold no pass would come back to it), nor when they save 5 % or
+            # less: Hermes then says it cannot compress further (agent/turn_context.py, compression_made_progress).
+            enough = (size < (self._survival_fit_budget(messages, observed_tokens, window_cap, self.threshold_tokens) or 0)
+                      and size < before - 0.05 * (before + self._survival_host_overhead(messages, observed_tokens)))
+            plain = reason.removeprefix("exit_fit:") if at_risk else reason  # not at risk: only covered turns leave (#738)
+            if size > budget:
+                plan, persisted = self._plan_survival_fit(
+                    messages, lighter, observed_tokens, size, budget, plain, exit_fit=exit_fit,
+                    window_cap=window_cap, request_cap=request_cap, log_skip=False)
+                if plan is not None and self._survival_measure(plan.fitted) >= size:
+                    plan = None  # nothing left the list: these are references alone
+            if plan is None and enough:
+                count = sum(row is not old for row, old in zip(lighter, result))
+                logger.info("LCM survival fit: %d old tool outputs became references, no message left (reason=%s, "
+                            "tokens=%d->%d, budget=%d)", count, reason, before, size, budget)
+                self._last_survival_fit = {"reason": reason, "dropped_rows": 0, "references": count, "notice": "",
+                                           "at": time.time(), "uncovered_rows": 0, "reached_budget": size <= budget}
+                if self._last_compression_status == "noop":  # a rewrite that Hermes commits: it gets a commit proof (#1286)
+                    self._last_compression_status = "sanitized"
+                return lighter
+            if plan is None and exit_fit and drop_steps:
+                plain = reason.removeprefix("exit_fit:")
+                plan, persisted = self._plan_step_cut(messages, lighter, observed_tokens, size, budget, plain, request_cap)
+                if plan is not None and self._survival_measure(plan.fitted) >= size:
+                    plan = None
+            if plan is not None:
+                result, before, reason, exit_fit = lighter, size, plain, plain.startswith("exit_fit:")
+        if plan is not None:
+            pass
+        elif at_risk:
             # #2039: keep exit headroom when whole turns suffice, with the plain at-risk semantics.
             reason = reason[len("exit_fit:"):]
             # No whole-turn cut: the plain fit below applies and logs its own fit, so no "skipped" line here.
@@ -769,6 +829,7 @@ class SurvivalFitMixin:
             except Exception:  # unknown coverage drops nothing
                 logger.debug("LCM exit fit: the coverage read failed; no cut", exc_info=True)
                 covered = set()
+        last_covered = None
         shorter_fit = None
         shorter_parts = shorter_carrier = None  # bound with shorter_fit, read only once it is set
         cumulative_fits = False
@@ -804,6 +865,8 @@ class SurvivalFitMixin:
                     return accepted(fitted, count, ids, kept, notice)
                 cumulative_fits = True
                 break
+            if reason == "exit_fit:held":  # Prefer the usual target, then the longest covered prefix.
+                last_covered = fitted, count, ids, kept, notice, formed
             # T1-345: shorten the notice without changing its cumulative count or store-id span.
             # Give a later cumulative fit the preference while it keeps every one of those parts.
             header, calls, _ = notice.partition(_NOTICE_CALLS)
@@ -819,6 +882,9 @@ class SurvivalFitMixin:
         if shorter_fit is not None and (covered is None or cumulative_fits):
             formed = shorter_carrier
             return accepted(*shorter_fit)
+        if last_covered:
+            *parts, formed = last_covered
+            return accepted(*parts)
         retained = reply = None
         if retry:
             kept = body[cut:]
@@ -1022,14 +1088,20 @@ class SurvivalFitMixin:
 
     def _survival_record(self, reason, count, ids, before, after, budget, projected, notice, *, shortened=True,
                          warn_user=True, summary_failure: str = "", fit_cause: str = "", attempt: Optional[int] = None) -> None:
-        """Log the fit, update the doctor counter and warn the user once per conversation."""
+        """Log the fit, update the doctor counter and warn once until a summary covers the cut."""
         # Evidence travels with this pass, independent of its final status or the engine-wide budget.
         summary_failed = bool(summary_failure)
         cause = summary_failure or fit_cause
+        key = str(self._conversation_id or self._session_id or "")
+        previous = self._survival_fit_warned.get(key)
+        covered = set()
         uncovered = 0
         if shortened:
             try:  # a diagnostic: its failure never fails the fit
-                uncovered = None if len(ids) < count else len(set(ids) - self._store_complete_node_covered(ids))
+                # Check both cuts in one read. Missing identities cannot prove the previous cut covered.
+                if count and (previous or len(ids) >= count):
+                    covered = self._store_complete_node_covered(set(ids).union(previous or ()))
+                uncovered = None if len(ids) < count else len(set(ids) - covered)
             except Exception:
                 logger.debug("LCM survival fit: the uncovered-row count failed", exc_info=True)
                 uncovered = None
@@ -1089,12 +1161,12 @@ class SurvivalFitMixin:
                            "for this store", projected, exc_info=True)
         else:
             lost_by_store.pop(store_key, None)
-        key = str(self._conversation_id or self._session_id or "")
-        if (shortened and warn_user and key not in self._survival_fit_warned
+        pending = self._survival_fit_pending_warning
+        if (shortened and count and warn_user and (not pending or pending[0] != key)
+                and (previous is None or (previous and previous <= covered))
                 and getattr(self._config, "survival_fit_notice", "chat") != "log"):  # #3432: the log line above is enough
-            self._survival_fit_warned.add(key)
             warning = _WARNING_SUMMARY_FAILED if summary_failed else _WARNING_FITTED
-            self._survival_fit_pending_warning = (key, warning.format(n=count))  # R6-4: owned by its conversation
+            self._survival_fit_pending_warning = (key, warning.format(n=count), set(ids) if len(ids) == count else set())
             self.emit_automatic_compaction_status = True  # the host asks the hook below once more
 
     def get_automatic_compaction_status_message(self, *, phase: str, default_message: str, **context: Any):
@@ -1104,7 +1176,8 @@ class SurvivalFitMixin:
         self.emit_automatic_compaction_status = False
         if not pending or pending[0] != str(self._conversation_id or self._session_id or ""):
             return None  # R6-4: another conversation's warning is never delivered here
-        return pending[1]
+        self._survival_fit_warned[pending[0]] = pending[2]
+        return f"From an earlier compaction — {pending[1]}"
 
     def _apply_survival_fit(self, result, plan: FitPlan, before: int, budget: int, reason: str, *,
                             after_exception: bool, persisted: bool, exit_fit: bool,
@@ -1133,6 +1206,8 @@ class SurvivalFitMixin:
         if after > budget:  # still the best list available: returned, but never reported as within budget
             logger.warning("LCM survival fit could not reach budget (after=%d, budget=%d, reason=%s)", after, budget, reason)
         self._survival_record(reason, count, ids, before, after, budget, projected, notice, warn_user=not exit_fit, **evidence)
+        if ids and not projected and getattr(getattr(self, "_config", None), "background_leaf_prep_enabled", False):
+            self._prep_cut = self._emission_binding(), ids[-1]
         formed = getattr(self, "_survival_cut_carrier", None)
         if formed is not None:  # #1000: the re-formed carrier is LCM's emission, as assembly registers its own;
             merged, span, store_id = formed  # the proof finalizes it apart from the pending candidates (output order)

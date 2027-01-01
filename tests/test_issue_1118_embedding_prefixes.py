@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import closing
 import hashlib
 import json
 import sqlite3
@@ -12,6 +13,7 @@ import pytest
 
 from hermes_lcm import command, config as config_mod, retrieval_core, tools
 from hermes_lcm.config import LCMConfig
+from hermes_lcm.dag import SummaryDAG, SummaryNode
 from hermes_lcm.embedding_provider import HttpResponse, resolve_provider
 from hermes_lcm.ingest_protection import (
     embedding_privacy_revision,
@@ -339,18 +341,22 @@ def test_prescreen_before_suffix(tmp_path, monkeypatch):
     config = configured("ollama", QUERY_PREFIX, DOCUMENT_PREFIX)
     provider, _ = provider_with_transport(config, monkeypatch)
     hashes = []
-    for enabled in (False, True):
-        config.embedding_binary_prescreen = enabled
+    with closing(SummaryDAG(tmp_path / "vectors.db")) as dag:
+        nodes = [dag.add_node(SummaryNode(session_id="s", summary=text, source_token_count=10, created_at=1.0,
+                                          earliest_at=1.0, latest_at=1.0)) for text in ("first", "second")]
+    for base, node in zip(("binprescreen", ""), nodes):  # an index of before v0.36.0 stays the one in use
         store = VectorStore(tmp_path / "vectors.db", config=config)
         try:
             hashes.append(store.register_profile("prefix-test", "ollama", 2,
-                          revision_suffix=provider.identity_revision_suffix))
-            assert captured(store, "ollama", "summary").revision == (
-                ("binprescreen" if enabled else "") + "+prefix:" + digest()
-            )
+                          revision=base, revision_suffix=provider.identity_revision_suffix))
+            identity = captured(store, "ollama", "summary")
+            assert identity.revision == "binprescreen+prefix:" + digest()
+            store.record_embedding(str(node), "summary", "prefix-test", [1.0, 0.0], identity=identity)
         finally:
             store.close()
-    assert hashes[0] != hashes[1]
+        with closing(sqlite3.connect(tmp_path / "vectors.db")) as conn:
+            assert conn.execute("SELECT COUNT(*) FROM lcm_embedding_binary").fetchone() == (len(hashes),)
+    assert hashes[0] == hashes[1]
 
 
 @pytest.mark.parametrize("provider_name", ("fastembed", "voyage"))
@@ -380,28 +386,6 @@ def test_other_provider_ignores_prefixes(provider_name, tmp_path, monkeypatch):
             invoke(provider, method, "hello")
         inputs = [text for payload in payloads for text in json.loads(payload)["input"]]
     assert inputs == ["hello"] * (3 if provider_name == "fastembed" else 4)
-
-
-def test_provider_override_uses_own_id(tmp_path, monkeypatch):
-    config = configured("fastembed", QUERY_PREFIX, DOCUMENT_PREFIX)
-    engine = SimpleNamespace(_config=config, _embedding_provider_cache={})
-    provider = tools._resolve_recall_provider(engine, provider_override="ollama")
-    assert provider.identity_revision_suffix == "+prefix:" + digest()
-    config = configured("ollama", QUERY_PREFIX, DOCUMENT_PREFIX)
-    engine = SimpleNamespace(_config=config, _embedding_provider_cache={})
-    provider = tools._resolve_recall_provider(engine, provider_override="fastembed")
-    assert getattr(provider, "identity_revision_suffix", "") == ""
-
-    engine, _, _, _ = seeded_engine(tmp_path, monkeypatch, prefix=QUERY_PREFIX)
-    assert backfill(engine, "summary")["embedded"] == 1
-    engine._config.embedding_provider = "fastembed"
-    override = tools._resolve_recall_provider(engine, provider_override="ollama")
-    assert override.identity_revision_suffix == "+prefix:" + digest()
-    assert len(engine._lcm_proactive_provider_cache[0]) == 2
-    assert tools._lcm_recall_has_usable_vector_corpus(
-        engine, run_summary=True, run_chunk=False, provider_name=override.provider_id,
-        model_name=override.model_id, excluded_session_ids=set(), deadline=time.monotonic() + 5,
-    )
 
 
 @pytest.mark.parametrize("task", ("summary", "chunk"))

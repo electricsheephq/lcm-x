@@ -51,7 +51,7 @@ def test_rekeyed_summary_head_lineage(tmp_path, monkeypatch, caplog, record_prop
             database_path=str(tmp_path / "lcm.db"), context_threshold=0.001,
             embeddings_enabled=False, leaf_chunk_tokens=400, fresh_tail_count=2,
             threshold_full_sweep_enabled=True, summary_prefix_target_tokens=240,
-            condensation_fanin=4, dynamic_leaf_chunk_enabled=False,
+            condensation_fanin=4,
             large_output_active_replay_stubbing_enabled=False,
             temporal_rollups_enabled=False,
             **({"max_assembly_tokens": 1_000} if overflow else {}),

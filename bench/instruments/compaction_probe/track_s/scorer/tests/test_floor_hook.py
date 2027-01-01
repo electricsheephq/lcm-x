@@ -35,8 +35,7 @@ def product(monkeypatch):
         module = ModuleType(name)
         vars(module).update(attrs)
         monkeypatch.setitem(sys.modules, name, module)
-    return SimpleNamespace(fresh_tail_count=2, fresh_tail_max_tokens=24_000,
-                           proactive_recall_enabled=False, proactive_recall_budget_tokens=23)
+    return SimpleNamespace(fresh_tail_count=2, fresh_tail_max_tokens=24_000)
 
 
 def test_floor_parts_and_controls(product):
@@ -46,13 +45,12 @@ def test_floor_parts_and_controls(product):
     args = (dict(role="system", content="abcd"), view, product)
     original = floor.min_fill(*args, 0, m)
     assert original == dict(system_tokens=4, fixed_load_tokens=0, protected_tail_tokens=3,
-                            protected_tail_messages=1, recall_reserve_tokens=0, min_achievable_fill_tokens=7,
+                            protected_tail_messages=1, min_achievable_fill_tokens=7,
                             floor_kind=floor.FLOOR_KIND, proof_withheld=[])
     summary["content"] += "x" * 10_000
     assert floor.min_fill(*args, 0, m) == original
     assert floor.min_fill(*args, 11, m)["min_achievable_fill_tokens"] == 18
-    product.proactive_recall_enabled = True
-    assert floor.min_fill(*args, 11, m)["min_achievable_fill_tokens"] == 41
+
 
 
 @pytest.mark.parametrize(("role", "content"), [
@@ -414,8 +412,7 @@ system = dict(role="system", content="Fixture instructions")
 opener = dict(role="assistant", content="", tool_calls=[
     dict(id="call", type="function", function=dict(name="lookup", arguments="{}"))])
 result = dict(role="tool", content="Fixture result", tool_call_id="call")
-config = SimpleNamespace(fresh_tail_count=1, fresh_tail_max_tokens=1,
-                         proactive_recall_enabled=False, proactive_recall_budget_tokens=0)
+config = SimpleNamespace(fresh_tail_count=1, fresh_tail_max_tokens=1)
 parts = runner["floor"].min_fill(system, [dict(role="user", content="Old"), opener, result], config, 0, m)
 assert parts["protected_tail_messages"] == 2
 assert parts["protected_tail_tokens"] == m.tokens.count_messages_tokens([opener, result])
@@ -428,8 +425,7 @@ def test_real_floor_uses_engine_tail_cap(tmp_path, count, cap):
     real_product(tmp_path, f"""
 from types import MethodType, SimpleNamespace
 cls = m.engine.LCMEngine
-config = SimpleNamespace(fresh_tail_count={count}, fresh_tail_max_tokens={cap},
-                         proactive_recall_enabled=False, proactive_recall_budget_tokens=0)
+config = SimpleNamespace(fresh_tail_count={count}, fresh_tail_max_tokens={cap})
 engine = SimpleNamespace(_config=config, context_length=272000, _pressure_yield_tail_token_limit=0)
 for name in ("_effective_fresh_tail_max_tokens", "_fresh_tail_boundary"):
     setattr(engine, name, MethodType(getattr(cls, name), engine))

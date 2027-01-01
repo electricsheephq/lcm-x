@@ -14,12 +14,14 @@ from hermes_lcm.compaction import _CompressionState, _LeafState
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.dag import SummaryNode
 from hermes_lcm.engine import LCMEngine
+from tests.date_settings import PLAIN_SUMMARIES
 from tests.test_issue_904_hidden_only_no_growth import _compress
 
 
 N = 24_000
 B = 80_000
 ROW = 1000
+DATED_SUMMARIES = dict(summary_prompt_version=4, summary_input_stamps=True)
 SUMMARY = "Earlier synthetic turns.\nExpand for details about: turns"
 
 
@@ -31,10 +33,12 @@ def make_engine(tmp_path, monkeypatch):
     monkeypatch.setattr(summary_input_clip, "count_tokens", tokens.count_tokens)
     prompts = Mock(return_value=SUMMARY)
     monkeypatch.setattr(escalation, "_invoke_summary_llm", prompts)
+    # The byte and prefix-size controls count plain [USER] lines. The stamped cases opt in below.
     config = LCMConfig(
+        summary_input_stamps=False, summary_coverage_line=False, summary_prompt_version=1,
         database_path=str(tmp_path / "lcm.db"), context_threshold=0.001,
         fresh_tail_count=8, fresh_tail_max_tokens=0, leaf_chunk_tokens=N,
-        dynamic_leaf_chunk_enabled=False, threshold_full_sweep_enabled=False,
+        threshold_full_sweep_enabled=False,
         incremental_max_depth=0, l3_truncate_tokens=50, survival_fit=False,
         fresh_tail_pressure_yield_enabled=False, embeddings_enabled=False,
         temporal_rollups_enabled=False, empty_lifecycle_gc_enabled=False,
@@ -79,7 +83,7 @@ def _sources(engine):
 
 
 def _prompt_sizes(prompts):
-    return [len(re.findall(r"^\[USER\]: BEGIN-\d{4}", call.args[0], re.MULTILINE))
+    return [len(re.findall(r"^\[[^\n\]]*USER[^\n\]]*\]: BEGIN-\d{4}", call.args[0], re.MULTILINE))
             for call in prompts.call_args_list]
 
 
@@ -109,7 +113,7 @@ def test_large_hidden_prefix_keeps_contiguous_coverage(make_engine, monkeypatch,
 def test_stamped_large_leaf_retries_with_the_charged_prefix(make_engine, clock, hidden):
     make, prompts = make_engine
     normal = 310
-    engine = make(n=normal, summary_input_stamps=True, summary_prompt_version=4, summary_model="synthetic")
+    engine = make(n=normal, summary_input_stamps=True, summary_prompt_version=1, summary_model="synthetic")
     host, ids = _seed(engine, _rows(hidden + 8, size=100), hidden=hidden)
     sent = []
 
@@ -129,7 +133,7 @@ def test_stamped_large_leaf_retries_with_the_charged_prefix(make_engine, clock, 
 
 def test_stamped_overshoot_reselects_before_the_call(make_engine, clock):
     make, prompts = make_engine
-    engine = make(n=310, summary_input_stamps=True, summary_prompt_version=4, summary_model="synthetic")
+    engine = make(n=310, summary_input_stamps=True, summary_prompt_version=1, summary_model="synthetic")
     history = _rows(18, size=100)
     history[5].update(role="tool", tool_call_id="synthetic-call", content=_rows(1, size=510)[0]["content"])
     host, ids = _seed(engine, history, hidden=10)
@@ -140,6 +144,61 @@ def test_stamped_overshoot_reselects_before_the_call(make_engine, clock):
     prompt = prompts.call_args.args[0]
     assert "BEGIN-0002" not in prompt
     assert engine._primary_summary_route() in escalation.larger_input_paused_until
+
+
+@pytest.mark.parametrize("settings", [PLAIN_SUMMARIES, DATED_SUMMARIES], ids=["plain", "dated"])
+@pytest.mark.parametrize("hidden", [3, 10])
+def test_dates_keep_the_plain_hidden_prefix_on_retry(make_engine, clock, settings, hidden):
+    make, prompts = make_engine
+    engine = make(n=310, summary_model="synthetic", **settings)
+    assert (engine._config.summary_prompt_version, engine._config.summary_input_stamps) == (
+        (1, False) if settings is PLAIN_SUMMARIES else (4, True)
+    )
+    host, ids = _seed(engine, _rows(hidden + 8, size=100), hidden=hidden)
+    prompts.side_effect = [TimeoutError("timed out"), SUMMARY]
+
+    _compress(engine, host)
+
+    # Three rows fit without labels. Only ten rows need a larger first try and a route pause.
+    assert _prompt_sizes(prompts) == [hidden, 3]
+    assert all(("Now:" in call.args[0]) == (settings is DATED_SUMMARIES) for call in prompts.call_args_list)
+    assert _sources(engine) == [ids[:3]]
+    assert (engine._primary_summary_route() in escalation.larger_input_paused_until) == (hidden > 3)
+
+
+@pytest.mark.parametrize("settings", [PLAIN_SUMMARIES, DATED_SUMMARIES], ids=["plain", "dated"])
+def test_dates_do_not_push_the_large_hidden_tool_out_of_the_first_call(make_engine, clock, settings):
+    make, prompts = make_engine
+    engine = make(n=310, summary_model="synthetic", **settings)
+    assert (engine._config.summary_prompt_version, engine._config.summary_input_stamps) == (
+        (1, False) if settings is PLAIN_SUMMARIES else (4, True)
+    )
+    history = _rows(18, size=100)
+    history[5].update(role="tool", tool_call_id="synthetic-call", content=_rows(1, size=510)[0]["content"])
+    host, ids = _seed(engine, history, hidden=10)
+
+    _compress(engine, host)
+
+    assert _sources(engine) == [ids[:6]]
+    assert _prompt_sizes(prompts) == [5]
+    assert ("Now:" in prompts.call_args.args[0]) == (settings is DATED_SUMMARIES)
+    assert engine._primary_summary_route() not in escalation.larger_input_paused_until
+
+
+def test_large_label_refusal_retries_same_rows_and_releases_pause(make_engine, clock):
+    make, prompts = make_engine
+    engine = make(n=3000, summary_model="synthetic", **DATED_SUMMARIES)
+    history = _rows(18)
+    host, ids = _seed(engine, history, hidden=10)
+    prompts.side_effect = [RuntimeError("context_length_exceeded"), SUMMARY]
+
+    _compress(engine, host)
+
+    labelled, plain = [call.args[0] for call in prompts.call_args_list]
+    assert "Now:" in labelled and "Now:" not in plain
+    assert all(row["content"] in labelled and row["content"] in plain for row in history[:10])
+    assert _sources(engine) == [ids[:10]]
+    assert engine._primary_summary_route() not in escalation.larger_input_paused_until
 
 
 def test_large_leaf_prompt_contains_every_source_in_full(make_engine):
@@ -556,20 +615,6 @@ def test_large_shown_row_keeps_the_normal_selection_and_prompt(make_engine):
         assert _sources(engine) == [ids[:110]]
         observed.append(prompts.call_args.args[0])
     assert observed[0] == observed[1]
-
-
-@pytest.mark.parametrize("option", ["extraction_enabled", "assertion_extraction_enabled"])
-def test_extraction_keeps_the_normal_leaf_size(make_engine, monkeypatch, option):
-    make, prompts = make_engine
-    engine = make(**{option: True})
-    extract = Mock()
-    name = "_run_pre_compaction_extraction" if option == "extraction_enabled" else "_schedule_pre_compaction_assertions"
-    monkeypatch.setattr(engine, name, extract)
-    host, ids = _seed(engine, _rows(125), hidden=84)
-    _compress(engine, host)
-    assert _prompt_sizes(prompts) == [24]
-    assert _sources(engine) == [ids[:24]]
-    assert len(extract.call_args.args[0]) == 24
 
 
 def test_all_routes_unavailable_leaves_no_larger_refusal(make_engine):

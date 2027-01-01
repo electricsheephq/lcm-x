@@ -25,6 +25,7 @@ from hermes_lcm import claude_code_store as cc, cloud_copy as cp, cloud_view as 
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.dag import SummaryDAG, SummaryNode
 from hermes_lcm.db_bootstrap import ensure_chunk_tables, ensure_embedding_tables
+from tests.legacy_facts import add_entity_tables
 from tests.test_claude_code_store import _entry, _transcript
 from tests.test_cloud_copy import fixture as _upload_fixture, grow, pub
 
@@ -327,14 +328,17 @@ def test_a4_identity(world, monkeypatch):
     assert restored != folder and sql(restored / 'lcm.db', 'SELECT 1 FROM messages WHERE session_id=?', (H,))
     sql(home / 'lcm.db', 'DELETE FROM metadata WHERE key=?', ('capture:forgotten:only-owner',))
     restored, _ = built(world)
+    # The absent session still requires stripping any stale postings. An empty list can link again.
+    sql(home / 'lcm.db', 'DELETE FROM metadata WHERE key=?', ('capture:forgotten:absent',))
+    restored, _ = built(world)
     assert restored.joinpath('lcm.db').stat().st_ino == copy.joinpath('gen-1/lcm.db').stat().st_ino
     p = json.loads((copy / 'view.json').read_bytes())
     p['rules'] = 0
     (copy / 'view.json').write_text(json.dumps(p))
-    assert built(world)[1]['rules'] == 1
-    monkeypatch.setattr(cv, 'RULES', 2)
+    assert built(world)[1]['rules'] == 2
+    monkeypatch.setattr(cv, 'RULES', 3)
     changed, rules_pointer = built(world)
-    assert changed != restored and rules_pointer['rules'] == 2
+    assert changed != restored and rules_pointer['rules'] == 3
 
 
 @pytest.mark.parametrize('kind', ['session', 'row'])
@@ -389,7 +393,7 @@ def test_a5_disk_floor(world, clone):
     space = cv.FLOOR
     result = cv.build(home, COPY, free_space=lambda _: space, clone=try_clone)
     assert result['code'] == 'view_disk_floor'
-    space += 2 * copy.joinpath('gen-1/lcm.db').stat().st_size
+    space += 3 * copy.joinpath('gen-1/lcm.db').stat().st_size
     assert cv.build(home, COPY, free_space=lambda _: space, clone=try_clone)['code'] == 'ok'
     assert cv.build(home, COPY, free_space=lambda _: 0)['code'] == 'ok'
     old = json.loads((copy / 'view.json').read_bytes())
@@ -494,7 +498,7 @@ def test_a7_result_record(world):
     record = json.loads((copy / 'view-result.json').read_bytes()) if (copy / 'view-result.json').exists() else {}
     assert record.get('code') == 'ok', result
     assert set(record) == {'code', 'generation', 'rules', 'forgotten_sha256', 'removed_sha256', 'ended_at'}
-    assert record['rules'] == 1 and record['generation'] == 1 and record['ended_at'] > 0
+    assert record['rules'] == 2 and record['generation'] == 1 and record['ended_at'] > 0
     assert record['forgotten_sha256'] == cv.forgotten_digest({H})
     assert record['removed_sha256'] == hashlib.sha256(b'').hexdigest()
     sql(copy / 'gen-1/lcm.db', 'CREATE TABLE future_feature(x)')
@@ -711,10 +715,10 @@ def test_r3_floor_before_clone(world, clone_ok):
         if clone_ok:
             shutil.copyfile(source, target)
         return clone_ok
-    result = cv.build(home, COPY, free_space=lambda _: cv.FLOOR + 2 * size - 1, clone=clone)
+    result = cv.build(home, COPY, free_space=lambda _: cv.FLOOR + 3 * size - 1, clone=clone)
     assert result['code'] == 'view_disk_floor', result
     assert not attempted and not list(copy.glob('*.tmp-*'))
-    assert cv.build(home, COPY, free_space=lambda _: cv.FLOOR + 2 * size, clone=clone)['code'] == 'ok'
+    assert cv.build(home, COPY, free_space=lambda _: cv.FLOOR + 3 * size, clone=clone)['code'] == 'ok'
     assert attempted == [True]
 
 
@@ -820,7 +824,7 @@ def test_r3_payload_row_removal(world, message_index):
 def assert_row_id_diff(source, view, before, removed_id):
     """Independent V3 oracle: compare every logical table, including kept rows."""
     after = rows(view)
-    assert after.keys() == before.keys()
+    assert after.keys() == {name for name in before if not name.startswith('messages_fts_tri')}
     occurrences = {r[0] for r in sql(source, 'SELECT occ_id FROM occurrence_bindings WHERE store_id=?', (removed_id,))}
     chunks = {r[0] for r in sql(source, 'SELECT chunk_id FROM lcm_chunk_meta WHERE store_id=?', (removed_id,))}
     keys = {'messages': ('store_id', {removed_id}), 'host_uid_bindings': ('store_id', {removed_id}),
@@ -829,9 +833,15 @@ def assert_row_id_diff(source, view, before, removed_id):
             'lcm_chunk_binary': ('chunk_id', chunks), 'messages_fts_docsize': ('id', {removed_id}),
             'messages_fts_stem_docsize': ('id', {removed_id})}
     for table, records in before.items():
+        if table.startswith('messages_fts_tri'):
+            continue
         columns = [r[1] for r in sql(source, f'PRAGMA table_info("{table}")')]
         def leaves(row):
             fields = dict(zip(columns, row))
+            if table == 'metadata':
+                return fields['key'].startswith('fts_tri_')
+            if table == 'lcm_migration_state':
+                return fields['step_name'] == 'fts_tri_v1'
             if table in keys:
                 column, values = keys[table]
                 return fields[column] in values
@@ -859,9 +869,8 @@ def test_r4_tables_before_reuse(world, kind, removal, existing):
     db = copy / 'gen-1/lcm.db'
     sql(home / 'lcm.db', "DELETE FROM metadata WHERE key LIKE 'capture:forgotten:%'")
     if kind == 'entity':
-        from hermes_lcm.entity_store import EntityStore
-        with closing(EntityStore(db, profile_key='synthetic-profile')) as entities:
-            entities.create_entity('synthetic entity')
+        with closing(sqlite3.connect(db)) as conn:
+            add_entity_tables(conn, cites=[1])
         assert cc.leave_readable(db)
     else:
         sql(db, 'CREATE TABLE future_feature(value TEXT)')
@@ -892,9 +901,8 @@ def test_r4_empty_removed_links(world, kind):
     sql(home / 'lcm.db', "DELETE FROM metadata WHERE key LIKE 'capture:forgotten:%'")
     db = copy / 'gen-1/lcm.db'
     if kind == 'entity':
-        from hermes_lcm.entity_store import EntityStore
-        with closing(EntityStore(db, profile_key='synthetic-profile')) as entities:
-            entities.create_entity('synthetic entity')
+        with closing(sqlite3.connect(db)) as conn:
+            add_entity_tables(conn, cites=[1])
         assert cc.leave_readable(db)
     else:
         sql(db, 'CREATE TABLE future_feature(value TEXT)')
@@ -1221,7 +1229,7 @@ def test_r5_upload_competes_with_view(world, monkeypatch):
     # Keep the forget out of the uploader's origin; it belongs to this replica.
     (copy / 'removed.json').write_text(json.dumps({'format': 1, 'session_ids': [H], 'row_ids': []}))
     size = (copy / 'gen-1/lcm.db').stat().st_size
-    available = cv.FLOOR + 2 * size
+    available = cv.FLOOR + 3 * size
     codes, waits, remaining = [], [], []
     stage = cp._stage
     def bounded(fd, seconds):
@@ -1248,7 +1256,7 @@ def test_r5_upload_competes_with_view(world, monkeypatch):
                         chain_check=lambda *a: None, after_create=lambda m: {}, prepare_manifest=lambda m: None)
     assert codes == ['view_busy', 'view_disk_floor'], codes
     assert waits == [600, 600]
-    assert remaining and cp.DISK_MARGIN <= remaining[0] < cv.FLOOR + 2 * size
+    assert remaining and cp.DISK_MARGIN <= remaining[0] < cv.FLOOR + 3 * size
     assert result['generation'] == 1 and not (copy / 'view.json').exists()
 
 
@@ -1276,7 +1284,7 @@ def test_r6_abandoned_build_before_floor(world, tmp_path, reader_holds_view):
     (outside / 'keep').write_bytes(b'symlink control')
     symlink = copy / ('view-2-1-' + 'c' * 16 + '.tmp-' + 'd' * 32)
     symlink.symlink_to(outside, target_is_directory=True)
-    floor = cv.FLOOR + 2 * (copy / 'gen-2/lcm.db').stat().st_size
+    floor = cv.FLOOR + 3 * (copy / 'gen-2/lcm.db').stat().st_size
     checks, steps = [], []
     def free_space(_):
         available = floor - (abandoned_bytes if abandoned.exists() else 0)
@@ -1319,7 +1327,7 @@ def test_r6_abandoned_build_removal_failure(world, monkeypatch, capsys, enough_f
             raise PermissionError('synthetic removal refusal')
         return original(path, *args, **kwargs)
     monkeypatch.setattr(cv.shutil, 'rmtree', fail_removal)
-    floor = cv.FLOOR + 2 * (copy / 'gen-1/lcm.db').stat().st_size
+    floor = cv.FLOOR + 3 * (copy / 'gen-1/lcm.db').stat().st_size
     checks = []
     def free_space(_):
         checks.append(True)
@@ -1368,7 +1376,7 @@ def test_r7_renamed_orphan_before_floor(world):
     orphan_bytes = r7_bytes(orphan)
     assert 0 < orphan_bytes < 5_000_000
     r7_advance(copy, 3)
-    floor = cv.FLOOR + 2 * (copy / 'gen-3/lcm.db').stat().st_size
+    floor = cv.FLOOR + 3 * (copy / 'gen-3/lcm.db').stat().st_size
     checks = []
     pointer = (copy / 'view.json').read_bytes()
     def free_space(_):
@@ -1422,7 +1430,7 @@ def test_r7_released_reader_before_floor(world):
         assert old.is_dir()
         old_bytes = r7_bytes(old)
         r7_advance(copy, 3)
-        floor = cv.FLOOR + 2 * (copy / 'gen-3/lcm.db').stat().st_size
+        floor = cv.FLOOR + 3 * (copy / 'gen-3/lcm.db').stat().st_size
         pointer = (copy / 'view.json').read_bytes()
         checks = []
         def free_space(_):
@@ -1464,7 +1472,7 @@ def test_r7_held_temp_before_floor(world, tmp_path):
         (path / 'keep').write_bytes(b'near miss control')
     regular = copy / ('view-3-1-' + 'a' * 16)
     regular.write_bytes(b'regular file control')
-    floor = cv.FLOOR + 2 * (copy / 'gen-2/lcm.db').stat().st_size
+    floor = cv.FLOOR + 3 * (copy / 'gen-2/lcm.db').stat().st_size
     checks = []
     def free_space(_):
         checks.append(True)
@@ -1500,7 +1508,7 @@ def test_r7_cleanup_stderr_cannot_affect_build(world, monkeypatch, capsys, stder
     class BrokenStderr:
         def write(self, _):
             raise RuntimeError('synthetic stderr refusal')
-    floor = cv.FLOOR + 2 * (copy / 'gen-1/lcm.db').stat().st_size
+    floor = cv.FLOOR + 3 * (copy / 'gen-1/lcm.db').stat().st_size
     checks = []
     def free_space(_):
         checks.append(True)
@@ -1658,3 +1666,50 @@ def test_r9_result_write_releases_lock(world, monkeypatch):
     result = cv.build(home, COPY, lock_wait=nonblocking)
     assert released and result['code'] == 'ok', (released, result)
     assert json.loads((copy / 'view-result.json').read_bytes())['code'] == 'ok'
+
+def test_filtered_copy_discards_the_index_and_vacuums_its_pages(world):
+    from hermes_lcm.store import MessageStore
+    home, copy, _ = world
+    db = copy / 'gen-1/lcm.db'
+    with closing(MessageStore(db)) as store:
+        store.append(H, {'role': 'user', 'content': 'a!b 斑鸠岛'})
+        kept = store.append(V, {'role': 'user', 'content': '公开消息'})
+        assert store.search('斑鸠岛', allow_operators=True, stemmed=True)
+    sql(db, 'PRAGMA journal_mode=DELETE')
+    assert b'a!b' in db.read_bytes()
+    view = built(world)[0] / 'lcm.db'
+    assert not sql(view, "SELECT name FROM sqlite_master WHERE name LIKE 'messages_fts_tri%' OR name='messages_tri_text'")
+    assert not sql(view, "SELECT key FROM metadata WHERE key GLOB 'fts_tri_*'")
+    assert sql(view, "SELECT content FROM messages WHERE store_id=?", (kept,)) == [('公开消息',)]
+    assert b'a!b' not in view.read_bytes() and '斑鸠岛'.encode() not in view.read_bytes()
+    assert b'a!b' in db.read_bytes()
+
+
+@pytest.mark.parametrize('kind', ['row', 'session', 'local'])
+def test_forgotten_message_already_deleted_does_not_leave_its_index_in_the_view(world, kind):
+    from hermes_lcm import db_bootstrap
+    from hermes_lcm.store import MessageStore
+    if not db_bootstrap.trigram_supported():
+        pytest.skip('no trigram index')
+    home, copy, _ = world
+    sql(home / 'lcm.db', "DELETE FROM metadata WHERE key LIKE 'capture:forgotten:%'")
+    db = copy / 'gen-1/lcm.db'
+    with closing(MessageStore(db)) as store:
+        row = store.append('already-gone', {'role': 'user', 'content': '斑鸠岛'})
+        assert store.search('斑鸠岛', allow_operators=True, stemmed=True)
+    # An older writer has no TEMP triggers. Its deletion leaves the posting behind.
+    sql(db, 'DELETE FROM messages WHERE store_id=?', (row,))
+    sql(db, 'PRAGMA journal_mode=DELETE')
+    assert sql(db, 'SELECT id FROM messages_fts_tri_docsize WHERE id=?', (row,))
+    old, _ = built(world)
+    assert (old / 'lcm.db').samefile(db)
+    if kind == 'local':
+        forget(home, 'already-gone')
+    else:
+        data = {'format': 1, 'session_ids': ['already-gone'] if kind == 'session' else [],
+                'row_ids': [row] if kind == 'row' else []}
+        (copy / 'removed.json').write_text(json.dumps(data))
+    new, _ = built(world)
+    assert new != old and not (new / 'lcm.db').samefile(db)
+    assert not sql(new / 'lcm.db', "SELECT name FROM sqlite_master WHERE name LIKE 'messages_fts_tri%'")
+    assert sql(db, 'SELECT id FROM messages_fts_tri_docsize WHERE id=?', (row,))

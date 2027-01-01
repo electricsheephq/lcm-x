@@ -103,7 +103,7 @@ def test_lcm_preset_show_exposes_spark_provenance_without_mutating_config(tmp_pa
     assert "large context windows near 128k tokens" in result
     assert "LCM_CONTEXT_THRESHOLD=0.75" in result
     assert "LCM_FRESH_TAIL_COUNT=16" in result
-    assert "LCM_LEAF_CHUNK_TOKENS=24000" in result
+    assert "LCM_LEAF_CHUNK_TOKENS=40000" in result
     assert "LCM_LEAF_TARGET_MAX_TOKENS=2000" in result
     assert "runtime_mutation: no" in result
     assert before == (engine._config.context_threshold, engine._config.fresh_tail_count, engine._config.leaf_chunk_tokens)
@@ -144,7 +144,7 @@ def test_lcm_preset_suggest_does_not_lower_codex_gpt55_autoraised_threshold(tmp_
 
     assert "LCM_CONTEXT_THRESHOLD: keep runtime auto-raised value 0.85 (preset 0.75)" in result
     assert "LCM_FRESH_TAIL_COUNT=24" in result
-    assert "LCM_LEAF_CHUNK_TOKENS=24000" in result
+    assert "LCM_LEAF_CHUNK_TOKENS=40000" in result
     assert "LCM_LEAF_TARGET_MAX_TOKENS=2000" in result
     context_delta = next(item for item in payload["dry_run_delta"] if item["field"] == "context_threshold")
     assert context_delta == {
@@ -168,7 +168,7 @@ def test_lcm_preset_suggest_reports_spark_for_128k_context_window(tmp_path, monk
     assert "match_confidence: context-only" in result
     assert "LCM_CONTEXT_THRESHOLD=0.75" in result
     assert "LCM_FRESH_TAIL_COUNT=16" in result
-    assert "LCM_LEAF_CHUNK_TOKENS=24000" in result
+    assert "LCM_LEAF_CHUNK_TOKENS=40000" in result
     assert "LCM_LEAF_TARGET_MAX_TOKENS=2000" in result
     assert "note: suggestion only; no live config was changed" in result
 
@@ -190,7 +190,7 @@ def test_lcm_preset_suggest_reports_benchmark_backed_route_confidence_when_host_
     assert "provider=openai-codex; model=gpt-5.3-codex-spark" in result
     assert payload["match_confidence"] == "benchmark-backed-route"
     assert any(
-        "benchmark evidence: inherited 24k chunk; no separate 128k cell" in reason
+        "benchmark evidence: earlier 24k chunk; no separate 128k cell" in reason
         for reason in payload["confidence_reasons"]
     )
 
@@ -254,7 +254,7 @@ def test_lcm_preset_apply_requires_dry_run_and_does_not_mutate_config(tmp_path, 
     assert "would_set:" in dry_run
     assert "LCM_CONTEXT_THRESHOLD=0.75" in dry_run
     assert "LCM_FRESH_TAIL_COUNT=24" in dry_run
-    assert "LCM_LEAF_CHUNK_TOKENS=24000" in dry_run
+    assert "LCM_LEAF_CHUNK_TOKENS=40000" in dry_run
     assert "LCM_LEAF_TARGET_MAX_TOKENS=2000" in dry_run
     assert "unsupported_runtime_fields: (none)" in dry_run
     assert "note: no live config was changed" in dry_run
@@ -273,7 +273,7 @@ def test_lcm_preset_apply_spark_dry_run_uses_benchmarked_128k_values(tmp_path, m
     assert "preset: codex_spark_context" in result
     assert "LCM_CONTEXT_THRESHOLD=0.75" in result
     assert "LCM_FRESH_TAIL_COUNT=16" in result
-    assert "LCM_LEAF_CHUNK_TOKENS=24000" in result
+    assert "LCM_LEAF_CHUNK_TOKENS=40000" in result
     assert "LCM_LEAF_TARGET_MAX_TOKENS=2000" in result
     assert "unsupported_runtime_fields: (none)" in result
     assert before == (engine._config.context_threshold, engine._config.fresh_tail_count, engine._config.leaf_chunk_tokens)
@@ -288,7 +288,7 @@ def test_lcm_preset_apply_dry_run_keeps_explicit_managed_env_values(tmp_path, mo
     result = handle_lcm_command("preset apply codex_gpt_long_context --dry-run", engine)
 
     assert "status: dry-run" in result
-    assert "LCM_LEAF_CHUNK_TOKENS: keep explicit value 12000 (preset 24000)" in result
+    assert "LCM_LEAF_CHUNK_TOKENS: keep explicit value 12000 (preset 40000)" in result
     assert "LCM_FRESH_TAIL_COUNT=24" in result
     assert engine._config.leaf_chunk_tokens == 12_000
 

@@ -11,7 +11,6 @@ from unittest.mock import patch
 import pytest
 
 from hermes_lcm import recent, tools
-from hermes_lcm.adaptive_retrieval import _extract_search_leads
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.dag import SummaryDAG, SummaryNode
 from hermes_lcm.lifecycle_state import LifecycleStateStore
@@ -42,7 +41,7 @@ def timed_reader(tmp_path, monkeypatch):
     lifecycle = LifecycleStateStore(path)
     engine = SimpleNamespace(
         _dag=dag, _store=messages, _lifecycle=lifecycle,
-        _config=LCMConfig(database_path=str(path), temporal_rollups_enabled=True),
+        _config=LCMConfig(database_path=str(path), temporal_rollups_enabled=True, recent_other_chats=False),
         current_session_id=CURRENT, current_conversation_id="conversation",
     )
     with lifecycle.connection:
@@ -113,10 +112,10 @@ def _sections(result):
 
 
 def _leads(result):
-    return [
-        lead.payload for lead in _extract_search_leads(result, exact_store_ids=set())
-        if "node_id" in lead.payload
-    ]
+    sections = [*result["sections"], result] if "sections" in result else [result]
+    return [lead for part in sections
+            for lead in ([{"node_id": part["node_id"], "session_id": part["session_id"]}]
+                         if "node_id" in part else part.get("leads", ()))]
 
 
 def _legacy(engine, period, limit=10):
@@ -210,9 +209,19 @@ def test_sparse_week_rollup_keeps_uncovered_tail_and_empty_days(reader, monkeypa
         {"start": "2026-07-09", "end": "2026-07-12", "days": 4},
     ]
     assert result["unknown_ranges"] == []
-    assert _read(engine, period, limit=1)[0] == _legacy(engine, period, limit=1)
+
+    def assert_the_week_alone_names_the_tail(**limit):
+        _, alone = _read(engine, period, **limit)
+        assert alone["sections"][0].pop("uncovered")["store_ids"] == [tail]
+        for beside in ("omitted", "messages", "messages_left_out", "messages_shortened"):
+            alone["sections"][0].pop(beside, None)
+        assert alone == json.loads(_legacy(engine, period, **limit))
+
+    assert_the_week_alone_names_the_tail(limit=1)
+    monkeypatch.setattr(recent, "_recent_read_messages", lambda *_: None)
+    payload, _ = _read(engine, period)
     monkeypatch.setattr(tools, "_LCM_RECENT_MAX_RESPONSE_CHARS", len(payload) - 100)
-    assert _read(engine, period)[0] == _legacy(engine, period)
+    assert_the_week_alone_names_the_tail()
 
 
 def test_week_keeps_main_rollup_while_daily_rollup_rebuilds(reader):
@@ -906,9 +915,13 @@ def test_alternating_ranges_and_long_session_leads_fit_cap(reader):
     assert result["returned_sections"] > 0
 
 
-def test_omitted_raw_handles_set_truncated(reader):
+def test_omitted_raw_handles_set_truncated(reader, monkeypatch):
     engine, _ = reader
     _raw_batch(engine, DAY, 4)
+    _, result = _read(engine, "today")
+    assert result["sections"][0]["omitted"] == 0  # Their words stand in the answer.
+    assert not result["truncated"]
+    monkeypatch.setattr(recent, "_recent_read_messages", lambda *_: None)
     _, result = _read(engine, "today")
     assert result["sections"][0]["omitted"] == 1
     assert result["truncated"]

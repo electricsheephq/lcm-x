@@ -34,9 +34,8 @@ def test_cli_arms_match_all_off(tmp_path, monkeypatch):
     monkeypatch.setenv("LCM_TEMPORAL_ROLLUPS_ENABLED", "false")
     expected_settings = {
         "default": {},
-        "all-off": {"LCM_RECALL_EXACT_RERUN_ENABLED": "false", "LCM_ROLLUP_PAGED_READ_ENABLED": "false"},
-        "s2-on": {"LCM_RECALL_EXACT_RERUN_ENABLED": "true", "LCM_ROLLUP_PAGED_READ_ENABLED": "false"},
-        "s3-on": {"LCM_RECALL_EXACT_RERUN_ENABLED": "false", "LCM_ROLLUP_PAGED_READ_ENABLED": "true"},
+        "all-off": {"LCM_ROLLUP_PAGED_READ_ENABLED": "false"},
+        "s3-on": {"LCM_ROLLUP_PAGED_READ_ENABLED": "true"},
     }
     answers = {}
     for arm, settings in expected_settings.items():
@@ -48,13 +47,9 @@ def test_cli_arms_match_all_off(tmp_path, monkeypatch):
         assert len(rows) == 5
         assert card["settings"] == settings
         paged_read = arm in {"default", "s3-on"}
-        assert card["effective_switches"] == {
-            "recall_exact_rerun_enabled": arm == "s2-on",
-            "rollup_paged_read_enabled": paged_read,
-        }
-        recall_counts = {"found": 2, "absent": 1} if arm == "s2-on" else {"absent": 3}
+        assert card["effective_switches"] == {"rollup_paged_read_enabled": paged_read}
         rollup_counts = {"built": 2} if paged_read else {"failed": 1, "built": 1}
-        assert card["counts"] == {"A": recall_counts, "B": rollup_counts}
+        assert card["counts"] == {"A": {"absent": 3}, "B": rollup_counts}
         for checks in card["store_checks"].values():
             for check in checks:
                 assert [check[name] for name in ("lost", "changed", "duplicated")] == [0, 0, 0]
@@ -80,40 +75,22 @@ def test_cli_arms_match_all_off(tmp_path, monkeypatch):
     assert [row for row in answers["s3-on"] if row.get("fixture") != "over-limit"] == [
         row for row in answers["all-off"] if row.get("fixture") != "over-limit"
     ]
-    for before, after in zip(answers["all-off"], answers["s2-on"], strict=True):
-        if before["kind"] in {"identifier", "quoted"}:
-            assert after["status"] == "found"
-            assert after["answer"]["fts_rerun"] is True
-            assert after["answer"]["semantic_hit_returned"] is True
-        else:
-            assert after == before
 
 
-def test_capped_recall_with_and_without_forced_rerun(cells, tmp_path, monkeypatch):
-    monkeypatch.setenv("LCM_RECALL_EXACT_RERUN_ENABLED", "false")
-    off, _ = cells.recall_cell(tmp_path / "off.db")
-    monkeypatch.setenv("LCM_RECALL_EXACT_RERUN_ENABLED", "true")
-    on, _ = cells.recall_cell(tmp_path / "on.db")
-    assert {row["kind"]: row["status"] for row in off} == {
+def test_capped_recall_keeps_the_hit_by_meaning(cells, tmp_path):
+    rows, _ = cells.recall_cell(tmp_path / "capped.db")
+    assert {row["kind"]: row["status"] for row in rows} == {
         "identifier": "absent", "quoted": "absent", "plain": "absent",
     }
-    assert {row["kind"]: row["status"] for row in on} == {
-        "identifier": "found", "quoted": "found", "plain": "absent",
-    }
-    for before, after in zip(off, on, strict=True):
-        for row in (before, after):
-            answer = row["answer"]
-            diagnostic = (
-                f"kind={row['kind']!r}, degraded_reason={answer['degraded_reason']!r}, "
-                f"elapsed_ms={row['elapsed_ms']}"
-            )
-            assert answer["first_fts_capped_expiry"], diagnostic
-            assert answer["semantic_hit_returned"], diagnostic
-        assert before["answer"]["arms_called"] == ["fts", "summary", "chunk"]
-        if after["kind"] in {"identifier", "quoted"}:
-            assert after["answer"]["arms_called"] == ["fts", "summary", "chunk", "fts"]
-        else:
-            assert after["answer"]["arms_called"] == ["fts", "summary", "chunk"]
+    for row in rows:
+        answer = row["answer"]
+        diagnostic = (
+            f"kind={row['kind']!r}, degraded_reason={answer['degraded_reason']!r}, "
+            f"elapsed_ms={row['elapsed_ms']}"
+        )
+        assert answer["first_fts_capped_expiry"], diagnostic
+        assert answer["semantic_hit_returned"], diagnostic
+        assert answer["arms_called"] == ["fts", "summary", "chunk"]
 
 
 def test_recall_records_query_routes(cells, tmp_path):

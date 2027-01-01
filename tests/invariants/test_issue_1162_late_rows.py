@@ -254,7 +254,7 @@ def test_at_the_settings_we_ship(tmp_path, monkeypatch, shape):
         assert count_messages_tokens(chat.view) > chat.engine.threshold_tokens
         _late(chat, *SHAPES[shape](chat))
         chat.compact()
-        assert count_messages_tokens(chat.view) < chat.engine.threshold_tokens / 2
+        assert count_messages_tokens(chat.view) <= 128_000 * chat.engine._config.depth_target_ratio
         assert max(Counter(i for leaf in chat.leaves() for i in leaf).values()) == 1
     finally:
         chat.engine.shutdown()

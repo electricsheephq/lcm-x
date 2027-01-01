@@ -6,15 +6,13 @@ that persists every message and provides structured retrieval tools.
 Based on the LCM paper by Ehrlich & Blackman (Voltropy PBC, Feb 2026).
 """
 
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 import importlib.util
-import json
 import logging
 import os
 import sqlite3
 import sys
 import time
-from datetime import datetime, timezone
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -47,30 +45,12 @@ def lcm_system_prompt_note(disabled: set[str]) -> str:
     return note.rstrip()
 
 
-# LCM_RECALL_GUIDANCE=look puts this paragraph behind the note. Its words are the ones that were measured, so a
-# change here is a change of what the agent does (tests/test_issue_900_note_prompt_section.py holds its digest).
-LCM_WHEN_TO_LOOK_NOTE = (
-    "When to look. "
-    "Only the latest part of what you know about this person stands here; the rest is stored and can be "
-    "searched. "
-    "Before you write something that somebody will act on (a message, booking, payment, instructions, a "
-    "plan), ask which facts it rests on: a name, address, time, price, code or setting, or what was "
-    "tried before. "
-    "If a recent message here (not only a summary) gives them, or if the text only passes on what the "
-    "person just said, write it without a search. "
-    "Otherwise search by name, even if nobody asks: a fact may have changed, somebody may still go by "
-    "the old one, or it failed before. "
-    'Search too when the person points to something that does not stand here ("as last time", "the '
-    'usual"), and when they plan the day or ask what they should know: look for what you promised and '
-    "what is due. "
-    "No search for small talk. "
-    "A \"don't look it up\" holds for the whole reply: write it without a search and leave open what is "
-    "missing. "
-    'One or two are enough: lcm_recall for what is known, lcm_grep with session_scope="all" for an exact '
-    "name. "
-    "If results differ, the newest counts; say so if somebody may go by the old one. "
-    "Leave out what is not needed. "
-    "If nothing is found, say so."
+# Behind the note where the store counts in the person's own days, in the words that were measured
+# (tests/test_issue_900_note_prompt_section.py holds them).
+# In UTC days the sentence brought nothing: "yesterday" is then another day than the person's.
+LCM_ASK_THE_DAY_FIRST_NOTE = (
+    "When the question is about a day or a stretch of time (today so far, yesterday, last week, since Monday), "
+    "call lcm_recent first: the messages you see can be from several days."
 )
 
 
@@ -200,7 +180,29 @@ def _session_context_value(name: str) -> str:
         return ""
 
 
-def _command_engine_for_current_session(engine, resolve_active_lcm_engine, *, with_resolution=False):
+def _norm_home_path(value) -> str:
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    expanded = os.path.expandvars(os.path.expanduser(raw))
+    try:
+        return str(Path(expanded).resolve())
+    except OSError:
+        return os.path.abspath(expanded)
+
+
+def _command_engine_for_current_session(
+    engine,
+    resolve_active_lcm_engine,
+    *,
+    with_resolution=False,
+    registry=None,
+    hermes_home: str = "",
+    unloaded_hermes_home: str = "",
+    scope_fn=None,
+    session_id=None,
+    conversation_id=None,
+):
     """Resolve the runtime serving the current plugin-command invocation.
 
     Gateway hosts bind task-local session/lane metadata before dispatching a
@@ -208,13 +210,26 @@ def _command_engine_for_current_session(engine, resolve_active_lcm_engine, *, wi
     that lane. Optionally report resolution and context presence so slash
     commands can refuse writes through a cross-profile prototype fallback.
     """
-    session_id = _session_context_value("HERMES_SESSION_ID")
-    conversation_id = _session_context_value("HERMES_SESSION_KEY")
+    if session_id is None:
+        session_id = _session_context_value("HERMES_SESSION_ID")
+    if conversation_id is None:
+        conversation_id = _session_context_value("HERMES_SESSION_KEY")
+    if callable(scope_fn):
+        ok, live_home = scope_fn()
+        if not ok:
+            return (engine, False, bool(session_id or conversation_id)) if with_resolution else engine
+        if live_home:
+            hermes_home = live_home
     if session_id or conversation_id:
-        active_engine = resolve_active_lcm_engine(
-            session_id=session_id,
-            conversation_id=conversation_id,
-        )
+        resolve_kwargs = {"session_id": session_id, "conversation_id": conversation_id}
+        if registry is not None or hermes_home or unloaded_hermes_home or callable(scope_fn):
+            resolve_kwargs["registry"] = registry
+            resolve_kwargs["hermes_home"] = hermes_home
+            if unloaded_hermes_home:
+                resolve_kwargs["unloaded_hermes_home"] = unloaded_hermes_home
+            if callable(scope_fn):
+                resolve_kwargs["scope_fn"] = scope_fn
+        active_engine = resolve_active_lcm_engine(**resolve_kwargs)
         if active_engine is not None:
             return (active_engine, True, True) if with_resolution else active_engine
     return (engine, False, bool(session_id or conversation_id)) if with_resolution else engine
@@ -230,21 +245,172 @@ def _command_engine_profile(engine) -> str:
         return ""
 
 
-def _make_command_handler(handle_lcm_command, engine, resolve_active_lcm_engine, *, unlocked=True):
+def _make_command_handler(
+    handle_lcm_command,
+    engine,
+    resolve_active_lcm_engine,
+    *,
+    unlocked=True,
+    registry=None,
+    scope_home=None,
+    unloaded_home="",
+):
     def _full(raw_args: str):
+        session_id = _session_context_value("HERMES_SESSION_ID")
+        conversation_id = _session_context_value("HERMES_SESSION_KEY")
+        session_profile = _session_context_value("HERMES_SESSION_PROFILE")
+        hermes_home = ""
+        if callable(scope_home):
+            ok, scoped = scope_home()
+            if not ok:
+                from .command_auth import Decision
+
+                return Decision.PROFILE_MISMATCH.value
+            hermes_home = scoped
+        unloaded_value = unloaded_home() if callable(unloaded_home) else str(unloaded_home or "")
         active_engine, resolved, context_present = _command_engine_for_current_session(
-            engine, resolve_active_lcm_engine, with_resolution=True,
+            engine,
+            resolve_active_lcm_engine,
+            with_resolution=True,
+            registry=registry,
+            hermes_home=hermes_home,
+            unloaded_hermes_home=unloaded_value,
+            scope_fn=scope_home,
+            session_id=session_id,
+            conversation_id=conversation_id,
         )
-        try:
+
+        def _dispatch(target_engine, is_resolved: bool):
+            engine_profile = _command_engine_profile(target_engine)
+            extra = {}
+            if (callable(scope_home) and not is_resolved and session_profile and engine_profile
+                    and session_profile != engine_profile):
+                def cold_scope():
+                    # A retained handler stays tied to its unloaded home. Only a
+                    # live multiplex registration can look up a different profile.
+                    ok, scoped = scope_home()
+                    return ok and not scoped and not engine._is_unloaded_or_closing()
+
+                extra["cold_scope"] = cold_scope
             return handle_lcm_command(
-                raw_args, active_engine,
-                session_engine_resolved=resolved, session_context_present=context_present,
-                session_profile=_session_context_value("HERMES_SESSION_PROFILE"),
-                engine_profile=_command_engine_profile(active_engine),
-                context_session_id=_session_context_value("HERMES_SESSION_ID"),
-                context_conversation_id=_session_context_value("HERMES_SESSION_KEY"),
+                raw_args, target_engine,
+                session_engine_resolved=is_resolved, session_context_present=context_present,
+                session_profile=session_profile,
+                engine_profile=engine_profile,
+                context_session_id=session_id,
+                context_conversation_id=conversation_id,
+                **extra,
             )
+
+        try:
+            if not callable(scope_home):
+                return _dispatch(active_engine, resolved)
+
+            for attempt in range(2):
+                ok_now, scoped_now = scope_home()
+                if not ok_now:
+                    from .command_auth import Decision
+
+                    return Decision.PROFILE_MISMATCH.value
+                if (
+                    resolved
+                    and scoped_now
+                    and _norm_home_path(getattr(active_engine, "_hermes_home", ""))
+                    != _norm_home_path(scoped_now)
+                ):
+                    if attempt == 0:
+                        active_engine, resolved, context_present = _command_engine_for_current_session(
+                            engine,
+                            resolve_active_lcm_engine,
+                            with_resolution=True,
+                            registry=registry,
+                            hermes_home=scoped_now,
+                            unloaded_hermes_home=unloaded_value,
+                            scope_fn=scope_home,
+                            session_id=session_id,
+                            conversation_id=conversation_id,
+                        )
+                        continue
+                    active_engine, resolved = engine, False
+
+                run_stably = getattr(active_engine, "_run_stably", None)
+                if resolved and callable(run_stably):
+                    mismatch_hit = [False]
+
+                    def _validate_selected(selected, _scoped=scoped_now):
+                        ok_v, scoped_v = scope_home()
+                        if not ok_v:
+                            mismatch_hit[0] = True
+                            return False
+                        check_home = scoped_v or _scoped
+                        if (
+                            check_home
+                            and _norm_home_path(getattr(selected, "_hermes_home", ""))
+                            != _norm_home_path(check_home)
+                        ):
+                            return False
+                        rechecked, is_res, _ = _command_engine_for_current_session(
+                            engine,
+                            resolve_active_lcm_engine,
+                            with_resolution=True,
+                            registry=registry,
+                            hermes_home=check_home or hermes_home,
+                            unloaded_hermes_home=unloaded_value,
+                            scope_fn=scope_home,
+                            session_id=session_id,
+                            conversation_id=conversation_id,
+                        )
+                        return bool(is_res and rechecked is selected)
+
+                    res = run_stably(
+                        lambda selected: _dispatch(selected, True),
+                        validate=_validate_selected,
+                        timeout=None,
+                    )
+                    if res.used:
+                        return res.value
+                    from .command_auth import Decision
+
+                    if mismatch_hit[0]:
+                        return Decision.PROFILE_MISMATCH.value
+                    ok_retry, scoped_retry = scope_home()
+                    if not ok_retry:
+                        return Decision.PROFILE_MISMATCH.value
+                    if attempt == 0:
+                        active_engine, resolved, context_present = _command_engine_for_current_session(
+                            engine,
+                            resolve_active_lcm_engine,
+                            with_resolution=True,
+                            registry=registry,
+                            hermes_home=scoped_retry or hermes_home,
+                            unloaded_hermes_home=unloaded_value,
+                            scope_fn=scope_home,
+                            session_id=session_id,
+                            conversation_id=conversation_id,
+                        )
+                        continue
+                    return Decision.OWNERSHIP_UNPROVEN.value
+
+                ok_final, scoped_final = scope_home()
+                if not ok_final:
+                    from .command_auth import Decision
+
+                    return Decision.PROFILE_MISMATCH.value
+                if (
+                    resolved
+                    and scoped_final
+                    and _norm_home_path(getattr(active_engine, "_hermes_home", ""))
+                    != _norm_home_path(scoped_final)
+                ):
+                    active_engine, resolved = engine, False
+                return _dispatch(active_engine, resolved)
+
+            from .command_auth import Decision
+
+            return Decision.OWNERSHIP_UNPROVEN.value
         except sqlite3.DatabaseError as exc:
+            if getattr(exc, "_lcm_unloaded_db_missing", False):
+                return f"LCM database unavailable after plugin unload: {exc}"
             from .diagnostics import damaged_store_answer
 
             answer = damaged_store_answer(active_engine, exc)
@@ -261,267 +427,6 @@ def _make_command_handler(handle_lcm_command, engine, resolve_active_lcm_engine,
         return answer(raw_args, platform, lambda: _full(raw_args))
 
     return _handler
-def _hook_question_date(payload: dict) -> object:
-    """Return an explicit turn anchor without inventing event time."""
-    explicit = payload.get("question_date") or payload.get("question_as_of")
-    if explicit:
-        return explicit
-    history = payload.get("conversation_history")
-    if not isinstance(history, list):
-        return None
-    user_message = str(payload.get("user_message") or "")
-    for message in reversed(history):
-        if not isinstance(message, dict) or message.get("role") != "user":
-            continue
-        content = message.get("content")
-        if user_message and isinstance(content, str) and content != user_message:
-            continue
-        timestamp = message.get("timestamp")
-        if isinstance(timestamp, (int, float)) and not isinstance(timestamp, bool):
-            try:
-                return datetime.fromtimestamp(
-                    float(timestamp), tz=timezone.utc
-                ).date().isoformat()
-            except (OverflowError, OSError, ValueError):
-                return None
-        if isinstance(timestamp, str) and timestamp.strip():
-            return timestamp.strip()
-    return None
-
-
-_SIDECAR_SESSION_PREFIX = "lcm-sidecar:"  # sidecar_ingest.SIDECAR_SESSION_PREFIX, pinned by test_records_sidecar
-
-
-def _preanswer_recall(active_engine, recall_args):
-    if __package__ in sys.modules:
-        from .sidecar_ingest import SIDECAR_SESSION_PREFIX
-    else:  # Standalone plugin inspection has no package context.
-        SIDECAR_SESSION_PREFIX = _SIDECAR_SESSION_PREFIX
-
-    raw = active_engine.handle_tool_call(
-        "lcm_recall", recall_args, delivery_unit="hits", delivery_order="score", adjacent_reply=False,
-        later_statements=0, min_sessions=0, session_hints=False, recall_guidance="v1", recency_floor=0.5,
-        summary_event_time=False, exact_rerun=False,
-    )
-    payload = json.loads(raw) if isinstance(raw, str) else raw
-    hits = payload.get("hits") if isinstance(payload, dict) else None
-    if isinstance(hits, list):
-        surviving = [hit for hit in hits if not (
-            isinstance(hit, dict) and str(hit.get("session_id") or "").startswith(SIDECAR_SESSION_PREFIX)
-        )]
-        if len(surviving) != len(hits):
-            return {**payload, "hits": surviving}
-    return raw
-
-
-def _answer_ready_baseline(active_engine, question: str, payload: dict):
-    """Return caller-supplied exact refs or create one bounded product baseline."""
-    baseline_refs = payload.get("baseline_refs")
-    if isinstance(baseline_refs, (list, tuple)):
-        return tuple(baseline_refs)
-    raw = _preanswer_recall(
-        active_engine,
-        {
-            "query": question,
-            "include": "verbatim",
-            "detail": "answer_ready",
-            "limit": 25,
-            "scope_bias": 0.0,
-            "include_occurrence_time": True,
-        },
-    )
-    recalled = json.loads(raw) if isinstance(raw, str) else raw
-    hits = recalled.get("hits") if isinstance(recalled, dict) else None
-    candidates = []
-    for hit in hits if isinstance(hits, list) else []:
-        if not isinstance(hit, dict):
-            continue
-        exact_ref = str(hit.get("exact_ref") or "").strip()
-        quote = str(hit.get("content") or hit.get("snippet") or "")
-        if exact_ref and quote:
-            candidates.append({"exact_ref": exact_ref, "quote": quote})
-        elif hit.get("store_id") is not None and quote:
-            candidates.append(
-                {
-                    "store_id": hit.get("store_id"),
-                    "content_offset": hit.get("content_offset", 0),
-                    "content": quote,
-                }
-            )
-        else:
-            continue
-        if hit.get("duplicate_store_ids"):
-            candidates[-1]["duplicate_store_ids"] = hit["duplicate_store_ids"]
-    return tuple(candidates)
-
-
-def _effective_preanswer_mode(config) -> str:
-    if __package__ in sys.modules:
-        from .config import PREANSWER_EVIDENCE_MODES
-    else:
-        PREANSWER_EVIDENCE_MODES = _load_standalone_config().PREANSWER_EVIDENCE_MODES
-
-    if not bool(getattr(config, "preanswer_evidence_enabled", False)):
-        return "off"
-    raw = str(getattr(config, "preanswer_evidence_mode", "") or "").strip().casefold()
-    if not raw:
-        return "legacy_selective"
-    return raw if raw in PREANSWER_EVIDENCE_MODES else "off"
-
-
-def _pre_llm_context(active_engine, payload: dict) -> dict | None:
-    """Return bounded evidence only when it is materially available.
-
-    Hermes persists ``pre_llm_call`` context in the current user's
-    ``api_content`` and replays that sidecar on later provider requests.
-    Product policy must therefore stay in the bundled skill instead of this
-    user-attributed hook seam.
-    """
-    enabled_toolsets = payload.get("enabled_toolsets")
-    context_engine_enabled = not (
-        isinstance(enabled_toolsets, (list, tuple, set, frozenset))
-        and "context_engine" not in enabled_toolsets
-    )
-    config = getattr(active_engine, "_config", None)
-    mode = _effective_preanswer_mode(config)
-    if mode == "off" or not context_engine_enabled:
-        return None
-    try:
-        from .message_content import canonical_value
-        payload = canonical_value(payload)
-        question = str(payload.get("user_message") or "").strip()
-        if not question:
-            return None
-        question_date = _hook_question_date(payload)
-
-        if mode == "requirements_v1":
-            from .answer_contract import compile_answer_contract
-            from .evidence_compiler import compile_preanswer_evidence
-
-            contract = compile_answer_contract(question, question_date)
-            if contract.status != "planned":
-                return None
-            baseline_was_internal = not isinstance(
-                payload.get("baseline_refs"), (list, tuple)
-            )
-            baseline_refs = _answer_ready_baseline(active_engine, question, payload)
-            result = compile_preanswer_evidence(
-                question,
-                engine=active_engine,
-                baseline_refs=baseline_refs,
-                question_as_of=question_date,
-                retrieve=lambda recall_args: _preanswer_recall(active_engine, recall_args),
-                enabled=True,
-                render_baseline_context=baseline_was_internal,
-            )
-            try:
-                active_engine._last_preanswer_evidence_trace = result
-            except Exception:
-                pass
-            context = result.get("context") if isinstance(result, dict) else None
-            if not isinstance(context, str) or not context:
-                return None
-            return {"context": context}
-
-        from .selective_recall import (
-            build_selective_session_bundle,
-            route_selective_recall,
-        )
-
-        route = route_selective_recall(question, question_date)
-        if route["route"] == "ordinary":
-            # This branch deliberately performs no recall, session load,
-            # auxiliary-model call, or user-attributed product-policy
-            # injection.
-            return None
-
-        # Official Hermes hook payloads do not currently include answer-ready
-        # refs.  Create that bounded baseline in product code when absent; the
-        # benchmark bridge supplies its frozen cached baseline and skips this
-        # retrieval, preserving those search bytes exactly.
-        baseline_refs = _answer_ready_baseline(active_engine, question, payload)
-
-        result = build_selective_session_bundle(
-            question,
-            engine=active_engine,
-            baseline_refs=baseline_refs,
-            question_date=question_date,
-            enabled=True,
-        )
-        compiler_result = None
-        selector_usage = None
-        if bool(getattr(config, "selective_compiler_enabled", False)):
-            try:
-                from .selective_compiler import (
-                    call_selective_auxiliary_selector,
-                    compile_selective_evidence,
-                    prepare_selective_compiler,
-                )
-
-                compiler_refs = []
-                for raw in [*baseline_refs, *(result.get("evidence") or [])]:
-                    if not isinstance(raw, dict):
-                        continue
-                    exact_ref = str(raw.get("exact_ref") or "").strip()
-                    quote = str(raw.get("quote") or raw.get("content") or "")
-                    if exact_ref and quote:
-                        compiler_refs.append(
-                            {
-                                "exact_ref": exact_ref,
-                                "quote": quote,
-                                "date": raw.get("date"),
-                            }
-                        )
-                prepared = prepare_selective_compiler(
-                    question,
-                    baseline_refs=compiler_refs,
-                    question_date=question_date,
-                    engine=active_engine,
-                )
-                if prepared["status"] == "selector_required":
-                    proposal, selector_usage = call_selective_auxiliary_selector(
-                        prepared,
-                        model=str(
-                            getattr(config, "selective_compiler_model", "") or ""
-                        ),
-                        timeout_seconds=8.0,
-                    )
-                    compiler_result = compile_selective_evidence(
-                        question,
-                        engine=active_engine,
-                        compiler_refs=prepared["compiler_refs"],
-                        selector_proposal=proposal,
-                        question_date=question_date,
-                        enabled=True,
-                    )
-            except Exception as exc:
-                logger.warning("LCM selective compiler failed open: %s", exc)
-    except Exception as exc:  # pragma: no cover - outer host safety net
-        logger.warning("LCM pre-answer evidence failed open: %s", exc)
-        return None
-    try:
-        active_engine._last_preanswer_evidence_trace = (
-            {
-                **compiler_result,
-                "session_bundle": result,
-                "selector_usage": selector_usage,
-            }
-            if isinstance(compiler_result, dict)
-            else result
-        )
-    except Exception:
-        pass
-    augmentations = []
-    session_context = result.get("context") if isinstance(result, dict) else None
-    compiler_context = (
-        compiler_result.get("context") if isinstance(compiler_result, dict) else None
-    )
-    for value in (session_context, compiler_context):
-        if isinstance(value, str) and value:
-            augmentations.append(value)
-    if not augmentations:
-        return None
-    return {"context": "\n\n".join(augmentations)}
 
 
 def _warn_if_embedding_provider_unavailable(config) -> None:
@@ -615,6 +520,10 @@ def register(ctx):
     from .engine import LCMEngine
     from .engine_registry import (
         ActiveEngineUseStatus,
+        EngineUnloadGroup,
+        _normalize_home_path,
+        bind_engine_manager_registry,
+        manager_engine_registry,
         resolve_active_lcm_engine,
         use_active_lcm_engine,
         use_cold_lcm_engine,
@@ -658,6 +567,97 @@ def register(ctx):
         hermes_home = lcm_env_get("HERMES_HOME", os.path.expanduser("~/.hermes"))
 
     engine = LCMEngine(config=config, hermes_home=hermes_home)
+    manager_registry = manager_engine_registry(ctx)
+    bind_engine_manager_registry(engine, manager_registry)
+    unload_group = EngineUnloadGroup(home_key=hermes_home)
+    reg_state = {"published": False, "unload_registered": False}
+    try:
+        _finish_register_plugin(
+            ctx,
+            config=config,
+            hermes_home=hermes_home,
+            engine=engine,
+            manager_registry=manager_registry,
+            unload_group=unload_group,
+            reg_state=reg_state,
+            engine_registry=engine_registry,
+            leaf_prep=leaf_prep,
+            ActiveEngineUseStatus=ActiveEngineUseStatus,
+            EngineUnloadGroup=EngineUnloadGroup,
+            _normalize_home_path=_normalize_home_path,
+            resolve_active_lcm_engine=resolve_active_lcm_engine,
+            use_active_lcm_engine=use_active_lcm_engine,
+            use_cold_lcm_engine=use_cold_lcm_engine,
+            use_lcm_engine=use_lcm_engine,
+            TOOL_REGISTRY=TOOL_REGISTRY,
+            _identity=_identity,
+        )
+    except BaseException:
+        with unload_group._lock:
+            tracked = list(unload_group._engines) + list(unload_group._strong_engines)
+        slot_holds_engine = (
+            getattr(getattr(ctx, "_manager", None), "_context_engine", None) is engine
+        )
+        has_clones_or_open = len(tracked) > 1 or any(
+            getattr(eng, "_active_storage_leases", 0) > 0
+            or getattr(eng, "_storage_binding", False)
+            or getattr(eng, "_storage_ready", False)
+            or getattr(eng, "_has_open_physical_connections", lambda: False)()
+            for eng in tracked
+        )
+        if (
+            reg_state["unload_registered"]
+            or reg_state["published"]
+            or slot_holds_engine
+            or has_clones_or_open
+        ):
+            unload_group.unload()
+        else:
+            unload_group.detach()
+        raise
+
+
+def _finish_register_plugin(
+    ctx,
+    *,
+    config,
+    hermes_home: str,
+    engine,
+    manager_registry,
+    unload_group,
+    reg_state: dict,
+    engine_registry,
+    leaf_prep,
+    ActiveEngineUseStatus,
+    EngineUnloadGroup,
+    _normalize_home_path,
+    resolve_active_lcm_engine,
+    use_active_lcm_engine,
+    use_cold_lcm_engine,
+    use_lcm_engine,
+    TOOL_REGISTRY,
+    _identity,
+):
+    unload_group.register_engine(engine)
+    registered_home = _normalize_home_path(hermes_home)
+
+    def _unloaded_hook_home() -> str:
+        raw = getattr(engine, "_hermes_home", "") or registered_home
+        return registered_home if str(raw) == registered_home else _normalize_home_path(raw)
+
+    def _hook_profile_scope() -> tuple[bool, str]:
+        manager_home = getattr(getattr(ctx, "_manager", None), "home_path", None)
+        if manager_home is None or str(manager_home).strip() == "":
+            if getattr(engine, "_unloaded_from_plugin", False) or unload_group.closing.is_set():
+                return True, _unloaded_hook_home()
+            return True, ""
+        if str(manager_home) != registered_home and _normalize_home_path(manager_home) != registered_home:
+            return False, ""
+        return True, registered_home
+
+    _hook_profile_scope.unloaded_home = _unloaded_hook_home
+    engine._hook_profile_scope = _hook_profile_scope
+
     if _env_flag_enabled("LCM_RECORDER_ENABLED", default=False):  # #2243: off imports and installs nothing
         from . import recorder
         recorder.install(ctx, engine)
@@ -670,7 +670,22 @@ def register(ctx):
 
     # Register as the context engine (replaces ContextCompressor)
     ctx.register_context_engine(engine)
+    reg_state["published"] = True
     active = _engine_took_slot(ctx, engine, hermes_home)
+
+    # Register the plugin unload hook when the host supports it (#2230).
+    # Unload releases physical SQLite handles and background workers owned by
+    # this registration while keeping surviving agent clones' logical state intact.
+    register_unload = getattr(ctx, "on_unload", None)
+    if callable(register_unload):
+        try:
+            register_unload(unload_group.unload)
+            reg_state["unload_registered"] = True
+        except Exception as exc:
+            logger.warning(
+                "LCM could not register plugin unload callback; keeping legacy registration: %s",
+                exc,
+            )
 
     # Ship the same recall contract through both Hermes plugin skill
     # registration (explicit qualified loads) and the installer's ordinary
@@ -693,21 +708,45 @@ def register(ctx):
         )
 
     if active:
+        # A surviving chat releases its last writer between calls. Keep the WAL readable until this load unloads.
+        if manager_registry is not None and registered_home and not unload_group.closing.is_set():
+            with manager_registry.lock:
+                surviving = any(
+                    home == registered_home and old._unloaded_from_plugin and not old._stable_use_closed
+                    for (home, _), old in list(manager_registry.by_home_session.items())
+                )
+            if surviving and engine._db_path.is_file():
+                try:
+                    with engine._storage_lease():
+                        engine._ensure_storage()
+                except Exception:
+                    logger.warning("LCM could not reopen the store for read-only readers after reload", exc_info=True)
+
         def _lcm_prompt_section(info):
             try:
+                ok, scope_home = _hook_profile_scope()
+                if not ok:
+                    return ""
                 session_id = str(info.get("session_id") or "")
                 if not session_id:
                     return ""
-                resolved = engine_registry.resolve_active_lcm_engine(session_id=session_id)
+                resolved = engine_registry.resolve_active_lcm_engine(
+                    session_id=session_id,
+                    registry=manager_registry,
+                    hermes_home=scope_home,
+                    unloaded_hermes_home=_unloaded_hook_home(),
+                    scope_fn=_hook_profile_scope,
+                )
                 if resolved is None or resolved._session_id_bypasses_lcm(
                     session_id, platform=resolved._lcm_session_last_platform.get(session_id, ""),
                 ):
                     return ""
                 disabled = _disabled_tool_names()
                 note = lcm_system_prompt_note(disabled)
-                if (getattr(resolved._config, "recall_guidance", "v1") == "look"
-                        and not disabled & {"lcm_recall", "lcm_grep"}):  # the paragraph names both
-                    note += "\n\n" + LCM_WHEN_TO_LOOK_NOTE
+                with suppress(Exception):  # then the note without the sentence
+                    days = resolved.tool_calendar()  # the days the tool descriptions name
+                    if days.enabled and days.name != "UTC" and "lcm_recent" not in disabled:
+                        note += "\n\n" + LCM_ASK_THE_DAY_FIRST_NOTE
                 return note
             except Exception:
                 return ""
@@ -719,7 +758,7 @@ def register(ctx):
 
         from . import native_compaction
 
-        native_compaction.register(ctx)  # #1068: OpenAI must not compact the chats LCM-X compacts
+        native_compaction.register(ctx, manager_registry, _hook_profile_scope)
 
     # Subscribe to the host's explicit subagent lifecycle events when available.
     # These carry the child_session_id/parent_session_id linkage directly, so LCM
@@ -785,23 +824,33 @@ def register(ctx):
                     return bool(result.used and isinstance(result.value, int) and outcome.get("linked")
                                 and "error" not in outcome)
 
-                aux_session.run_live_child_store(session_id, store, rows=len(history))
+                child_group = EngineUnloadGroup.for_engine(child_engine)
+                tok = (
+                    aux_session._LIVE_CHILD_OWNER_CONTEXT.set(child_group)
+                    if child_group is not None
+                    else None
+                )
+                try:
+                    aux_session.run_live_child_store(
+                        session_id,
+                        store,
+                        rows=len(history),
+                    )
+                finally:
+                    if tok is not None:
+                        aux_session._LIVE_CHILD_OWNER_CONTEXT.reset(tok)
             except Exception as exc:
                 logger.debug("LCM live delegated-child store error: %s", exc)
             return None
 
-        # Hermes invokes this hook after the context engine has received
-        # on_session_start(). Resolve through LCM's own registry so merely
-        # loading the plugin cannot inject guidance when another context
-        # engine is serving the turn. The hook may add bounded evidence, but
-        # product policy remains in the bundled skill because current Hermes
-        # persists hook context as user-attributed ``api_content``.
+        # Resolve the active engine to mark the turn and capture its sender.
         try:
             def _on_pre_llm_call(**payload):
                 from .sender_capture import create_pending
 
                 session_id = str(payload.get("session_id") or "")
-                if active and config.background_leaf_prep_enabled and session_id:
+                # Always: an agent's own copy of the config can turn preparation on later (/model).
+                if active and session_id:
                     leaf_prep._LEAF_PREP.mark_turn(session_id, str(payload.get("turn_id") or ""), active=True)
                 _on_live_delegate_child_list(**payload)  # #2482; returns None, never raises
                 conversation_id = str(
@@ -811,17 +860,29 @@ def register(ctx):
                 )
                 def prepare(active_engine):
                     getattr(active_engine, "note_turn_started", lambda: None)()
-                    create_pending(active_engine, payload)
-                    return _pre_llm_context(active_engine, payload)
+                    capture_fn = getattr(active_engine, "_capture_pending_sender", None)
+                    if callable(capture_fn):
+                        capture_fn(payload)
+                    else:
+                        create_pending(active_engine, payload)
 
-                result = use_active_lcm_engine(
-                    prepare,
-                    session_id=session_id,
-                    conversation_id=conversation_id,
-                )
-                if not result.used:
+                ok, scope_home = _hook_profile_scope()
+                if not ok:
                     return None
-                return result.value
+                try:
+                    use_active_lcm_engine(
+                        prepare,
+                        session_id=session_id,
+                        conversation_id=conversation_id,
+                        registry=manager_registry,
+                        hermes_home=scope_home,
+                        unloaded_hermes_home=_unloaded_hook_home(),
+                        scope_fn=_hook_profile_scope,
+                    )
+                except sqlite3.OperationalError as exc:
+                    if getattr(exc, "_lcm_unloaded_db_missing", False):
+                        return None
+                    raise
 
             register_hook("pre_llm_call", _on_pre_llm_call)
         except Exception as exc:
@@ -839,15 +900,11 @@ def register(ctx):
     # shadow Path B and lose current-turn ingest, so the Path B fallback is the
     # expected healthy behavior there.
     _TOOLS = [(spec.name, spec.schema, spec.emoji) for spec in TOOL_REGISTRY]
-    if getattr(engine._config, "recall_delivery_unit", "hits") == "session":
-        from .recall_session import session_schema
-        _TOOLS = [(name, session_schema(schema), emoji) for name, schema, emoji in _TOOLS]
-    from .schemas import local_day_schemas, recall_guidance_schemas
-    selected = recall_guidance_schemas([s for _, s, _ in _TOOLS], getattr(engine._config, "recall_guidance", "v1"))
-    selected = local_day_schemas(selected, engine.tool_calendar())
+    from .schemas import local_day_schemas
+    selected = local_day_schemas([s for _, s, _ in _TOOLS], engine.tool_calendar())
     _TOOLS = [(name, schema, emoji) for (name, _, emoji), schema in zip(_TOOLS, selected)]
     # Share the loaded-config filter with the native context-engine path:
-    # explicitly disabled and flag-dormant tools cost no schema tokens.
+    # explicitly disabled tools cost no schema tokens.
     _disabled = engine._omitted_tool_names()
     if _disabled:
         _TOOLS = [t for t in _TOOLS if t[0] not in _disabled]
@@ -897,6 +954,9 @@ def register(ctx):
                 handle_lcm_command,
                 engine,
                 resolve_active_lcm_engine,
+                registry=manager_registry,
+                scope_home=_hook_profile_scope,
+                unloaded_home=_unloaded_hook_home,
                 unlocked=unlocked,
             ),
             description="LCM status and diagnostics",
@@ -929,7 +989,7 @@ def register(ctx):
             if not active:
                 return
             session_id = str(kwargs.get("session_id") or "")
-            if config.background_leaf_prep_enabled and session_id:
+            if session_id:
                 leaf_prep._LEAF_PREP.mark_turn(session_id, str(kwargs.get("turn_id") or ""))
             history = kwargs.get("conversation_history")
             if not history:
@@ -963,17 +1023,10 @@ def register(ctx):
                 if (turn_ingest is not prior_ingest and turn_ingest and turn_ingest.get("rows_written")
                         and _turn_catchup_ready(active_engine)):
                     active_engine._schedule_embedding_maintenance()
-                # #787 (default off): only an enqueue runs here; the preparation runs off-turn.
+                # #787: only an enqueue runs here; the preparation runs off-turn.
                 prepare = getattr(active_engine, "_prepare_leaves_after_turn", None)
                 if callable(prepare) and not kwargs.get("interrupted"):
                     prepare(history)
-                if not kwargs.get("interrupted"):
-                    try:
-                        schedule_rollups = getattr(active_engine, "_schedule_rollups_after_turn", None)
-                        if callable(schedule_rollups):
-                            schedule_rollups()
-                    except Exception:
-                        logger.debug("LCM could not schedule rollup maintenance after turn", exc_info=True)
                 return ingested
 
             def _store_delegate_child(active_engine, **flags):
@@ -1004,6 +1057,30 @@ def register(ctx):
                 _ingest_and_note(active_engine)
 
             try:
+                scope_fn = getattr(engine, "_hook_profile_scope", None)
+                ok, scope_home = scope_fn() if callable(scope_fn) else (True, "")
+                registry = getattr(engine, "_manager_registry", None)
+                unloaded_fn = getattr(scope_fn, "unloaded_home", None)
+                unloaded_home = unloaded_fn() if callable(unloaded_fn) else ""
+                registry_kwargs = (
+                    {
+                        "registry": registry,
+                        "hermes_home": scope_home,
+                        "unloaded_hermes_home": unloaded_home,
+                        **({"scope_fn": scope_fn} if callable(scope_fn) else {}),
+                    }
+                    if (registry is not None or scope_home or unloaded_home or callable(scope_fn))
+                    else {}
+                )
+                cold_registry_kwargs = (
+                    {
+                        "registry": registry,
+                        "hermes_home": scope_home,
+                        **({"scope_fn": scope_fn} if callable(scope_fn) else {}),
+                    }
+                    if (registry is not None or scope_home or callable(scope_fn))
+                    else {}
+                )
                 if host_engine is not None:
                     result = use_lcm_engine(
                         host_engine,
@@ -1011,29 +1088,46 @@ def register(ctx):
                         timeout=None,
                     )
                 else:
+                    if not ok:
+                        return
                     result = use_active_lcm_engine(
                         _ingest_and_note,
                         session_id=session_id,
                         conversation_id=conversation_id,
                         timeout=None,
+                        **registry_kwargs,
                     )
-                    if (
-                        result.status is ActiveEngineUseStatus.ENGINE_NOT_RESIDENT
-                    ):
+                    if result.status is ActiveEngineUseStatus.ENGINE_NOT_RESIDENT:
+                        ok_now, scope_home_now = scope_fn() if callable(scope_fn) else (True, "")
+                        if not ok_now:
+                            return
+                        cold_kwargs = (
+                            {**cold_registry_kwargs, "hermes_home": scope_home_now}
+                            if scope_home_now
+                            else cold_registry_kwargs
+                        )
                         result = use_cold_lcm_engine(
                             engine,
                             _bind_and_ingest,
                             timeout=None,
+                            **cold_kwargs,
                         )
                         if result.status is ActiveEngineUseStatus.RESIDENT_ENGINE_CONFLICT:
-                            # No engine of the child's own: store its rows without binding one.
-                            stored = use_lcm_engine(engine, _store_delegate_child, timeout=None)
-                            if stored.used and stored.value:
-                                logger.debug(
-                                    "LCM post_llm_call delegated child %s: rows stored without binding an engine",
-                                    session_id,
-                                )
-                                return
+                            ok_child, _ = scope_fn() if callable(scope_fn) else (True, "")
+                            if ok_child:
+                                def _store_delegate_child_if_scoped(target_engine):
+                                    if callable(scope_fn) and not scope_fn()[0]:
+                                        return False
+                                    return _store_delegate_child(target_engine)
+
+                                # No engine of the child's own: store its rows without binding one.
+                                stored = use_lcm_engine(engine, _store_delegate_child_if_scoped, timeout=None)
+                                if stored.used and stored.value:
+                                    logger.debug(
+                                        "LCM post_llm_call delegated child %s: rows stored without binding an engine",
+                                        session_id,
+                                    )
+                                    return
 
                 if not result.used:
                     if result.status is ActiveEngineUseStatus.RESIDENT_ENGINE_CONFLICT:
@@ -1051,22 +1145,6 @@ def register(ctx):
             ctx.register_hook("pre_api_request", _on_live_delegate_child_list)
         except Exception as exc:
             logger.debug("LCM could not register the pre_api_request live delegated-child hook: %s", exc)
-        if active and config.turn_start_defer_ceiling:
-            # Hermes reports the normalized finish reason only through this hook; its usage never carries one.
-            def _on_post_api_request(*, session_id="", turn_id="", finish_reason=None, **_kwargs):
-                if active and session_id and turn_id:
-                    use_active_lcm_engine(
-                        lambda active_engine: active_engine._note_turn_start_defer_response(
-                            finish_reason, turn_id=turn_id,
-                        ),
-                        session_id=session_id,
-                        timeout=0,
-                    )
-
-            try:
-                ctx.register_hook("post_api_request", _on_post_api_request)
-            except Exception as exc:
-                logger.debug("LCM could not register the post_api_request turn-phase hook: %s", exc)
     except Exception as exc:
         logger.debug("LCM could not register post_llm_call hook: %s", exc)
 
@@ -1084,3 +1162,5 @@ def register(ctx):
         # abandonment after this check, before register() returns, cannot be
         # seen from inside the plugin.
         active = _engine_took_slot(ctx, engine, hermes_home)
+    if not reg_state["unload_registered"]:
+        unload_group.detach()

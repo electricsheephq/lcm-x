@@ -67,19 +67,12 @@ def flush_engine_connections(engine) -> None:
     if lifecycle_conn is not None:
         with getattr(lifecycle, "_lock", nullcontext()):  # nor a session binding another thread is writing
             lifecycle_conn.commit()
-    assertion_store = getattr(engine, "_assertions", None)
-    if assertion_store is not None:
-        # AssertionStore owns a multi-statement publication transaction. Its
-        # lock-taking API must serialize this flush with publish_source() so a
-        # backup cannot commit a half-written receipt behind the publisher.
-        assertion_store.commit()
-    query_views = getattr(engine, "_query_views", None)
-    if query_views is not None:
-        query_views.commit()
 
 
 def backup_database(engine) -> dict[str, Any]:
-    db_path = Path(engine._store.db_path)
+    from .retrieval_core import _store_resolved_db_path
+
+    db_path = _store_resolved_db_path(engine._store)
     if not db_path.exists():
         return {
             "ok": False,
@@ -88,7 +81,7 @@ def backup_database(engine) -> dict[str, Any]:
         }
 
     backup_dir = engine.backup_dir()
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     backup_path = backup_dir / f"{db_path.stem}-{timestamp}.sqlite3"
 
     try:
@@ -119,7 +112,9 @@ def rotate_backup_database(engine) -> dict[str, Any]:
     ``backup_database`` which produces timestamped files, this overwrites a
     single rolling slot so disk usage stays bounded across repeated rotates.
     """
-    db_path = Path(engine._store.db_path)
+    from .retrieval_core import _store_resolved_db_path
+
+    db_path = _store_resolved_db_path(engine._store)
     if not db_path.exists():
         return {
             "ok": False,

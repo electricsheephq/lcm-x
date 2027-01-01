@@ -34,6 +34,12 @@ Version 2 adds the partial `idx_msg_session_tool_call` index for tool-row lookup
 Version 2 code can use a store before the index exists, and the first writable open that can take the write lock creates it. The SQLite schema stamp stays at 5.
 Version 2 readers accept version 1 stores and replicas. A version 1 cloud reader refuses a version 2 replica with `replica_newer_contract`.
 
+The optional `messages_fts_tri` index and `messages_tri_text` view are private to recall.
+They do not change the contracted columns or the schema stamp. On SQLite 3.42 or newer,
+FTS5 removes obsolete postings with secure-delete. Earlier SQLite versions must leave
+this index alone. There are no persistent triggers that require the tokenizer on a write.
+The index can lag inserts. Read the original rows in `messages` for current text.
+
 ## What a consumer may read
 
 Use plain SQL over a read-only (`mode=ro`) connection. These are the contracted tables and columns; feature tables may be absent until their named migration first runs. Probe presence before reading them. JSON stored in TEXT remains JSON, not a separate SQL type.

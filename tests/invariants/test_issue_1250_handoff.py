@@ -471,7 +471,7 @@ def test_a_chat_that_never_moved_asks_nothing_about_ignored_messages(open_engine
 @pytest.mark.parametrize("now", [TELEGRAM, DESKTOP], ids=["moved", "stayed"])
 def test_a_moved_chat_pays_for_no_more_summaries_than_one_that_stayed(open_engine, calls, now):  # noqa: F811
     """The pass goes on after a leaf of copies only. A leaf that shortens the view ends it, as before."""
-    engine = open_engine(fresh_tail_count=16, leaf_chunk_tokens=4000, dynamic_leaf_chunk_enabled=True, dynamic_leaf_chunk_max=4000)
+    engine = open_engine(fresh_tail_count=16, leaf_chunk_tokens=4000, dynamic_leaf_chunk_max=4000)
     hermes_rows(engine, (SESSION, DESKTOP, None))
     bind(engine, DESKTOP)
     host = long_talk(0, 80, size=300)

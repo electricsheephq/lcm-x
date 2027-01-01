@@ -1,6 +1,6 @@
 """Prepared-leaf refusals explain the host boundary without changing promotion."""
 
-from tests.old_form import old_form
+from tests.old_form import old_form, without_spans
 import hashlib
 import json
 import logging
@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from hermes_lcm import compaction, leaf_prep, tokens
+from hermes_lcm.summary_stamps import without_span
 from tests.test_787_slice1_background_leaf_prep import (
     _crossing_view,
     _emission_crossing,
@@ -53,8 +54,7 @@ def _prepared_view(engine, isolated):
 def _match(engine, view, tail_start, mapped):
     engine._current_compress_store_ids_by_message_id = mapped
     return engine._match_prepared_leaf(
-        view[1:tail_start], view, [], set(), engine.threshold_tokens + 1,
-        tokens.count_messages_tokens(view), fresh_tail_start=tail_start,
+        view[1:tail_start], view, [], set(), engine.threshold_tokens + 1, fresh_tail_start=tail_start,
     )
 
 
@@ -164,8 +164,8 @@ def _digest(value):
 
 
 def _assert_base_output(leaves, result):
-    assert _digest(leaves) == _BASE_LEAVES
-    assert _digest(old_form(result)) == _BASE_RETURN
+    assert _digest([(ids, without_span(text)) for ids, text in leaves]) == _BASE_LEAVES
+    assert _digest(old_form(without_spans(result))) == _BASE_RETURN
 
 
 def test_d5_refused_pass_matches_base(engine, _isolated, provider, monkeypatch, caplog):
@@ -202,7 +202,6 @@ def _four_unmapped_users(engine, prep, caplog, monkeypatch, *, suffix):
     from tests.test_repro_her_refusals import _d_rows, _prepare
 
     before, stored, after = _d_rows()
-    monkeypatch.setattr(engine._config, "dynamic_leaf_chunk_enabled", False)
     monkeypatch.setattr(engine._config, "leaf_chunk_tokens", tokens.count_messages_tokens(stored))
     view, mapped, chain = _prepare(engine, [*stored, *after], prior=before)
     positions = [i for i, row in enumerate(stored, start=1) if row["role"] == "user"][2:6]

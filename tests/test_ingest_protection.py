@@ -1432,7 +1432,8 @@ def test_ingest_externalizes_tool_calls_function_arguments(tmp_path):
     raw_message = json.loads(lcm_tools.lcm_expand({"store_id": store_id, "max_tokens": 100_000}, engine=engine))
     assert raw_message["externalized_refs"] == [ref]
     assert raw_message["externalized_payloads"][0]["field_path"] == "tool_calls[0].function.arguments"
-    assert "tool_calls" not in raw_message
+    function = parsed_tool_calls[0]["function"]
+    assert [(c["name"], c["arguments"]) for c in raw_message["tool_calls"]] == [("upload_image", function["arguments"])]
 
 
 def test_ingest_preserves_json_argument_scaffold_when_externalizing_payload(tmp_path):
@@ -1974,7 +1975,8 @@ def test_store_id_expand_never_returns_raw_historical_tool_calls(tmp_path):
     raw_message_text = lcm_tools.lcm_expand({"store_id": store_id, "max_tokens": 100_000}, engine=engine)
     raw_message = json.loads(raw_message_text)
 
-    assert "tool_calls" not in raw_message
+    assert raw_message["tool_calls"] == [{"name": "", "arguments": f"[inline data, {len(DATA_URI)} characters]",
+                                          "arguments_chars": len(DATA_URI)}]
     assert DATA_URI not in raw_message_text
     assert DATA_PAYLOAD[:120] not in raw_message_text
 
@@ -3736,7 +3738,6 @@ def test_dynamic_quarantined_assistant_pressure_continues_after_first_leaf_pass(
         database_path=str(tmp_path / "lcm.db"),
         fresh_tail_count=1,
         leaf_chunk_tokens=100,
-        dynamic_leaf_chunk_enabled=True,
         dynamic_leaf_chunk_max=100,
         context_threshold=0.10,
         large_output_externalization_path=str(tmp_path / "externalized"),
@@ -4561,7 +4562,7 @@ def test_ignored_row_cleanup_proof_is_not_kept_after_a_publication_rollback(tmp_
         })
     messages.append({"role": "user", "content": "fresh request"})
 
-    def fake_leaf(chunk, focus_topic=None, deadline=None):
+    def fake_leaf(chunk, focus_topic=None, deadline=None, *, stamps=None, policy_context=""):
         del focus_topic, deadline
         return chunk, count_messages_tokens(chunk), "backlog summary", 1, 0
 

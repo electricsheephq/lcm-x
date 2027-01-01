@@ -12,6 +12,7 @@ from collections import Counter
 import pytest
 
 from hermes_lcm import message_patterns
+from tests.date_settings import PLAIN_SUMMARIES
 from tests.invariants.test_issue_2819_escape_memo_eviction import _pass
 from tests.test_host_uid_shadow import _TimeoutRegex, _state_db
 from tests.test_issue_1162_retained_escape import _engine, _frontier, _rows, lines as _shared_lines, summaries as _shared_summaries
@@ -66,6 +67,15 @@ def _turn(rng, chat):
 
 @pytest.mark.parametrize("seed", BEFORE)
 def test_random_chat_does_not_end_worse(tmp_path, lines, summaries, seed, monkeypatch):
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    baseline, wasted = _run_chat(plain, lines, summaries, seed, monkeypatch, **PLAIN_SUMMARIES)
+    dated, discarded = _run_chat(tmp_path, lines, summaries, seed, monkeypatch)
+    assert all(after >= before for before, after in zip(baseline, dated, strict=True)), (baseline, dated)
+    assert discarded <= wasted
+
+
+def _run_chat(tmp_path, lines, summaries, seed, monkeypatch, **options):
     monkeypatch.setattr(message_patterns, "_regex_engine", _TimeoutRegex)
     rng = random.Random(seed)
     ids = rng.random() < .6
@@ -77,7 +87,7 @@ def test_random_chat_does_not_end_worse(tmp_path, lines, summaries, seed, monkey
     ignores = rng.random() < .2
     if ignores:
         settings["ignore_message_patterns"] = ["^thanks$"]
-    engine = _engine(tmp_path, rng.random() < .5, **settings)
+    engine = _engine(tmp_path, rng.random() < .5, **settings, **options)
     try:
         view = [row for _ in range(rng.randint(6, 12)) for row in _turn(rng, chat)]
         engine.ingest(view)
@@ -86,6 +96,7 @@ def test_random_chat_does_not_end_worse(tmp_path, lines, summaries, seed, monkey
         again = rng.sample(early, min(len(early), rng.randint(1, 4)))
         if shape == "end":
             view = [row for row in view if not any(row is kept for kept in again)] + [dict(row) for row in again]
+        frontiers = []
         refused, wasted = False, 0
         for number in range(7):
             new = [row for _ in range(rng.randint(1, 4)) for row in _turn(rng, chat)]
@@ -98,6 +109,7 @@ def test_random_chat_does_not_end_worse(tmp_path, lines, summaries, seed, monkey
             engine._ingest_cursor = len(view)
             paid, frontier = len(summaries), _frontier(engine)
             view, seen = _pass(engine, view, lines)
+            frontiers.append(seen["frontier"])
             refused = seen["reason"].startswith(REFUSED)
             wasted += len(summaries) - paid if refused and seen["frontier"] == frontier else 0
         covered = [sid for node in engine._dag.get_session_nodes("S") if node.source_type == "messages" for sid in node.source_ids]
@@ -109,5 +121,6 @@ def test_random_chat_does_not_end_worse(tmp_path, lines, summaries, seed, monkey
         assert sum((stored - sent).values()) <= copies_before
         assert wasted < wasted_before or wasted == wasted_before == 0
         assert len(covered) >= covered_before and refused <= refused_before
+        return frontiers, wasted
     finally:
         engine.shutdown()

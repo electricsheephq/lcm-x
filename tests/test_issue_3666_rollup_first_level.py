@@ -51,6 +51,7 @@ def parts(tmp_path, monkeypatch):
     config.l3_truncate_tokens = 1  # Short weeks and months are asked for here, not stored as they are.
     # Also runs against the pinned base, where setting this attribute has no effect.
     config.rollup_from_first_level = True
+    config.recent_other_chats = False
     try:
         yield store, dag, config, Clock
     finally:
@@ -89,6 +90,13 @@ def _build(parts, fn, day, model, **kwargs):
     return fn(store, dag, config, SCOPE, day, summarizer=model, **kwargs)
 
 
+def test_first_level_day_copy_omits_source_numbers(parts):
+    _node(parts[1], "Green.\n#12-15, 2026-11-02", [_ts(MONDAY)])
+    # Copy the body only. A copy including the request headers is refused.
+    row = _build(parts, build_day, MONDAY, lambda text, **kw: (text[text.index("Green."):], 1))
+    assert row["summary"] == "Green."
+
+
 class Model:
     def __init__(self, answer="Dated account."):
         self.answer = answer
@@ -99,6 +107,14 @@ class Model:
         if callable(self.answer):
             return self.answer(text, kwargs)
         return self.answer, 1
+
+
+def test_week_omits_source_numbers_copied_into_an_older_day(parts):
+    _node(parts[1], "Green.", [_ts(MONDAY)])
+    _build(parts, build_day, MONDAY, Model("Green.\n#12-15, 2026-11-02"))
+    model = Model()
+    _build(parts, build_week, MONDAY, model)
+    assert "Green." in model.requests[0] and "#12-15" not in model.requests[0]
 
 
 @pytest.fixture
@@ -224,6 +240,7 @@ def test_off_equals_main_over_a_month(parts, monkeypatch, zone):
         "fts_integrity_checked_at:messages_fts": "1796644800.0",
         "fts_integrity_checked_at:nodes_fts": "1796644800.0",
         "fts_stem_state": "ready",
+        **({"fts_tri_state": "ready"} if db_bootstrap.trigram_supported() else {}),
         "rollup_first_level_store": "1",
         "schema_version": "5",
     }
@@ -297,7 +314,6 @@ def test_undated_relative_words_do_not_defer_rollups(parts):
 def test_02_midnight_headers_and_date_policy(parts, monkeypatch):
     _, dag, config, _ = parts
     config.summary_model = "stub"
-    config.leaf_chunk_tokens = 1  # Both days are too long to be read from their own messages.
     stamps = [_ts(FRIDAY, 23), _ts(SATURDAY, 0), _ts(SATURDAY, 1)]
     leaf = _node(dag, "2026-11-06: Earlier decision. Today we shipped.", stamps)
     prompts = []
@@ -314,7 +330,7 @@ def test_02_midnight_headers_and_date_policy(parts, monkeypatch):
         assert _build(parts, build_day, day, None)["status"] == "ready"
         for prompt in prompts[-2:]:
             assert f"[Summary node {leaf}]\nUTC messages on this day: {day}T" in prompt
-            assert f"({count}); whole UTC range: {FRIDAY}T23:00:00+00:00 to {SATURDAY}T01:00:00+00:00" in prompt
+            assert f":00:00+00:00 ({count})\n" in prompt and "whole UTC range" not in prompt
             assert "unless dated evidence places it on the target day" in prompt
             assert "Preserve dates already stated in the source exactly as stated" in prompt
             assert "Write the date (YYYY-MM-DD) instead of 'today', 'now', or 'currently'." in prompt

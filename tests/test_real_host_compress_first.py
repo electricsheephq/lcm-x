@@ -315,3 +315,74 @@ def test_a_chat_that_the_person_excluded_stays_out(tmp_path, path, surface):
     report = play(tmp_path, path, 80, LCM_IGNORE_SESSION_PATTERNS=surface, PROBE_SURFACE=surface)
     assert report["first"]["rows"] == report["then"]["rows"] == report["last"]["rows"] == 0, report
     assert report["messages"][1] < report["messages"][0], report  # Hermes' own compressor serves it, as before
+
+
+WHO_IT_WAS = PROBE.split("\nbusy = []\n")[0] + textwrap.dedent(r"""
+    def seen():
+        db = sqlite3.connect(f"file:{home / 'lcm.db'}?mode=ro", uri=True)
+        try:
+            note = db.execute("SELECT value FROM metadata WHERE key = ?", (f"session_began:{chat}",)).fetchone()
+            rows = db.execute("SELECT DISTINCT source FROM messages WHERE conversation_id = ? ORDER BY source", (key,)).fetchall()
+            return {"note": note and json.loads(note[0]), "sources": [source for source, in rows]}
+        finally:
+            db.close()
+
+    report = {}
+    with open_persistence(profile_scope(), eager=True) as store:
+        Runner.persistence = store
+        if path == "begin":
+            store.sessions.create(NewSession(session_id=chat, source="telegram", model="test/model"))
+            with sqlite3.connect(home / "state.db") as db:
+                db.execute("UPDATE sessions SET session_key = ?, source = 'telegram', created_source = 'telegram' WHERE id = ?", (key, chat))
+            turn("u-group", chat)[0].close()
+            for i in range(80):  # what /stop left behind: in Hermes' database, and not yet stored by LCM-X
+                for role, tag in (("user", f"u{i}"), ("assistant", f"a{i}")):
+                    store.messages.append(chat, NewMessage.from_live({"role": role, "content": text(tag), "timestamp": time.time()}))
+        elif path == "clean-up":  # a new process, and the first agent of this chat in it is the clean-up's
+            engine = sys.modules["hermes_plugins.hermes_lcm_x.engine"].LCMEngine
+            source = NS(platform=Platform.TELEGRAM, chat_id="777", chat_type="dm", thread_id=None, profile=None, user_id="777")
+            entry, before = NS(session_id=chat, session_key=key, last_prompt_tokens=250_000), transcript(chat)
+            starts, start = [], engine.on_session_start
+
+            def heard(self, session_id, **kwargs):
+                starts.append([kwargs.get("platform"), kwargs.get("conversation_id"), self._delegate_child_agent(session_id).platform])
+                return start(self, session_id, **kwargs)
+
+            async def clean_up():
+                await Runner()._hmwa_run_session_hygiene(NS(text="And now?"), source, entry, key, before, key, 1)
+                await asyncio.gather(*workers, return_exceptions=True)
+
+            engine.on_session_start = heard
+            with patch("agent.model_metadata.get_model_context_length_async", lambda *a, **k: aio(256_000)):
+                asyncio.run(clean_up())
+            report.update(first_start=starts[0], summaries=len(summaries))
+        else:  # a program that makes its own agent for the session, as "cli" and without a conversation
+            surface = "cli"
+            agent = live_agent(chat, None)
+            report["opened"] = seen()
+            agent.run_conversation(user_message=text("u-home"), conversation_history=transcript(chat), task_id=chat)
+            agent.close()
+        report["after"], report["rows"] = seen(), stored(chat)["rows"]
+        print(json.dumps(report))
+""")
+
+
+def test_the_clean_up_leaves_the_note_and_another_program_does_not(tmp_path):
+    """#3280: LCM-X hears "cli" from both. The clean-up's agent (gateway/run_turn_hygiene.py) names no platform itself, and what it stores
+    is the messenger's. Hermes' own terminal makes no agent, its turns run in the gateway (hermes_cli/gateway_agent.py)."""
+    home, (python, src) = make_home(tmp_path), HERMES
+    env = {"HOME": str(tmp_path), "HERMES_HOME": str(home), "PATH": "/usr/bin:/bin", "TMPDIR": str(tmp_path),
+           "HERMES_DISABLE_LAZY_INSTALLS": "1", "PYTHONDONTWRITEBYTECODE": "1"}
+    report = {}
+    for step in ("begin", "clean-up", "program"):
+        run = subprocess.run([python, "-c", WHO_IT_WAS, step, "0", "0"], cwd=src or None, env=env, capture_output=True, text=True,
+                             timeout=300, check=False)
+        assert run.returncode == 0, run.stderr[-6000:]
+        report[step] = json.loads(run.stdout.strip().splitlines()[-1])
+    print(report)
+    here = {"note": "agent:main:telegram:dm:777", "sources": ["telegram"]}
+    assert report["begin"]["after"] == here and report["begin"]["rows"] == 2, report
+    assert report["clean-up"] == {"first_start": ["cli", None, None], "summaries": report["clean-up"]["summaries"], "after": here, "rows": 162}, report
+    assert report["clean-up"]["summaries"] > 0, report
+    assert report["program"]["opened"] == {**here, "note": ""}, report
+    assert report["program"]["after"] == {"note": "", "sources": ["cli", "telegram"]}, report

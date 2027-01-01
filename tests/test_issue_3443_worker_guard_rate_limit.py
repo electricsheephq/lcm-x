@@ -109,7 +109,7 @@ def test_a_held_job_counts_once_logs_once_per_window_and_stays_retriable(
     status = _isolated.status()
     assert provider.on("lcm-leaf-prep") == 2 and status["held_by_spend_guard"] == 2
     assert len(held_lines()) == 1
-    assert (status["failed"], status["wasted"], status["jobs_superseded"]) == (0, 0, 0)
+    assert (status["failed"], status["wasted"], status["jobs_superseded"]) == (0, 0, 1)  # the first job was still waiting
     assert status["cached_leaves"] == 2  # nothing held back is dropped
 
     now.value += 301  # both calls aged out: the next enqueue tries again, with no backoff to wait out
@@ -230,8 +230,8 @@ def test_a_window_no_backoff_would_free_falls_back_to_the_default(_isolated, win
     guard = _isolated._guard(job)
     assert guard.window_seconds == LCMConfig().background_leaf_prep_window_s == 600.0
     t0 = 1000.0
-    assert all(_reserve(guard, t0 + i) for i in range(8))
-    assert not _reserve(guard, t0 + 8)
+    assert all(_reserve(guard, t0 + i) for i in range(12))
+    assert not _reserve(guard, t0 + 12)
     assert _reserve(guard, t0 + 601) and not _reserve(guard, t0 + 601)
     assert _isolated._guard(job) is guard  # the same shape keeps the guard
 

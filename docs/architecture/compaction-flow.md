@@ -27,7 +27,7 @@ flowchart TD
   STOP -->|"raw prefix drained"| CN
   STOP -->|"time or pass budget spent"| ASM
   STOP -->|otherwise| LEAF
-  LEAF -->|"first leaf not stored, free cuts staged"| FB["Return the staged free stub-first cuts, as ratio 0 would; depth target unmet"]
+  LEAF -->|"first leaf not stored, free cuts staged"| FB["Return the staged free stub-first cuts; depth target unmet"]
   FB --> OUT
   CN --> ASM["Assembly: summary block, raw rows, fresh tail"]
   ASM --> FIT["Exit fit, counter A': window and exit cap only, never the depth target; drops only rows a summary covers"]
@@ -41,10 +41,9 @@ flowchart TD
 | A′ | The measured list plus fixed load | `_stub_first_exit()` and survival fit use `_survival_measure()` and `_survival_host_overhead()` |
 | E | Pass estimate after the net savings from leaves and, with an active depth target, condensations | `_prepare_compression_sweep()` initializes it, `_admit_leaf_and_adopt_replay()` adjusts for a resumed prefix, and publication credits the savings |
 
-The depth check adds the proactive recall budget when recall is enabled. It
-also adds the observed fixed load when the host supplied no prompt figure for
+The depth check adds the observed fixed load when the host supplied no prompt figure for
 this pass. `whole_prompt_tokens_after` is the plugin's estimate of the final
-list, including any recall block, plus fixed load.
+list plus fixed load.
 `provider_prompt_tokens_next_request` records the first positive provider prompt
 count from a main-path response after the pass. A response without a positive
 count leaves the field `null` while it waits for a later response. If another
@@ -59,7 +58,11 @@ the host prompt figure minus the booked fixed load, divided by the LCM-X count
 of the input list. The scale is clamped to 1–4 and defaults to 1 when the host
 figure or list count is missing. Increases use the unscaled token count.
 
-With an active depth target and the resolved foreground defaults (60 s soft,
+With both background preparations on, the sweep uses ready summaries toward
+the target without extending the foreground budget. One exception: while a
+pass has only summarized messages that are already out of view, the catch-up
+below stays open until a summary covers visible ones. Otherwise, with an
+active depth target and the resolved foreground defaults (60 s soft,
 120 s hard), a sweep that has stored a leaf or condensed node can admit
 additional calls while its estimate stays above the depth target. A call the
 base budget would refuse gets a timeout of 85% of the smaller of the configured
@@ -73,41 +76,69 @@ passes with the ratio unset or zero use the base admission budget.
 
 ## Prepared leaves: preparation, match and refusal
 
-Background leaf preparation (`background_leaf_prep_enabled`, off by default)
-summarises chunks of stored rows between turns, so that a later pass can
+At profile load, `LCMConfig.from_env` checks the compression route, the main route when inherited,
+and summary fallbacks without network access. Local, one-slot and unresolved routes default to
+foreground work only (24,000 tokens, no depth target). An explicit opt-in overrides this check.
+Otherwise the defaults are 40,000 tokens per leaf, a 60% depth target and 12 calls per 600 seconds
+shared between leaves and merges. Explicit sizes and ratios take precedence.
+
+Background leaf preparation (`background_leaf_prep_enabled`, on by default)
+summarises chunks of stored rows from completed turns, so that a later pass can
 publish them without a model call. A prepared leaf is used only when the pass
-would have built the same leaf itself. Otherwise the whole prepared chain is
-dropped and the pass summarises that range in the foreground, as it does with
-preparation off. A pass with an explicit topic uses no prepared leaf or merge and
+would have built the same leaf itself. A refusal normally drops the rest of the
+chain, unless the worker can fill the gap as described below.
+A pass with an explicit topic uses no prepared leaf or merge and
 leaves them in the cache, because they were written without that topic.
 Before choosing a chunk, the worker restores saved lists and objects when
 the file marks their form. It reads unmarked media files as text unless the
 text has the form of a saved list or object. Then it stops before the row
 and lets a later compaction read the live message. It also stops before a
 row whose media or tool file cannot be read.
+It avoids ending a chunk between a call and a result that was stored only after a
+later message: the host's list has that result at its call, and such a chunk would be
+refused. A call that never gets its result holds nothing back.
 
 For saved tool text, the worker and the turn keep a preview of the beginning
 and end. Saved previews take at most an eighth of the active leaf input budget
-together, newest first. On a larger first try for messages that the chat no
+together. On a larger first try for messages that the chat no
 longer shows, the turn's previews take only the room still free under that
 try's budget, because the try is sized to the time left and the window. The turn counts that try's whole text again
-before sending it, and sends it without previews if they would take it over that budget. A try in the turn that
+before sending it. If the previews would take it over that budget, it fills in whole ones, newest first, up to the first that doesn't fit, and if that is too much as well, none. A try in the turn that
 follows a failed one shows no previews; the worker keeps its previews on such a try. In the
 turn a source of up to twice the summary asked for, or twice
 `LCM_L3_TRUNCATE_TOKENS` if that is more (4,000 tokens by default), gets none,
-because a summary must be shorter than its source. The turn stops reading at
-the first preview that does not fit, so it can omit a smaller, older one. It
+because a summary must be shorter than its source. If the previews of a source don't
+fit into that room together, the turn shares it equally: each keeps its start and its
+end (`share_previews`), down to about 100 characters. If even that doesn't fit, some
+of the oldest get none, in mixed scripts also when shorter ones would have fitted. To know that, it reads the files of all of them. It
 leaves the placeholder in place when the file is missing or invalid, and for a
 saved list or object. The turn can tell from the ends of a saved file that it
 holds a list or object and skip reading the whole file. A saved list or
 object recognised this way gets no excerpt in the turn, even when it does not
 decode back to its saved form; the worker still shows one. The preview room
-such an excerpt used goes to older saved text. The worker reads a
+such an excerpt used goes to the other saved texts. The worker reads a
 large raw text from its file and keeps the placeholder when the file is missing.
 A turn shows a user's large text as
 its placeholder until the engine restarts, so the worker can read more of it
 than that turn. Both cut it to the chunk limit, and a long reply beside it can
 be cut too.
+
+The worker counts a saved result by its placeholder, so one of its chunks can hold
+many more of them than a chunk of the turn. Beyond the eighth, their previews take
+the room that messages leave free in the chunk, and the chunk ends where both are
+used up (`chunk_end` in `leaf_prep.py`). It ends early only at a boundary with at
+least twice the summary asked for in front of it, because a summary must be shorter
+than its source. Without such a boundary a chunk that starts at the same message ends
+where it would without previews. Previews that don't fit share the room equally, and
+each keeps its start and its end (`share_previews`), down to about 100 characters. In
+all chats played with up to 100 large results at the default chunk size, each was read.
+With very small chunks or many calls in one message some can still be missing: of 100
+calls in one message at a chunk of 8,000 tokens, 54. A try after a refused one keeps to
+the eighth, so it can lose some too. The room is planned from the sizes of the
+messages: labels and call wrappers come on top.
+
+A prepared chunk can still be very short or end between two questions sent in a row
+(`leaf_host_unit_end`). Then it is refused and made again, as before.
 
 When both `LCM_BACKGROUND_LEAF_PREP_ENABLED` and
 `LCM_BACKGROUND_MERGE_PREP_ENABLED` are on, turn ends that already enqueue a
@@ -115,8 +146,8 @@ preparation job also plan summary merges. The worker runs the leaf step first.
 Merges use at most half the shared background call window, a merge call needs more than half of the limit left and at least two calls, so a limit of 1 allows none. That changes with a depth target once the prepared leaves are enough for the next compaction: due merges then go before further leaves and may use every call left in the window. The worker can prepare merges even when the leaf level rule prepares no
 leaves. A merge that returns a last-resort result is eligible again when its
 sources or summary route change. A threshold sweep can publish matching
-in-memory merges without a model call. A cached merge keeps its original focus
-hint.
+in-memory merges without a model call. Prepared leaves and merges have no topic.
+A typed `/compress <topic>` asks the model directly for both.
 
 With a depth target as well, nobody waits for work that the background can do
 (#3439). A sweep that used prepared leaves also publishes the prepared merges of
@@ -128,9 +159,59 @@ is due but not prepared waits for the worker while the summaries stay within
 twice their budget; above that the sweep makes it at once. The worker then keeps
 up to eight merges instead of four, and plans behind a group that still waits
 for a leaf, so deeper merges are prepared too. A sweep that used no prepared
-leaf, a forced one and one with a focus topic work as before.
+leaf and one with a focus topic work as before.
 
-### Between turns
+A typed `/compress` without a topic takes the same way, also below the trigger,
+if at least one prepared leaf is ready (`_typed_compress_uses_prepared`). It uses
+them down to the depth target, or to the line that the same `/compress` reaches
+without this rule, if that is lower. Above the ordinary low water that line is
+the low water; below it, it is what the one call takes (`_typed_compress_reach`).
+If the leaves got that far, it ends without a call. Otherwise, or if none fits,
+it goes on as without the rule and asks the model for a leaf. In both cases it
+stores the merges that are ready. Below the trigger it asks for one of its own
+only if no ready leaf fitted and the summaries take more than twice their
+target; above it, it merges as the ordinary sweep does. What its calls would take
+is chosen by the pass itself before the first ready leaf is used (`typed_calls`).
+Below the ordinary low water, the ready leaves are enough once none of those
+messages is left. If some are, the next call takes at least them, also if they
+are fewer than one chunk.
+
+A compaction can run while the worker waits for the model. What is finished
+then is kept if it still fits (`_still_fits`): a leaf that starts exactly where
+the ready leaves end, or at the frontier when none is ready; a merge whose
+sources all stand and are in no other merge. The session and the database
+generation must be the same as at the start of the job. Text, order, model and
+settings are checked before use, as for every prepared leaf and merge. The job
+then ends, and the next turn's job starts from the new frontier.
+
+With both preparations and a depth target, an automatic sweep can make one leaf
+where a prepared leaf was refused after a promotion, even below low water
+(`_refused_piece_ahead`). It skips the call if the free cuts already suffice.
+For pieces larger than 24,000 tokens the ordinary call keeps its 24,000-token
+limit. If the rows continue in order, the worker can finish the gap and reuse
+the pieces behind it. It saves them in frontier order for the next restart.
+A typed `/compress` makes no call for it and leaves the place to the next compaction.
+
+Nothing that happens in another chat ends a job for good. A turn in any chat
+holds back local, unknown and single-slot routes, even after an explicit opt-in.
+Both the chat model and the summary route must be hosted because Hermes
+can fall back to the chat model. The worker checks the profile at enqueue
+and before each call, reusing the parsed file until it changes. It reads only
+through the last stored ID at enqueue, then excludes the fresh tail. Jobs that
+can publish a survival cut still wait for quiet. The queue, each piece and
+each attempt check the same rule (`_blocked`). Compaction blocks new calls. A job that finds no background call left waits until enough of them
+are free, without a new turn of its chat (`_goes_on_with_calls`); it doesn't look
+earlier, also if a call that was kept for another chat is free before. Among the
+jobs that can go on, the chat near its trigger is first, then the one whose last
+call is longest ago. The same wait applies while the foreground has fewer than two
+calls left. The job ends when all is ready, when its chat goes on, or at a summary
+that failed or found no call for its next try twice. A quota stop delays all jobs of
+the profile. A quota refusal during a turn also sends that route back to idle-only work. The summary that ran into it counts as begun: after a second quota stop
+at the same summary its job ends until its chat's next turn. An engine that closes takes only the job of its own chat along (`engine_left`), unless
+another engine has the same chat; the last engine of a database drops everything
+that is in memory.
+
+### After a turn
 
 ```mermaid
 flowchart TD
@@ -141,10 +222,10 @@ flowchart TD
   G -->|no| WAIT["Stop; the next turn tries again"]
   G -->|yes| SUM["One summary call, result kept in memory"]
   SUM -->|"more to cover"| SL
-  SUM -->|"covered, or 16 leaves"| RDY["Prepared chain ready for the next pass"]
+  SUM -->|"covered, or no room for more leaves"| RDY["Prepared chain ready for the next pass"]
 ```
 
-- **Preparation due:** preparation is on, no turn is in flight, no ignore
+- **Preparation due:** preparation is on, no ignore
   patterns are set, and the host prompt figure is at or above the preparation
   line (the trigger minus 15% of the window).
 - **The oldest whole chunk:** stored rows above the frontier, ending at a unit
@@ -157,7 +238,7 @@ flowchart TD
   sweeps are on (`threshold_full_sweep_enabled`) and a depth target is set
   below the low-water mark, the depth target takes its place.
 - **Both steps pause** when the host allows a single
-  auxiliary compression call (`auxiliary.compression.max_concurrency: 1`),
+  auxiliary compression call (`auxiliary.compression.max_concurrency: 1`) without an explicit opt-in,
   or while a provider quota stop is in force for the profile. Leaves also wait
   when the low-water mark is not positive or when 2,000 or more rows wait
   above the frontier.
@@ -170,8 +251,8 @@ flowchart LR
   K -->|yes| PUB{"Publish, no model call: stored?"}
   PUB -->|"yes: next prepared leaf"| K
   PUB -->|"conflict at the store"| EX["Drop the chain; the pass ends through its publication-failure exit"]
-  K -->|no| REF["Refuse: drop the rest of the chain and log the reason"]
-  REF --> FG["The foreground summarises that range"]
+  K -->|no| REF["Log the refusal and keep later pieces if the worker can fill the gap"]
+  REF --> FG["Use free cuts if sufficient, otherwise try an ordinary leaf"]
 ```
 
 The checks, in the order the pass makes them:
@@ -217,8 +298,15 @@ do not use up the first summary call, which starts without the time estimate che
 
 With merge preparation off, an oversized prefix still gets foreground
 condensation before foreground leaves, after any ready chain promoted by the
-sweep. Prepared leaves live in memory only. When the cache is empty, the next
-turn above the preparation line prepares the chain again. Preparation does not
+sweep. Prepared leaves and merges live in memory. A small file per chat beside
+the database (`prep_file.py`) carries them over a restart: it is written whole
+after each change. `leaf_prep.restore` reads it while nothing is in memory: once
+after a start, again after any engine on this database has ended, because that
+empties the memory for all its chats, and again after this chat had to leave the
+memory because the process holds too many leaves. It looks at the session start, at a
+turn end and at the start of a compaction, and drops what no longer matches the
+frontier, the messages or the summary settings. When the cache is empty, the next turn above the
+preparation line prepares the chain again. Preparation does not
 run for a window whose preparation line is at or below 30% of the window.
 
 | Log line | Meaning |
@@ -243,7 +331,7 @@ The detail line is followed by up to eight unmapped host-row diagnostics with me
 | `route_fingerprint_mismatch` | The summary route or its settings changed after the leaf was prepared |
 | `coverage_digest_mismatch` | The stored rows the leaf covers changed after it was prepared |
 | `fence_conflict` | Another publication took that position first, found while the leaf was being published |
-| `stale_evicted` | The process-wide cache of prepared leaves passed 64 and this conversation's chain was dropped to make room. It shows in the status counters only; no log line is written |
+| `stale_evicted` | The process-wide cache of prepared leaves passed 256 and this conversation's chain was dropped to make room. It shows in the status counters only; no log line is written |
 
 The tool-group check treats a call and its result as one unit. It follows the
 rows the leaf reads, including stored rows the host list no longer shows, and

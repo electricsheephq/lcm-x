@@ -1,6 +1,7 @@
 """One operator-armed exception to live-window selection (#3211)."""
 
 from collections import defaultdict
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime
 import json
@@ -16,7 +17,7 @@ from .externalize import (
     load_externalized_payload,
 )
 from .lifecycle_state import LifecyclePublicationConflictError
-from .message_content import canonical_value, normalize_content_value
+from .message_content import canonical_value, normalize_content_value, only_repaired
 from .store import _normalize_observed_at
 from .summary_prefix import is_cover_note
 
@@ -25,6 +26,7 @@ logger = logging.getLogger(__name__)
 _COMMAND = "/lcm doctor repair stuck-window"
 _PENDING = {"armed", "applied_pending_adoption"}
 _ATTEMPTS = 3
+_PROOF_VERSION = 2  # Bump when proof semantics change so cached refusal_digest records re-run _prove.
 _MATCH_FIELDS = ("session", "conversation", "frontier", "digests", "originals", "boundary", "carrier_nodes")
 
 
@@ -84,6 +86,11 @@ def _candidate_text(candidate):
             f"boundary={candidate['boundary']}. To arm this window, run {_COMMAND} apply.")
 
 
+def _lease_for_engine(engine):
+    lease_method = getattr(type(engine), "_storage_lease", None)
+    return lease_method(engine) if callable(lease_method) else nullcontext()
+
+
 def command(engine, *, apply=False):
     """Dry run reads just the refusal record. Apply also fences the current binding."""
     session, conversation = _binding(engine)
@@ -96,33 +103,39 @@ def command(engine, *, apply=False):
         return _candidate_text(None)
     candidate_key, reset_key = _keys(session)
     try:
-        if store.connection is None or store.connection.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='metadata'"
-        ).fetchone() is None:
-            return _candidate_text(None)
-        if not apply:
-            candidate = _read(store, candidate_key)
-            return _candidate_text(candidate if _belongs(candidate, session, conversation) else None)
-        with store.atomic(immediate=True):
-            conn = store.connection
-            if _binding(engine) != (session, conversation) or store is not engine._bound_store_unopened():
+        with _lease_for_engine(engine):
+            if (
+                getattr(engine, "_storage_ready", False)
+                and getattr(engine, "_connections_released", False)
+            ):
+                store = engine._store
+            if store.connection is None or store.connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='metadata'"
+            ).fetchone() is None:
                 return _candidate_text(None)
-            reset = _read(store, reset_key) or {}
-            if not _belongs(reset, session, conversation):
-                reset = {}
-            if reset.get("state") in _PENDING:
-                return "A reset is already pending for this window."
-            candidate = _read(store, candidate_key)
-            if not _belongs(candidate, session, conversation) or not candidate.get("originals"):
+            if not apply:
+                candidate = _read(store, candidate_key)
                 return _candidate_text(candidate if _belongs(candidate, session, conversation) else None)
-            if candidate["frontier"] != engine._store_complete_frontier():
-                return _candidate_text(None)
-            history = (reset.get("history", []) + [{k: v for k, v in reset.items() if k != "history"}])[-4:] if reset else []
-            _write(conn, reset_key, {**candidate, "state": "armed", "attempts": 0, "history": history})
-        store._stuck_window_keys.update({candidate_key: True, reset_key: True})
-        logger.info("LCM stuck-window reset armed: session=%s frontier=%d rows=%d; applies on the next compaction pass",
-                    session, candidate["frontier"], len(candidate["originals"]))
-        return "Stuck-window reset armed for the next compaction pass."
+            with store.atomic(immediate=True):
+                conn = store.connection
+                if _binding(engine) != (session, conversation) or store is not engine._bound_store_unopened():
+                    return _candidate_text(None)
+                reset = _read(store, reset_key) or {}
+                if not _belongs(reset, session, conversation):
+                    reset = {}
+                if reset.get("state") in _PENDING:
+                    return "A reset is already pending for this window."
+                candidate = _read(store, candidate_key)
+                if not _belongs(candidate, session, conversation) or not candidate.get("originals"):
+                    return _candidate_text(candidate if _belongs(candidate, session, conversation) else None)
+                if candidate["frontier"] != engine._store_complete_frontier():
+                    return _candidate_text(None)
+                history = (reset.get("history", []) + [{k: v for k, v in reset.items() if k != "history"}])[-4:] if reset else []
+                _write(conn, reset_key, {**candidate, "state": "armed", "attempts": 0, "history": history})
+            store._stuck_window_keys.update({candidate_key: True, reset_key: True})
+            logger.info("LCM stuck-window reset armed: session=%s frontier=%d rows=%d; applies on the next compaction pass",
+                        session, candidate["frontier"], len(candidate["originals"]))
+            return "Stuck-window reset armed for the next compaction pass."
     except (ValueError, KeyError, TypeError, sqlite3.Error):
         logger.debug("LCM stuck-window command failed", exc_info=True)
     return _candidate_text(None)
@@ -138,28 +151,36 @@ def status_lines(engine):
     try:
         candidate_key, reset_key = _keys(session)
         keys = store._stuck_window_keys
-        candidate = _read(store, candidate_key) if candidate_key in keys else None
-        reset = _read(store, reset_key) if reset_key in keys else None
-        lines = []
-        if _belongs(reset, session, conversation):
-            history = ", ".join(item["state"] for item in reset.get("history", []))
-            lines.append(f"stuck-window reset: {reset['state']}" + (f"; previous: {history}" if history else ""))
-        # Up to v0.34 a pass with nothing to compact ended in this refusal too. Only a waiting backlog is stuck.
-        if (_belongs(candidate, session, conversation) and candidate["streak"] >= 1
-                and candidate.get("backlog_tokens") != 0
-                and candidate["frontier"] == engine._store_complete_frontier()):
-            streak = candidate["streak"]
-            unit = "time" if streak == 1 else "times"
-            line = f"compaction stuck: refused {streak} {unit} in a row"
-            if (first_time := candidate.get("first_time")) is not None:
-                since = datetime.fromtimestamp(first_time, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-                line += f" since {since}"
-            if (backlog_tokens := candidate.get("backlog_tokens")) is not None:
-                line += f", about {backlog_tokens} tokens wait"
-            lines.append(f"{line} (selected leaf chunk lacks raw store lineage)")
-            if streak >= 3:
-                lines.append(f"stuck-window repair: run {_COMMAND} to inspect this window")
-        return lines
+        if candidate_key not in keys and reset_key not in keys:
+            return ()
+        with _lease_for_engine(engine):
+            if (
+                getattr(engine, "_storage_ready", False)
+                and getattr(engine, "_connections_released", False)
+            ):
+                store = engine._store
+            candidate = _read(store, candidate_key) if candidate_key in keys else None
+            reset = _read(store, reset_key) if reset_key in keys else None
+            lines = []
+            if _belongs(reset, session, conversation):
+                history = ", ".join(item["state"] for item in reset.get("history", []))
+                lines.append(f"stuck-window reset: {reset['state']}" + (f"; previous: {history}" if history else ""))
+            # Up to v0.34 a pass with nothing to compact ended in this refusal too. Only a waiting backlog is stuck.
+            if (_belongs(candidate, session, conversation) and candidate["streak"] >= 1
+                    and candidate.get("backlog_tokens") != 0
+                    and candidate["frontier"] == engine._store_complete_frontier()):
+                streak = candidate["streak"]
+                unit = "time" if streak == 1 else "times"
+                line = f"compaction stuck: refused {streak} {unit} in a row"
+                if (first_time := candidate.get("first_time")) is not None:
+                    since = datetime.fromtimestamp(first_time, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    line += f" since {since}"
+                if (backlog_tokens := candidate.get("backlog_tokens")) is not None:
+                    line += f", about {backlog_tokens} tokens wait"
+                lines.append(f"{line} (selected leaf chunk lacks raw store lineage)")
+                if streak >= 3:
+                    lines.append(f"stuck-window repair: run {_COMMAND} to inspect this window")
+            return lines
     except Exception:
         logger.debug("LCM stuck-window status read failed", exc_info=True)
         return ()
@@ -221,10 +242,16 @@ def _scan(engine, view, host, full_map, frontier, leading, tail, *, retry_bounda
                 loaded_nodes = {}
                 _, carrier_nodes = engine._verified_lcm_summary_prefix(head["content"], loaded_nodes=loaded_nodes)
                 carrier_has_note = any(is_cover_note(loaded_nodes[node_id].summary) for node_id in carrier_nodes)
-            elif head["content"].startswith(
-                ("[Recent Summary", "[Session Arc Summary", "[Durable Summary", "[Depth-")
-            ):
-                return {}, leading, "no_stored_original"
+            else:
+                # A pure DAG-verified summary head (no text behind it) is scaffold too; skip it so the
+                # refusal proof can start at the first real row. Unverified summary-shaped text stays content.
+                end, verified = engine._verified_lcm_summary_prefix(head["content"])
+                if end == len(head["content"]) and verified:
+                    carrier_nodes = verified
+                elif head["content"].startswith(
+                    ("[Recent Summary", "[Session Arc Summary", "[Durable Summary", "[Depth-")
+                ):
+                    return {}, leading, "no_stored_original"
     start = leading + bool(carrier_nodes)
     boundary = next((i for i in range(start, tail)
                      if (sid := full_map.get(id(view[i]))) and (
@@ -235,7 +262,7 @@ def _scan(engine, view, host, full_map, frontier, leading, tail, *, retry_bounda
         # Replay digests omit some exact bytes. Fingerprint those bytes and
         # the occurrence witnesses too, so changed rows get a fresh proof.
         stamp = engine._retained_escape_digest((
-            leading, boundary_id, carrier_nodes,
+            _PROOF_VERSION, leading, boundary_id, carrier_nodes,
             [[(row.get("message_uid"), repr(row.get("timestamp")), _payload(row))
               for row in rows[leading:boundary + (boundary_id is not None)]] for rows in (view, host)],
         ))
@@ -248,13 +275,36 @@ def _scan(engine, view, host, full_map, frontier, leading, tail, *, retry_bounda
     return window, position, reason
 
 
+def _sessions(engine, session, carry=None, *, strict=False):
+    if carry is None:
+        carry = engine._load_compression_carry_ranges(session)
+    ancestors = (
+        engine._identity_anchor_chain(session, strict=True)
+        if strict
+        else engine._identity_anchor_chain(session)
+    )
+    return list(dict.fromkeys([session, *ancestors, *(s for s, _, _ in carry)]))
+
+
+def _lineage_covered(lineage, sessions):
+    return not lineage or ":" not in lineage or lineage.split(":", 1)[1] in sessions
+
+
 def _prove(engine, view, host, frontier, leading, start, boundary, boundary_id, carrier_nodes, carrier,
            *, carrier_has_note):
     if not engine._retained_escape_memo_strict()[0]:
         return {}, leading, "read_failed"
     carry = engine._load_compression_carry_ranges()
     session, conversation = _binding(engine)
-    sessions = list(dict.fromkeys([session, *engine._identity_anchor_chain(), *(s for s, _, _ in carry)]))
+    lineage, error = engine._host_uid_lineage_key()
+    if error == "read_error":
+        return {}, leading, "read_failed"
+    try:
+        sessions = _sessions(engine, session, carry, strict=lineage is not None)
+    except Exception:
+        return {}, leading, "read_failed"
+    if not _lineage_covered(lineage, sessions):
+        return {}, leading, "read_failed"
     # Check every position before the boundary even when there is no mapped end.
     rows = view[start:boundary]
     stamps = [_normalize_observed_at(row.get("timestamp")) for row in rows]
@@ -272,10 +322,7 @@ def _prove(engine, view, host, frontier, leading, start, boundary, boundary_id, 
         if sid <= frontier and engine._identity_anchor_owned(row, carry):
             by_stamp[stamp][sid] = row
     uids = {r["message_uid"] for r in rows if isinstance(r.get("message_uid"), str) and r["message_uid"]}
-    lineage, error = engine._host_uid_lineage_key()
-    if error == "read_error":
-        return {}, leading, "read_failed"
-    bindings = engine._store.stuck_window_uid_witnesses(lineage, uids)
+    bindings = engine._store.stuck_window_uid_witnesses(lineage, uids, sessions=sessions)
     unstamped = {}
     unstamped_matches = None
     if None in stamps:
@@ -308,7 +355,7 @@ def _prove(engine, view, host, frontier, leading, start, boundary, boundary_id, 
     candidate_ids = sorted({sid for matches in by_stamp.values() for sid in matches} | carrier_source_ids)
     sources = {store_id for sid in sessions for store_id in engine._dag.covered_leaf_source_ids(sid, candidate_ids)}
     used = set()
-    if carrier_nodes:
+    if carrier_nodes and carrier is not None:
         remainder = _payload({**view[leading], "content": carrier})
         read_carrier = engine._store.get_batch_chunked if carrier_has_note else engine._store.get_batch
         carrier_matches = [sid for sid, row in read_carrier(sorted(carrier_source_ids)).items()
@@ -395,7 +442,7 @@ class ResetPass:
         store = engine._bound_store_unopened()
         if store is None or not session or not conversation:
             return None
-        raw_rows = {id(clean): raw for raw, clean in host_pairs}
+        raw_rows = {id(clean): raw for raw, clean in host_pairs if only_repaired(raw, clean)}
         host = [raw_rows.get(id(row), row) for row in messages] if raw_rows else messages
         return cls(engine, session, conversation, store, view, host, entry or {})
 
@@ -521,7 +568,13 @@ class ResetPass:
         lineage, error = self.engine._host_uid_lineage_key()
         if error == "read_error":
             raise ValueError("could not read stuck-window UID lineage")
-        witnesses = self.store.stuck_window_uid_witnesses(lineage, uids)
+        try:
+            sessions = _sessions(self.engine, self.session, strict=lineage is not None)
+        except Exception as exc:
+            raise ValueError("could not read stuck-window UID lineage") from exc
+        if not _lineage_covered(lineage, sessions):
+            raise ValueError("could not read stuck-window UID lineage")
+        witnesses = self.store.stuck_window_uid_witnesses(lineage, uids, sessions=sessions)
         return (originals.isdisjoint(witnesses.values()) and all(
             isinstance(uid := row.get("message_uid"), str) and uid in witnesses for row in same_digest
         ))

@@ -25,3 +25,21 @@ def test_authorize_ownership_table(raw, is_read, case):
     else:
         expected = Decision.ALLOW
     assert authorize(invocation) is expected
+
+
+@pytest.mark.parametrize("raw,is_read", COMMANDS)
+def test_only_registered_cold_status_and_doctor_can_request_a_profile_read(raw, is_read):
+    from dataclasses import replace
+
+    invocation = CommandInvocation(
+        command=tuple((raw or "").split()), session_engine_resolved=False, session_context_present=True,
+        session_profile="session", engine_profile="launch", context_session_id="fresh-session",
+    )
+    assert authorize(invocation) is Decision.PROFILE_MISMATCH
+    registered = replace(invocation, cold_profile_available=True)
+    if is_read and (raw or "").strip().lower() in ("", "status", "doctor"):
+        assert authorize(registered) is Decision.ALLOW_COLD_PROFILE_READ
+    else:
+        assert authorize(registered) is Decision.PROFILE_MISMATCH
+    assert authorize(replace(registered, session_engine_resolved=True)) is Decision.PROFILE_MISMATCH
+    assert authorize(replace(registered, session_context_present=False)) is Decision.PROFILE_MISMATCH

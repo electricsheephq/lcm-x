@@ -32,7 +32,7 @@ def test_context_cap_admission_matches_production(tmp_path, monkeypatch, repeat,
     try:
         engine.ingest(copy.deepcopy(view))
         threshold = engine.threshold_tokens
-        cap = engine._working_leaf_chunk_tokens(raw)
+        cap = engine._working_leaf_chunk_tokens()
         assert cap == 20000
     finally:
         engine.shutdown()

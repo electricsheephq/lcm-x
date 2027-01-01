@@ -7,8 +7,7 @@ model stays empty: only FastEmbed supplies this built-in default. An explicit
 the historical missing-provider rejection and stays inert when enable is unset.
 Non-local providers (including Ollama) require `LCM_EMBEDDINGS_ENABLED=true` and
 their own explicit model, retaining their privacy and consent requirements.
-This consent rule also applies to a non-local proactive recall override and to
-programmatic constructors; an omitted enable boolean never consents to cloud use.
+For programmatic constructors, an omitted enable boolean never consents to cloud use.
 Unrecognized enable values resolve OFF with a warning. A set-but-blank value also
 resolves OFF, without a warning; leave the variable unset to keep the local default. The ignored config.yaml
 key `lcm.embeddings_enabled` does not opt out; use `LCM_EMBEDDINGS_ENABLED=false`.
@@ -22,8 +21,7 @@ actual coverage; doctor explains the limit. Effective capacity respects affinity
 and cgroup quotas (including ancestor limits and fractional CPUs), cached per
 process. Background catch-up continues. An explicit `LCM_EMBEDDINGS_ENABLED`
 value or programmatic config keeps control; explicit semantic `lcm_grep` is
-unchanged. Proactive recall stays inert on these hosts unless a nonblank provider
-override is set. Doctor still checks provider availability and readiness; a
+unchanged. Doctor still checks provider availability and readiness; a
 healthy CPU-limited host needs only an explicit opt-in if semantic recall is wanted.
 
 ## TL;DR
@@ -103,6 +101,14 @@ For a named profile, write `hermes -p` and its name. Accept the host's question 
 check, have the agent call `lcm_doctor`, or type `/lcm doctor` in Hermes' terminal or
 desktop app.
 
+If your agent or a script runs the command, Hermes can't ask. It then installs the plugin but leaves it switched off,
+and says so. Run this as well, for the same profile (`hermes -p` and its name, if it is a named one), then restart
+Hermes:
+
+```bash
+hermes plugins enable hermes-lcm-x-local-embeddings
+```
+
 The commit is fixed: this folder rarely changes, so the same command fits every LCM-X release that names it. While
 the package is missing, `lcm_doctor` prints the command for your profile. The agent's first `lcm_recall` answer
 in a store carries it too, so that the agent can tell you once; not after a search written mostly in non-Latin letters
@@ -114,16 +120,23 @@ and Korean.
 
 An existing history is worked through in the background after the first restart. On a small machine (2 virtual
 processors) that ran at 1 to 2.3 messages a second and used about half of one processor, so 100,000 messages would take
-roughly 12 to 27 hours. Word search keeps working meanwhile.
+roughly 12 to 27 hours. The newest messages come first, and `lcm_recall` finds them by meaning as soon as a pass has
+noted how far the finished part reaches; word search finds the others meanwhile. While more than 200 messages are missing, each answer begins with how far
+the index has got:
+`"indexed": "search by meaning covers 12,400 of 50,000 messages so far"`.
 
 Model preparation runs the warmup path automatically in the background; it may
 download an uncached model there, never during a query or on the turn path.
 Catch-up then embeds existing history in bounded background batches. An offline
 cold start uses full text, with bounded preparation retries; preparation can
-complete after connectivity returns. A missing/disabled companion, an uncached
-or loading model, and an incomplete index all keep `lcm_recall` on full text,
-including summaries-only requests, with `degraded=true`, a precise reason and
-actual coverage. Full-text coverage of `none` is not a successful fallback.
+complete after connectivity returns. A missing/disabled companion and an uncached
+or loading model keep `lcm_recall` on full text, with `degraded=true`, a precise
+reason and actual coverage. An incomplete index is used together with full text,
+also with `degraded=true` and the reason; only a summaries-only request keeps to
+full text until the index of the summaries is complete. Three other cases keep a question
+on full text during the build: `LCM_EMBED_CONTENT_POLICY=full`, which proves no finished part; a
+question for which counting the finished part fails or takes too long; and a vector that somebody
+deleted, until an indexing pass has checked the finished part anew. Full-text coverage of `none` is not a successful fallback.
 `lcm_doctor` reports preparing, unavailable (with the remedy), or model ready
 with separate summary coverage and chunk coverage/backlog. Model ready does not
 mean index ready. Manual `/lcm embed warmup` and `/lcm embed backfill --apply`
@@ -136,7 +149,7 @@ or switch to the local model with `/lcm embed warmup`. Existing vectors stay int
 
 To use another local model, set `LCM_EMBEDDING_PROVIDER=fastembed` and `LCM_EMBEDDING_MODEL`, then restart. The worker
 prepares the model, registers it and indexes the store again in the background. Until that is complete, `lcm_recall`
-finds messages by their words only; `lcm_status` (`embeddings.local_index`) and, in Hermes' terminal or desktop app,
+finds the messages not yet done by their words only; `lcm_status` (`embeddings.local_index`) and, in Hermes' terminal or desktop app,
 `/lcm status` (`embedding_local_index`) show how many are done, without numbers when counting would take too long. The former model's vectors are kept: going back computes only what is new. To go back to the
 shipped model, name it (`BAAI/bge-small-en-v1.5`): a process that names no model never replaces the store's,
 and `lcm_doctor` then names the settings that use it. A model
@@ -197,7 +210,7 @@ later, run the host's printed command:
 HERMES_HOME=<root> hermes -p <profile> plugins enable hermes-lcm-x-local-embeddings
 ```
 
-The CI host pins for dependency qualification are Hermes v1.0.3, v1.0.5, v1.0.7, v1.0.8, v1.1.0
+The CI host pins for dependency qualification are Hermes v1.0.3, v1.0.5, v1.0.7, v1.0.8, v1.1.0, v1.1.2
 and the pinned upstream main. All have the shared plugin manager, so the
 questions and the printed command above apply to each. An older Hermes with
 the legacy dependency installer (for LCM-X v0.32.x, the last release line that
@@ -398,7 +411,7 @@ is refused until the pass ends, as with two manual runs.
   So another open chat can find them by meaning a moment later, not only after the next session start or compaction.
   This needs a loaded model and `LCM_EMBEDDING_AUTO_CATCHUP_ENABLED=true` (the default). It is left out where recall
   does not search by meaning either: with two CPUs or fewer at default settings. While a pass still has rows left,
-  recall uses words only, for every chat on that store; after a turn with very many messages this can take seconds.
+  recall finds just those by their words only.
 - **Cloud catch-up** also starts when a turn stores new messages and continues in bounded passes on the
   embedding worker. Passes prioritize new messages before scanning older history. Catch-up
   stops after a whole-run error or repeated lack of progress. If a pass sends a request,
@@ -422,7 +435,10 @@ still have ahead of them, counted over at most 2,000 messages and shown as `N+` 
 passes skipped inside the embedded range is not counted, and a dry run of
 `/lcm embed backfill --corpus chunks` gives the exact total), the time and outcome
 of the last incremental pass (`embedding_incremental_last_pass`) and the process's skipped-pass
-count (`embedding_incremental_failures`). `/lcm embed backfill --apply` is still the way to embed
+count (`embedding_incremental_failures`). While automatic passes hold chunks after a rejected request,
+`embedding_held_chunks` adds how many, when the first is tried again, and the manual command that skips
+the wait. The holds live in the memory of the process that runs the passes: a status read from another
+process, or after a restart, does not show them. `/lcm embed backfill --apply` is still the way to embed
 an existing history in one go. When the regular backlog drains or stops making progress,
 active cloud catch-up retries uncertain rows in successive bounded passes while each
 retry pass writes vectors. A retry pass that writes none delays automatic uncertain retries

@@ -30,14 +30,13 @@ from hermes_lcm.message_content import _extract_text_part_value, text_content_fo
 from hermes_lcm.reconcile import _HERMES_PRUNED_TOOL_PLACEHOLDER
 from hermes_lcm.sidecar_ingest import sidecar_session_id
 from hermes_lcm.store import hidden_copy_clause
-from hermes_lcm.tool_registry import TOOL_REGISTRY
+from hermes_lcm.store import is_own_answer
 from hermes_lcm.tools import _SUBAGENT_SOURCE
 
 from bench.instruments.exact_rerun_rehearsal.draw import stored_calls
 from bench.instruments.exact_rerun_rehearsal.safety import RehearsalError
 
 SEED, DRAW_SIZE, PER_SESSION, MIN_CHARS = 20261217, 60, 6, 12_000
-LCM_TOOLS = frozenset(spec.name for spec in TOOL_REGISTRY)
 STUBS = {
     "[Externalized tool output:": "tool stub",
     "[GC'd externalized tool output:": "GC stub",
@@ -303,7 +302,9 @@ def scan(conn, directory, *, draw=False):
             reason = "hidden copy"
         elif helper:
             reason = "helper"
-        elif name in LCM_TOOLS or row["tool_name"] in LCM_TOOLS or (payload and payload.get("tool_name") in LCM_TOOLS):
+        elif any(is_own_answer({"tool_name": str(tool_name or "")}) for tool_name in (
+            name, row["tool_name"], payload.get("tool_name") if payload else None,
+        )):
             reason = "LCM tool"
         elif status in {"missing", "mismatched"}:
             reason = status

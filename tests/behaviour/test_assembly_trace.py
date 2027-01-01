@@ -62,8 +62,7 @@ def test_assembly_golden(case: Scenario, tmp_path: Path) -> None:
 
 
 def test_assembly_defers_prior_cycle_cleanup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    vectors = importlib.import_module('hermes_lcm.vector_store')
-    original = vectors.VectorStore._has_binary
+    original = engine_module.LCMEngine._effective_assembly_token_cap
     prior = dag_module.SummaryDAG(tmp_path / 'prior.db')
     prior.close()
     prior.cycle = prior
@@ -71,7 +70,7 @@ def test_assembly_defers_prior_cycle_cleanup(tmp_path: Path, monkeypatch: pytest
     del prior
     threshold, enabled = gc.get_threshold(), gc.isenabled()
 
-    def pressure(store: Any, *args: Any, **kwargs: Any) -> Any:
+    def pressure(engine: Any, *args: Any, **kwargs: Any) -> Any:
         gc.set_threshold(1000000, 1000000, 1000000)
         pending.clear()
         gc.set_threshold(1, 1, 1)
@@ -79,15 +78,15 @@ def test_assembly_defers_prior_cycle_cleanup(tmp_path: Path, monkeypatch: pytest
         allocations: list[list[object]] = [[] for _ in range(200)]
         assert len(allocations) == 200
         gc.set_threshold(*threshold)
-        return original(store, *args, **kwargs)
+        return original(engine, *args, **kwargs)
 
-    monkeypatch.setattr(vectors.VectorStore, '_has_binary', pressure)
-    case = next(case for case in SCENARIOS if case.name == 'recall-on')
+    monkeypatch.setattr(engine_module.LCMEngine, '_effective_assembly_token_cap', pressure)
+    case = next(case for case in SCENARIOS if case.name == 'many-depths')
     try:
         actual = observe(case, tmp_path.resolve())
     finally:
         gc.set_threshold(*threshold)
-    assert not pending  # The search ran the hook.
+    assert not pending  # The assembly ran the hook.
     assert gc.isenabled() == enabled
     difference = first_difference(json.loads(GOLDEN.read_text())[case.name], actual)
     assert difference is None, f'{case.name}: first divergence: {difference}\n' + TRACE_GUIDANCE

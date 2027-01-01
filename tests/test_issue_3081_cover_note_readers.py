@@ -149,7 +149,7 @@ def test_first_level_note_day_is_uncovered(engine, insert_node):
     scope = instance.current_session_id
     note = insert_node(instance, note=True)
     _, end = UTC_CALENDAR.bounds("day", DAY)
-    assert not rollup_builder._day_due(instance._dag.connection, scope, DAY, end, end + timedelta(hours=2), UTC_CALENDAR)
+    assert not rollup_builder._day_due(instance._dag.connection, instance._config, scope, DAY, end, end + timedelta(hours=2), UTC_CALENDAR)
     view = json.loads(recent.lcm_recent({"period": f"date:{DAY}"}, engine=instance))
     assert view["sections"][0]["uncovered"]["store_ids"] == note.source_ids
 
@@ -168,7 +168,7 @@ def test_note_has_no_legacy_coverage_line(engine, insert_node):
     instance._config.summary_coverage_line_legacy = True
     leaf = insert_node(instance)
     note = insert_node(instance, note=True)
-    assert "Covers: " in instance._render_summary_part(leaf, persist=True)
+    assert "Covers: " not in instance._render_summary_part(leaf, persist=True)
     assert "Covers: " not in instance._render_summary_part(note, persist=True)
     assert instance._store.read_metadata_json(legacy_coverage_key(note.node_id)) is None
 
@@ -346,6 +346,7 @@ def test_stuck_window_batches_only_a_verified_note(engine, insert_node, monkeypa
     head = {"role": "user", "content": instance._render_summary_part(node) + "\n\n" + original}
     monkeypatch.setattr(instance, "_retained_escape_memo_strict", lambda: (True, {}))
     monkeypatch.setattr(instance, "_host_uid_lineage_key", lambda: ("fixture", None))
+    monkeypatch.setattr(instance, "_identity_anchor_chain", lambda _session=None, *, strict=False: [])
     conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 999)
     trace = []
     conn.set_trace_callback(trace.append)

@@ -13,11 +13,9 @@ config_schema:
 provides_tools:
   - lcm_grep
   - lcm_recall
-  - lcm_query_state
   - lcm_compute
   - lcm_compile_evidence
   - lcm_evidence_pack
-  - lcm_retrieve
   - lcm_recent
   - lcm_load_session
   - lcm_describe
@@ -26,13 +24,11 @@ provides_tools:
   - lcm_status
   - lcm_inspect
   - lcm_doctor
-  - lcm_memory
 provides_middleware:
   - llm_request
 provides_hooks:
   - pre_llm_call
   - pre_api_request
-  - post_api_request
   - post_llm_call
   - subagent_start
   - subagent_stop

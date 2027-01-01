@@ -2,14 +2,15 @@
 
 from contextlib import closing
 import json
-from pathlib import Path
 import sqlite3
 
 from .message_copy import copy_census, mark_copies
 
 
 def _read_only_uri(engine):
-    return Path(engine._store.db_path).resolve().as_uri() + "?mode=ro"
+    from .retrieval_core import _store_resolved_db_path
+
+    return _store_resolved_db_path(engine._store).as_uri() + "?mode=ro"
 
 
 def _doctor_dedupe_text(engine):

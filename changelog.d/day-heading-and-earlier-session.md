@@ -1,0 +1,1 @@
+- Fix: the heading with the date counts towards the size of a request for a day's summary, so a very long message no longer pushes the request over its limit (Refs #4067).

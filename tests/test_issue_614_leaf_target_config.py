@@ -10,12 +10,15 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.date_settings import PLAIN_SUMMARIES
+
 import hermes_lcm.engine as lcm_engine
 import hermes_lcm.escalation as escalation
 import hermes_lcm.survival_fit as survival_fit
 import hermes_lcm.tokens as tokens
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.engine import LCMEngine
+from hermes_lcm.summary_stamps import without_span
 
 PAD = " alpha beta gamma delta"
 ACCEPTED = "Earlier turns.\nExpand for details about: turns"
@@ -159,7 +162,7 @@ def test_t4_l1_max_tokens_is_twice_the_configured_target(tmp_path, monkeypatch):
 
 # -- T5: a default compaction uses the fixed target --------------------------------------------------------
 
-def _compaction_fixture(tmp_path: Path, monkeypatch) -> dict:
+def _compaction_fixture(tmp_path: Path, monkeypatch, dated) -> dict:
     budgets: list[list[int]] = []
     max_tokens_seen: list[int] = []
     real = escalation.summarize_with_escalation
@@ -189,22 +192,27 @@ def _compaction_fixture(tmp_path: Path, monkeypatch) -> dict:
         # #1013 part B: fixture covers the feature-off mechanism
         large_output_externalization_enabled=False,
         large_output_active_replay_stubbing_enabled=False,
-        temporal_rollups_enabled=False,
+        temporal_rollups_enabled=False, **({} if dated else PLAIN_SUMMARIES),
     ))
     engine.on_session_start("S", platform="telegram", context_length=2_000_000, conversation_id="conv")
     try:
+        assert (engine._config.summary_prompt_version, engine._config.summary_input_stamps) == (
+            (4, True) if dated else (1, False)
+        )
         engine.ingest(view)
         engine.compress(view, current_tokens=engine.threshold_tokens + 1)
         leaves = sorted(
-            (int(n.source_token_count), int(n.token_count))
+            # The line with the message numbers stands on top of the target and has its own tests.
+            (int(n.source_token_count), int(tokens.count_tokens(without_span(n.summary))))
             for n in engine._dag.get_session_nodes("S") if int(n.depth) == 0)
     finally:
         engine.shutdown()
     return {"budgets": budgets, "l1_max_tokens": max_tokens_seen, "leaf_nodes": leaves}
 
 
-def test_t5_default_compaction_uses_fixed_targets(tmp_path, monkeypatch):
-    got = _compaction_fixture(tmp_path, monkeypatch)
+@pytest.mark.parametrize("dated", [False, True], ids=["plain", "dated"])
+def test_t5_default_compaction_uses_fixed_targets(tmp_path, monkeypatch, dated):
+    got = _compaction_fixture(tmp_path, monkeypatch, dated)
     assert got["budgets"] == DEFAULT_LEAF_BUDGETS
     assert got["l1_max_tokens"] == DEFAULT_MAX_TOKENS
     assert got["leaf_nodes"] == BASE_LEAF_NODES

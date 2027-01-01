@@ -1,0 +1,1 @@
+- Fix: treat out-of-range numeric timestamps as milliseconds in `scripts/import_lossless_claw.py` and set aside invalidation rows outside the supported date range in `rollup_store.py` so rollup drainage continues (Refs #4052).

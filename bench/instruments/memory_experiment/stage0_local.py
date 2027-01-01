@@ -106,7 +106,10 @@ def copy_store(source, db):
         # The claim: a snapshot taken during a live backfill still holds that worker's lease.
         conn.execute("DELETE FROM metadata WHERE substr(key, 1, ?) = ? OR key = 'lcm_embedding_backfill_claim'",
                      (len(asof.CATCHUP), asof.CATCHUP))
+        from hermes_lcm.db_bootstrap import drop_trigrams
+        drop_trigrams(conn)
         conn.commit()
+        conn.execute("VACUUM")
 
 
 def checksums(conn):

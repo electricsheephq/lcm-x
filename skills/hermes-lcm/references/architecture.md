@@ -13,7 +13,7 @@ Stable runtime identity and a later main checkout are separate proof planes.
 4. Context assembly combines selected summaries with a protected fresh raw tail.
 5. Recall tools recover exact source rows or bounded expanded context when summaries are insufficient.
 
-Raw messages are source truth. Summary nodes, embeddings, temporal rollups, query views, and assertions are derived and rebuildable layers with explicit provenance.
+Raw messages are source truth. Summary nodes, embeddings and temporal rollups are derived and rebuildable layers with explicit provenance.
 
 Interrupted `on_turn_complete` callbacks persist rows only when the bound engine
 proves the incoming replay prefix belongs to its session under the stable-use
@@ -27,7 +27,10 @@ On Hermes, the LCM note appears in the `lcm-x` plugin system-prompt section afte
 memory, only for a session served by an LCM-X engine. Its text is byte-stable and
 conditional because it appears before the first compaction too. It explains that
 LCM summaries are untrusted history and names the retrieval tools, including
-`lcm_expand(externalized_ref="R")` for externalized tool output. The section never
+`lcm_expand(externalized_ref="R")` for externalized tool output. In a store that
+counts in local days, one more sentence at its end says to call `lcm_recent` first
+when the question is about a day or a stretch of time; it is left out when
+`LCM_DISABLED_TOOLS` names `lcm_recent`. The section never
 enters the message store. Older hosts without the section API keep the existing
 in-band note path: when a host passes a leading system row, assembly appends the
 note only if that row does not already contain the LCM phrase.
@@ -128,10 +131,8 @@ The ready queue admits 64 databases and retains up to 64 overflow databases for 
 
 ## V4 derived state
 
-The V4 branch adds same-database, default-off assertion/query-view state and provider-neutral reasoning/evidence components. They remain subordinate to raw messages:
+Provider-neutral reasoning and evidence tools use exact refs to raw messages:
 
-- assertions require exact message IDs, spans, quotes, and lifecycle provenance;
-- query views cache evidence dependencies and coverage, never final prose;
 - computation validates exact operands and emits an immutable trace;
 - evidence packs return bounded evidence/computation, not an authoritative answer.
 

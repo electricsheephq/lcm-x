@@ -942,6 +942,38 @@ def _is_standalone_externalized_placeholder(text: str) -> bool:
             and _EXTERNALIZED_OPENER_RE.search(stripped, 1) is None)
 
 
+def _mark_stands_alone(content: str) -> bool:
+    """Whether a text is one file mark and nothing else, or a message in parts (as stored: JSON) holds one text part with no
+    other text than the mark, in any shape in which LCM-X's own note for a large tool result keeps its host's part."""
+    if _is_standalone_externalized_placeholder(content):
+        return True
+    if len(content) > 4 * _PLACEHOLDER_MAX_CHARS or not content.startswith(('[{"', '["')):
+        return False
+    try:
+        parts = json.loads(content)
+    except (ValueError, RecursionError):
+        return False
+    part = parts[0] if len(parts) == 1 else None
+    if isinstance(part, dict) and str(part.get("type")).lower() in ("text", "input_text", "output_text"):
+        part = {key: value for key, value in part.items() if key not in ("type", "cache_control")}
+        while isinstance(part, dict) and len(part) == 1:
+            part = next(iter(part.values()))
+    return isinstance(part, str) and _is_standalone_externalized_placeholder(part)
+
+
+def _read_payload(path: Path, handle=None) -> dict[str, Any]:
+    # Treat malformed files like unreadable ones. An invented empty result would count as replay evidence.
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8") if handle is None else handle.read())
+    except json.JSONDecodeError:
+        raise  # The call index remembers invalid JSON but retries I/O failures.
+    except (ValueError, RecursionError) as exc:
+        raise OSError("Damaged payload") from exc
+    if not isinstance(payload, dict) or not isinstance(payload.get("content"), str):
+        raise OSError("Damaged payload")
+    return payload
+
+
 def load_externalized_payload(ref: str, *, config, hermes_home: str = "") -> Dict[str, Any] | None:
     if not ref or Path(ref).name != ref:
         return None
@@ -952,7 +984,7 @@ def load_externalized_payload(ref: str, *, config, hermes_home: str = "") -> Dic
     if not path.exists() or not path.is_file():
         return None
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
+        payload = _read_payload(path)
     except (OSError, json.JSONDecodeError):
         return None
     summary = _externalized_summary(path, payload)
@@ -1270,7 +1302,7 @@ def externalized_tool_result_has_persisted_output_marker(ref: str, *, config, he
         return False
     path = storage_dir / ref
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
+        payload = _read_payload(path)
     except (OSError, json.JSONDecodeError):
         return False
     if payload.get("kind", "tool_result") != "tool_result":
@@ -1297,7 +1329,7 @@ def reassign_externalized_payloads(
         if not path.is_file():
             continue
         try:
-            payload = json.loads(path.read_text(encoding="utf-8"))
+            payload = _read_payload(path)
         except (OSError, json.JSONDecodeError):
             continue
         if (payload.get("session_id") or "") != old_session_id:
@@ -1340,7 +1372,7 @@ def find_externalized_payload_for_message(
         fallback_match = None
         for path in candidates:
             try:
-                payload = json.loads(path.read_text(encoding="utf-8"))
+                payload = _read_payload(path)
             except (OSError, json.JSONDecodeError):
                 continue
             if kind is not None and payload.get("kind", "tool_result") != kind:
@@ -1447,7 +1479,7 @@ def _tool_call_payloads(storage_dir: Path, tool_call_id: str):
             try:
                 with path.open(encoding="utf-8") as handle:
                     opened = _stat_signature(os.fstat(handle.fileno()))
-                    payload = json.loads(handle.read())
+                    payload = _read_payload(path, handle)
                 parsed = True
             except json.JSONDecodeError:
                 key = None
@@ -1689,7 +1721,7 @@ def maybe_externalize_payload(
         forget_form = structured is False and existing.get("structured") is True
         if write and (metadata or forget_form):
             try:
-                existing_payload = json.loads(existing_path.read_text(encoding="utf-8"))
+                existing_payload = _read_payload(existing_path)
             except (OSError, json.JSONDecodeError):
                 existing_payload = None
             if existing_payload is not None:

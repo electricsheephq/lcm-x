@@ -84,7 +84,7 @@ class Host:
             database_path=str(self.tmp_path / "lcm.db"),
             large_output_externalization_path=str(self.tmp_path / "externalized"),
             fresh_tail_count=2, leaf_chunk_tokens=100, fresh_tail_pressure_yield_enabled=False,
-            deferred_maintenance_enabled=True, critical_budget_pressure_ratio=0.5, **self.config,
+            **self.config,
         ), hermes_home=str(self.tmp_path / "home"))
         engine.on_session_start(session_id, platform="telegram", conversation_id=CID, context_length=200_000)
         self.engines.append(engine)
@@ -112,18 +112,11 @@ class Host:
         ]
         self.engine.ingest(self.live)
 
-    def cleanup_pass(self, preflight, *, keep_reasoning=False):
-        """The engine-driven automatic compress() below the threshold, which is cleanup-only. Returns (result, the
-        input). ``preflight`` asks through the host's preflight (deferred maintenance under critical pressure).
-        Otherwise the engine's own request marker stands in: below the threshold the preflight defers a size-only
-        replay diff (the stub swap alone), so it asks for this pass only alongside another reason."""
+    def cleanup_pass(self, *, keep_reasoning=False):
+        """The cleanup-only automatic compaction after the engine marks the request."""
         rough = count_messages_tokens(self.live)
         self.engine.threshold_tokens = 10 * rough
-        if preflight:
-            self.engine.context_length = int(rough * 1.6)  # pressure ~0.62 >= 0.5, below the threshold
-            assert self.engine.should_compress_preflight(self.live) is True
-        else:
-            assert self.engine._mark_below_threshold_maintenance() is True
+        assert self.engine._mark_below_threshold_maintenance() is True
         before = deepcopy(self.live)
         if not keep_reasoning and THINK in str(before):
             # Model a proof written before cosmetic reasoning strips stopped
@@ -197,7 +190,7 @@ def _turns(host, variant, n=6):
 
 
 def _commit_cleanup(host, variant):
-    result, before = host.cleanup_pass(preflight=variant == "reasoning")
+    result, before = host.cleanup_pass()
     if variant == "stub":
         assert any(str(m.get("content")).startswith("[Externalized payload: kind=raw_payload;") for m in result)
     else:
@@ -230,7 +223,7 @@ def test_committed_cleanup_rewrite_survives_a_restart(host, variant):
 @pytest.mark.parametrize("variant", ["stub", "reasoning"])
 def test_the_boundary_makes_a_committed_cleanup_proof_durable(host, variant):
     _turns(host, variant)
-    result, before = host.cleanup_pass(preflight=variant == "reasoning")
+    result, before = host.cleanup_pass()
     assert host.engine._compress_commit_proof.get("cleanup_rewrite") is True
     assert host.engine._durable_commit_proof_payload() is None  # durable only on the commit signal
     host.commit_in_place(result, before)
@@ -242,7 +235,7 @@ def test_the_boundary_makes_a_committed_cleanup_proof_durable(host, variant):
 @pytest.mark.parametrize("variant", ["stub", "reasoning"])
 def test_a_cleanup_rewrite_the_host_never_commits_stays_local(host, variant):
     _turns(host, variant)
-    host.cleanup_pass(preflight=variant == "reasoning", keep_reasoning=variant == "reasoning")
+    host.cleanup_pass(keep_reasoning=variant == "reasoning")
     rows = host.stored()
     host.turn()  # the host kept its own list
     assert host.engine._durable_commit_proof_payload() is None
@@ -459,7 +452,7 @@ def test_a_salvaged_commit_survives_a_restart(host):
     for _ in range(3):
         host.tool_turn()
     _turns(host, "reasoning", n=3)
-    result, before = host.cleanup_pass(preflight=True)
+    result, before = host.cleanup_pass()
     host.commit_in_place(_salvage(result), before)
     assert _HERMES_PRUNED_TOOL_PLACEHOLDER in str(host.live)
     rows = host.stored()
@@ -575,7 +568,7 @@ def _rotate_into_a_child_and_insert_a_steer(host):
     """A cleanup-only list rotated into a compression child, one warm turn, then a steer inserted before the carried
     parent tail (T4). Returns the child's durable proof before the steer is stored."""
     _turns(host, "reasoning")
-    result, before = host.cleanup_pass(preflight=True)
+    result, before = host.cleanup_pass()
     host.engine.on_session_end(SID, before)
     host.live = result
     host.engine.on_session_start(CHILD, boundary_reason="compression", old_session_id=SID, platform="telegram",
@@ -620,7 +613,7 @@ def test_a_later_cleanup_in_a_compression_child_keeps_the_parent_rows_it_carries
     _rotate_into_a_child_and_insert_a_steer(host)
     host.turn(reply=f"{THINK}reply to T{host.n_turns}{PAD}")
     carried = _carried(host.engine._durable_commit_proof_payload(), SID)
-    result, before = host.cleanup_pass(preflight=True)
+    result, before = host.cleanup_pass()
     assert THINK not in str(result) and THINK in str(before)
     assert host.engine._compress_commit_proof.get("cleanup_rewrite") is True
     host.commit_in_place(result, before, session_id=CHILD)
@@ -641,7 +634,7 @@ def test_a_one_row_cleanup_proof_does_not_swallow_a_new_identical_message(host, 
     host.live = [message()]  # no system prompt: the one row is the whole list
     host.engine.ingest(host.live)
     assert host.stored() == 1
-    result, before = host.cleanup_pass(preflight=False)
+    result, before = host.cleanup_pass()
     assert any(str(m.get("content")).startswith("[Externalized payload: kind=raw_payload;") for m in result)
     host.commit_in_place(result, before)
     durable = host.engine._durable_commit_proof_payload() is not None
@@ -666,7 +659,7 @@ def test_a_multi_row_delta_cleanup_proof_does_not_swallow_new_identical_messages
     host.live = _two_new_messages()
     host.engine.ingest(host.live)
     rows = host.stored()
-    result, before = host.cleanup_pass(preflight=False)
+    result, before = host.cleanup_pass()
     assert sum(str(m.get("content")).startswith("[Externalized payload: kind=raw_payload;") for m in result) == 2
     host.commit_in_place(result, before)
     durable = host.engine._durable_commit_proof_payload()
@@ -683,7 +676,7 @@ def test_a_multi_row_cleanup_that_replays_the_session_keeps_its_proof_durable(ho
     _turns(host, None, n=3)
     host.live += _two_new_messages()
     host.engine.ingest(host.live)
-    result, before = host.cleanup_pass(preflight=False)
+    result, before = host.cleanup_pass()
     assert sum(str(m.get("content")).startswith("[Externalized payload: kind=raw_payload;") for m in result) == 2
     assert host.engine._compress_commit_proof.get("cleanup_rewrite") is True
     host.commit_in_place(result, before)
@@ -700,7 +693,7 @@ def _delta_cleanup_then_redelivery(host, head):
     host.live = [dict(m) for m in head] + _two_new_messages()
     host.engine.ingest(host.live)
     rows = host.stored()
-    result, before = host.cleanup_pass(preflight=False)
+    result, before = host.cleanup_pass()
     assert sum(str(m.get("content")).startswith("[Externalized payload: kind=raw_payload;") for m in result) == 2
     host.commit_in_place(result, before)
     durable = host.engine._durable_commit_proof_payload()
@@ -764,7 +757,7 @@ def test_a_full_replay_cleanup_over_an_old_writers_duplicates_keeps_its_proof_du
         assert min(copies) <= frontier < max(copies)  # the frontier sits above some copies, below others
     monkeypatch.setattr(lcm_engine, "summarize_with_escalation", lambda *a, **k: pytest.fail("summariser called"))
     host.turn(user=f"[T{host.n_turns}] {RAW}")
-    result, before = host.cleanup_pass(preflight=False)
+    result, before = host.cleanup_pass()
     # RR (round 7c): old copies above a later frontier are not in the host list, so the proof stays local; no growth (I1: duplicates possible, never loss).
     if not compact:
         assert host.engine._compress_commit_proof.get("cleanup_rewrite") is True
@@ -802,7 +795,7 @@ def test_one_plain_answer_does_not_cover_a_reasoned_and_a_plain_stored_answer(ho
     host.live = _partial_list()
     host.engine.ingest(host.live)
     rows = host.stored()
-    result, before = host.cleanup_pass(preflight=False)
+    result, before = host.cleanup_pass()
     host.commit_in_place(result, before)
     durable = host.engine._durable_commit_proof_payload()
     host.restart()
@@ -816,7 +809,7 @@ def test_a_full_replay_of_a_reasoned_and_a_plain_answer_keeps_its_proof_durable(
     """Round 7d control: the same stored answers, the host's whole list with the reasoning stripped by the cleanup
     pass. Each answer has its own occurrence, so the proof goes durable and a restart stores only the next turn."""
     _reasoned_then_plain_answer(host)
-    result, before = host.cleanup_pass(preflight=True)
+    result, before = host.cleanup_pass()
     assert THINK not in str(result) and THINK in str(before)
     assert [m["content"] for m in result if m["role"] == "assistant"] == [ANSWER, ANSWER]
     assert host.engine._compress_commit_proof.get("cleanup_rewrite") is True
@@ -855,7 +848,7 @@ def _repeated_turns_cleanup_then_redelivery(host, turns, listed):
     host.live = delivery()
     host.engine.ingest(host.live)
     rows = host.stored()
-    result, before = host.cleanup_pass(preflight=False)
+    result, before = host.cleanup_pass()
     host.commit_in_place(result, before)
     durable = host.engine._durable_commit_proof_payload()
     host.restart()

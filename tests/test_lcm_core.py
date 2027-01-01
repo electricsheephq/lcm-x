@@ -385,7 +385,7 @@ class TestProviderPrefixedAuxiliaryCalls:
         assert "untrusted historical" in seen["messages"][0]["content"].lower()
 
     def test_summary_focus_data_stays_untrusted_and_cannot_bypass_contract(self, monkeypatch):
-        """Auto-derived focus is user data, never provider system policy."""
+        """A typed topic is user data, never provider system policy."""
         from hermes_lcm.escalation import _build_l1_prompt, _call_llm_for_summary
 
         seen = {}
@@ -796,24 +796,6 @@ class TestProviderPrefixedAuxiliaryCalls:
         assert level == 3          # deterministic fallback, no spend
         assert calls == []         # LLM never invoked while backing off
 
-    def test_extraction_call_passes_provider_and_stripped_model(self, monkeypatch):
-        from hermes_lcm.extraction import _call_extraction_llm
-
-        seen = {}
-
-        def fake_call_llm(**kwargs):
-            seen.update(kwargs)
-            return self._fake_response("- decision")
-
-        self._install_fake_auxiliary_client(monkeypatch, fake_call_llm)
-        self._install_fake_cerebras_provider(monkeypatch)
-
-        result = _call_extraction_llm("extract", model="cerebras/gpt-oss-120b")
-
-        assert result == "- decision"
-        assert seen["provider"] == "cerebras"
-        assert seen["model"] == "gpt-oss-120b"
-
     def test_expansion_call_passes_provider_and_stripped_model(self, monkeypatch):
         from hermes_lcm.expand_query_tools import _synthesize_expansion_answer
 
@@ -1017,181 +999,6 @@ class TestCodexModelRouteConsumers:
         assert "model" not in seen
         assert "base_url" not in seen
 
-    # -- memory extraction (extraction) ---------------------------------------
-
-    @pytest.mark.parametrize(
-        "override, expected_provider, expected_model", _CODEX_ROUTE_CASES
-    )
-    def test_extraction_call_routes_codex_provider_and_stripped_model(
-        self, monkeypatch, override, expected_provider, expected_model
-    ):
-        from hermes_lcm.extraction import _call_extraction_llm
-
-        seen = {}
-
-        def fake_call_llm(**kwargs):
-            seen.update(kwargs)
-            return self._fake_response("- Decision: route extraction through Codex.")
-
-        self._install_fake_auxiliary_client(monkeypatch, fake_call_llm)
-        self._install_codex_registry(monkeypatch)
-
-        # A swallowed exception here returns None, so a broken route fails.
-        result = _call_extraction_llm("historical segment", model=override, timeout=9.5)
-
-        assert result == "- Decision: route extraction through Codex."
-        assert seen["task"] == "extraction"
-        assert seen["timeout"] == 9.5
-        assert seen["provider"] == expected_provider
-        assert seen["model"] == expected_model
-        assert "base_url" not in seen
-
-    def test_extraction_call_without_override_keeps_task_default_route(
-        self, monkeypatch
-    ):
-        from hermes_lcm.extraction import _call_extraction_llm
-
-        seen = {}
-
-        def fake_call_llm(**kwargs):
-            seen.update(kwargs)
-            return self._fake_response("- Decision: keep the task default lane.")
-
-        self._install_fake_auxiliary_client(monkeypatch, fake_call_llm)
-        self._install_codex_registry(monkeypatch)
-
-        result = _call_extraction_llm("historical segment")
-
-        assert result == "- Decision: keep the task default lane."
-        assert "provider" not in seen
-        assert "model" not in seen
-        assert "base_url" not in seen
-
-    # -- structured assertion extraction (assertion_extraction) ---------------
-
-    @pytest.mark.parametrize(
-        "override, expected_provider, expected_model", _CODEX_ROUTE_CASES
-    )
-    def test_structured_assertion_call_routes_codex_provider_and_stripped_model(
-        self, monkeypatch, override, expected_provider, expected_model
-    ):
-        from hermes_lcm.assertion_extraction import _call_structured_assertion_llm
-
-        seen = {}
-        payload = '{"assertions": [], "relations": []}'
-
-        def fake_call_llm(**kwargs):
-            seen.update(kwargs)
-            return self._fake_response(
-                payload, usage=SimpleNamespace(input_tokens=110, output_tokens=24)
-            )
-
-        self._install_fake_auxiliary_client(monkeypatch, fake_call_llm)
-        self._install_codex_registry(monkeypatch)
-
-        content, input_tokens, output_tokens = _call_structured_assertion_llm(
-            "extract exact assertions from this snapshot", override, 4.0
-        )
-
-        assert content == payload
-        assert (input_tokens, output_tokens) == (110, 24)
-        assert seen["task"] == "assertion_extraction"
-        assert seen["timeout"] == 4.0
-        assert seen["provider"] == expected_provider
-        assert seen["model"] == expected_model
-        assert "base_url" not in seen
-
-    def test_structured_assertion_call_without_override_keeps_task_default_route(
-        self, monkeypatch
-    ):
-        from hermes_lcm.assertion_extraction import _call_structured_assertion_llm
-
-        seen = {}
-        payload = '{"assertions": [], "relations": []}'
-
-        def fake_call_llm(**kwargs):
-            seen.update(kwargs)
-            return self._fake_response(payload)
-
-        self._install_fake_auxiliary_client(monkeypatch, fake_call_llm)
-        self._install_codex_registry(monkeypatch)
-
-        content, input_tokens, output_tokens = _call_structured_assertion_llm(
-            "extract exact assertions from this snapshot", "", 4.0
-        )
-
-        assert content == payload
-        assert (input_tokens, output_tokens) == (0, 0)
-        assert "provider" not in seen
-        assert "model" not in seen
-        assert "base_url" not in seen
-
-    # -- selective evidence selector (selective_compiler) ----------------------
-
-    @pytest.mark.parametrize(
-        "override, expected_provider, expected_model", _CODEX_ROUTE_CASES
-    )
-    def test_selective_selector_routes_codex_provider_and_stripped_model(
-        self, monkeypatch, override, expected_provider, expected_model
-    ):
-        from hermes_lcm.selective_compiler import call_selective_auxiliary_selector
-
-        seen = {}
-        proposal_payload = json.dumps({"version": "selective-evidence-selector-v1", "selections": []})
-
-        def fake_call_llm(**kwargs):
-            seen.update(kwargs)
-            # No provider/model on the response: provenance must fall back to
-            # the routed kwargs, proving the route reached the seam.
-            return self._fake_response(
-                proposal_payload, usage=SimpleNamespace(prompt_tokens=90, completion_tokens=15)
-            )
-
-        self._install_fake_auxiliary_client(monkeypatch, fake_call_llm)
-        self._install_codex_registry(monkeypatch)
-
-        proposal, provenance = call_selective_auxiliary_selector(
-            {"status": "selector_required", "prompt": "Select the evidence handles."},
-            model=override,
-            timeout_seconds=3.0,
-        )
-
-        assert proposal == {"version": "selective-evidence-selector-v1", "selections": []}
-        assert seen["task"] == "selective_evidence_selector"
-        assert seen["timeout"] == 3.0
-        assert seen["provider"] == expected_provider
-        assert seen["model"] == expected_model
-        assert "base_url" not in seen
-        assert provenance["provider"] == expected_provider
-        assert provenance["model"] == expected_model
-        assert (provenance["input_tokens"], provenance["output_tokens"]) == (90, 15)
-
-    def test_selective_selector_without_override_keeps_task_default_route(
-        self, monkeypatch
-    ):
-        from hermes_lcm.selective_compiler import call_selective_auxiliary_selector
-
-        seen = {}
-        proposal_payload = json.dumps({"version": "selective-evidence-selector-v1", "selections": []})
-
-        def fake_call_llm(**kwargs):
-            seen.update(kwargs)
-            return self._fake_response(proposal_payload)
-
-        self._install_fake_auxiliary_client(monkeypatch, fake_call_llm)
-        self._install_codex_registry(monkeypatch)
-
-        proposal, provenance = call_selective_auxiliary_selector(
-            {"status": "selector_required", "prompt": "Select the evidence handles."},
-        )
-
-        assert proposal == {"version": "selective-evidence-selector-v1", "selections": []}
-        assert "provider" not in seen
-        assert "model" not in seen
-        assert "base_url" not in seen
-        # The seam's documented provenance fallbacks, not a routed provider.
-        assert provenance["provider"] == "hermes_auxiliary"
-        assert provenance["model"] == "task_default"
 
 
 class TestConfig:
@@ -1199,18 +1006,14 @@ class TestConfig:
         c = LCMConfig()
         assert c.fresh_tail_count == 24
         assert c.fresh_tail_max_tokens == 24_000
-        assert c.leaf_chunk_tokens == 24_000
+        assert c.leaf_chunk_tokens == 40_000
         assert c.context_threshold == 0.75
         assert c.incremental_max_depth == 3
         assert c.condensation_fanin == 4
-        assert c.dynamic_leaf_chunk_enabled is False
         assert c.dynamic_leaf_chunk_max == 40_000
         assert c.cache_friendly_condensation_enabled is False
         assert c.cache_friendly_min_debt_groups == 2
         assert c.custom_instructions == ""
-        assert c.extraction_enabled is False
-        assert c.extraction_model == ""
-        assert c.extraction_output_path == ""
         assert c.sensitive_patterns_enabled is False
         assert c.embedding_privacy_enabled is None
         assert c.sensitive_patterns == ["api_key", "bearer_token", "password_assignment", "private_key"]
@@ -1222,9 +1025,6 @@ class TestConfig:
         assert c.large_output_active_replay_stub_threshold_tokens == 10_000
         assert c.large_output_active_replay_stub_aged_threshold_tokens == 2_000
         assert c.large_output_transcript_gc_enabled is False
-        assert c.deferred_maintenance_enabled is False
-        assert c.deferred_maintenance_max_passes == 4
-        assert c.critical_budget_pressure_ratio == 0.0
         assert c.threshold_full_sweep_enabled is True
         assert c.summary_prefix_target_tokens == 0
         assert c.ignore_session_patterns == []
@@ -1259,17 +1059,12 @@ class TestConfig:
         monkeypatch.setenv("LCM_EXPANSION_CONTEXT_TOKENS", "64000")
         monkeypatch.setenv("LCM_SUMMARY_TIMEOUT_MS", "45000")
         monkeypatch.setenv("LCM_EXPANSION_TIMEOUT_MS", "90000")
-        monkeypatch.setenv("LCM_DYNAMIC_LEAF_CHUNK_ENABLED", "1")
         monkeypatch.setenv("LCM_DYNAMIC_LEAF_CHUNK_MAX", "64000")
         monkeypatch.setenv("LCM_CACHE_FRIENDLY_CONDENSATION_ENABLED", "1")
         monkeypatch.setenv("LCM_CACHE_FRIENDLY_MIN_DEBT_GROUPS", "3")
-        monkeypatch.setenv("LCM_CRITICAL_BUDGET_PRESSURE_RATIO", "0.92")
         monkeypatch.setenv("LCM_THRESHOLD_FULL_SWEEP_ENABLED", "true")
         monkeypatch.setenv("LCM_SUMMARY_PREFIX_TARGET_TOKENS", "18000")
         monkeypatch.setenv("LCM_CUSTOM_INSTRUCTIONS", "Write as a neutral documenter.")
-        monkeypatch.setenv("LCM_EXTRACTION_ENABLED", "true")
-        monkeypatch.setenv("LCM_EXTRACTION_MODEL", "openai/gpt-5.4-mini")
-        monkeypatch.setenv("LCM_EXTRACTION_OUTPUT_PATH", "/tmp/extractions")
         monkeypatch.setenv("LCM_SENSITIVE_PATTERNS_ENABLED", "true")
         monkeypatch.setenv("LCM_EMBEDDING_PRIVACY_ENABLED", "false")
         monkeypatch.setenv("LCM_SENSITIVE_PATTERNS", "api_key,bearer_token")
@@ -1299,17 +1094,12 @@ class TestConfig:
         assert c.expansion_context_tokens == 64_000
         assert c.summary_timeout_ms == 45_000
         assert c.expansion_timeout_ms == 90_000
-        assert c.dynamic_leaf_chunk_enabled is True
         assert c.dynamic_leaf_chunk_max == 64_000
         assert c.cache_friendly_condensation_enabled is True
         assert c.cache_friendly_min_debt_groups == 3
-        assert c.critical_budget_pressure_ratio == 0.92
         assert c.threshold_full_sweep_enabled is True
         assert c.summary_prefix_target_tokens == 18_000
         assert c.custom_instructions == "Write as a neutral documenter."
-        assert c.extraction_enabled is True
-        assert c.extraction_model == "openai/gpt-5.4-mini"
-        assert c.extraction_output_path == "/tmp/extractions"
         assert c.sensitive_patterns_enabled is True
         assert c.embedding_privacy_enabled is False
         assert c.sensitive_patterns == ["api_key", "bearer_token"]
@@ -1330,18 +1120,16 @@ class TestConfig:
         monkeypatch.setenv("LCM_MAX_ASSEMBLY_TOKENS", "nope")
         monkeypatch.setenv("LCM_RESERVE_TOKENS_FLOOR", "still-nope")
         monkeypatch.setenv("LCM_EXPANSION_CONTEXT_TOKENS", "nah")
-        monkeypatch.setenv("LCM_CRITICAL_BUDGET_PRESSURE_RATIO", "invalid")
 
         c = LCMConfig.from_env()
 
         assert c.fresh_tail_count == 24
         assert c.fresh_tail_max_tokens == 24_000
-        assert c.leaf_chunk_tokens == 24_000
+        assert c.leaf_chunk_tokens == 24_000  # No model address in the empty home.
         assert c.context_threshold == 0.75
         assert c.max_assembly_tokens == 0
         assert c.reserve_tokens_floor == 0
         assert c.expansion_context_tokens == 32_000
-        assert c.critical_budget_pressure_ratio == 0.0
 
     def test_from_env_reads_hermes_compression_threshold_when_lcm_env_missing(self, monkeypatch, tmp_path):
         hermes_home = tmp_path / "hermes"
@@ -3984,32 +3772,15 @@ class TestLifecycleStateStore:
 
         state.close()
 
-    def test_record_debt_and_clear_debt(self, tmp_path):
-        state = LifecycleStateStore(tmp_path / "lifecycle-debt.db")
-        bound = state.bind_session("sess-1")
-
-        updated = state.record_debt(bound.conversation_id, kind="raw_backlog", size_estimate=321)
-        assert updated is not None
-        assert updated.debt_kind == "raw_backlog"
-        assert updated.debt_size_estimate == 321
-        assert updated.debt_updated_at is not None
-
-        attempted = state.record_maintenance_attempt(bound.conversation_id)
-        assert attempted is not None
-        assert attempted.last_maintenance_attempt_at is not None
-
-        cleared = state.clear_debt(bound.conversation_id)
-        assert cleared is not None
-        assert cleared.debt_kind is None
-        assert cleared.debt_size_estimate == 0
-
-        state.close()
-
     def test_record_reset_clears_pending_debt(self, tmp_path):
         state = LifecycleStateStore(tmp_path / "lifecycle-reset-debt.db")
         bound = state.bind_session("sess-1")
 
-        state.record_debt(bound.conversation_id, kind="raw_backlog", size_estimate=500)
+        state.connection.execute(
+            "UPDATE lcm_lifecycle_state SET debt_kind='raw_backlog', debt_size_estimate=500 WHERE conversation_id=?",
+            (bound.conversation_id,),
+        )
+        state.connection.commit()
         with_debt = state.get_by_conversation(bound.conversation_id)
         assert with_debt is not None
         assert with_debt.debt_kind == "raw_backlog"
@@ -8722,169 +8493,6 @@ class TestExtraction:
         assert payload["kind"] == "tool_result"
         assert payload["tool_call_id"] == "call_big_custom"
         assert payload["content"] == content
-
-    def test_run_pre_compaction_extraction_uses_media_cleaned_text(self, tmp_path):
-        from hermes_lcm.config import LCMConfig
-        from hermes_lcm.engine import LCMEngine
-        import hermes_lcm.extraction as ext_module
-
-        config = LCMConfig(
-            database_path=str(tmp_path / "lcm_extract.db"),
-            extraction_enabled=True,
-            extraction_output_path=str(tmp_path / "extractions"),
-        )
-        engine = LCMEngine(config=config, hermes_home=str(tmp_path / "hermes"))
-        engine._session_id = "test-session"
-
-        original = ext_module._call_extraction_llm
-        seen_prompt = {}
-
-        def mock_llm(prompt, model="", timeout=None):
-            seen_prompt["prompt"] = prompt
-            return "- Captured media cleanup"
-
-        ext_module._call_extraction_llm = mock_llm
-        try:
-            engine._run_pre_compaction_extraction([
-                {
-                    "role": "user",
-                    "content": "Please save this image for later\n\ndata:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAUA",
-                },
-            ])
-        finally:
-            ext_module._call_extraction_llm = original
-
-        assert "[with media attachment]" in seen_prompt["prompt"]
-        assert "data:image/png;base64" not in seen_prompt["prompt"]
-
-    def test_extract_writes_daily_file(self, tmp_path):
-        from hermes_lcm.extraction import extract_before_compaction
-
-        # Mock the LLM call
-        import hermes_lcm.extraction as ext_module
-        original = ext_module._call_extraction_llm
-
-        def mock_llm(prompt, model="", timeout=None):
-            return "- Decided to use PostgreSQL for the user store\n- Stephen will handle the migration by Friday"
-
-        ext_module._call_extraction_llm = mock_llm
-        try:
-            output_dir = str(tmp_path / "extractions")
-            result = extract_before_compaction(
-                serialized_messages="[USER]: Let's use PostgreSQL\n[ASSISTANT]: Done",
-                output_path=output_dir,
-                session_id="test-session",
-            )
-            assert result is True
-
-            files = list(Path(tmp_path / "extractions").glob("*.md"))
-            assert len(files) == 1
-            content = files[0].read_text()
-            assert "PostgreSQL" in content
-            assert "test-session" in content
-            assert "migration" in content
-        finally:
-            ext_module._call_extraction_llm = original
-
-    def test_extract_skips_when_nothing_to_extract(self, tmp_path):
-        from hermes_lcm.extraction import extract_before_compaction
-        import hermes_lcm.extraction as ext_module
-        original = ext_module._call_extraction_llm
-
-        def mock_llm(prompt, model="", timeout=None):
-            return "NOTHING_TO_EXTRACT"
-
-        ext_module._call_extraction_llm = mock_llm
-        try:
-            output_dir = str(tmp_path / "extractions")
-            result = extract_before_compaction(
-                serialized_messages="[USER]: hello\n[ASSISTANT]: hi",
-                output_path=output_dir,
-            )
-            assert result is True
-            files = list(Path(tmp_path / "extractions").glob("*.md"))
-            assert len(files) == 0
-        finally:
-            ext_module._call_extraction_llm = original
-
-    def test_extract_never_blocks_on_failure(self, tmp_path):
-        from hermes_lcm.extraction import extract_before_compaction
-        import hermes_lcm.extraction as ext_module
-        original = ext_module._call_extraction_llm
-
-        def mock_llm(prompt, model="", timeout=None):
-            return None
-
-        ext_module._call_extraction_llm = mock_llm
-        try:
-            result = extract_before_compaction(
-                serialized_messages="test",
-                output_path=str(tmp_path / "extractions"),
-            )
-            # Should return True (nothing to write) not raise
-            assert result is True
-        finally:
-            ext_module._call_extraction_llm = original
-
-    def test_engine_extraction_uses_default_path_when_config_empty(self, tmp_path, monkeypatch):
-        from hermes_lcm.config import LCMConfig
-        from hermes_lcm.engine import LCMEngine
-        import hermes_lcm.extraction as ext_module
-
-        config = LCMConfig(
-            database_path=str(tmp_path / "lcm_extract.db"),
-            extraction_enabled=True,
-            extraction_output_path="",
-        )
-        engine = LCMEngine(config=config, hermes_home=str(tmp_path / "hermes"))
-        engine._session_id = "test-session"
-
-        original = ext_module._call_extraction_llm
-
-        def mock_llm(prompt, model="", timeout=None):
-            return "- Decided to use Redis for caching"
-
-        ext_module._call_extraction_llm = mock_llm
-        try:
-            engine._run_pre_compaction_extraction([
-                {"role": "user", "content": "Let's use Redis"},
-                {"role": "assistant", "content": "Done"},
-            ])
-            extraction_dir = tmp_path / "hermes" / "lcm-extractions"
-            files = list(extraction_dir.glob("*.md"))
-            assert len(files) == 1
-            assert "Redis" in files[0].read_text()
-        finally:
-            ext_module._call_extraction_llm = original
-
-    def test_extract_appends_to_existing_daily_file(self, tmp_path):
-        from hermes_lcm.extraction import extract_before_compaction
-        import hermes_lcm.extraction as ext_module
-        original = ext_module._call_extraction_llm
-
-        call_count = 0
-
-        def mock_llm(prompt, model="", timeout=None):
-            nonlocal call_count
-            call_count += 1
-            return f"- Decision {call_count}"
-
-        ext_module._call_extraction_llm = mock_llm
-        try:
-            output_dir = str(tmp_path / "extractions")
-            extract_before_compaction("first", output_path=output_dir, session_id="s1")
-            extract_before_compaction("second", output_path=output_dir, session_id="s2")
-
-            files = list(Path(tmp_path / "extractions").glob("*.md"))
-            assert len(files) == 1
-            content = files[0].read_text()
-            assert "Decision 1" in content
-            assert "Decision 2" in content
-            assert "s1" in content
-            assert "s2" in content
-        finally:
-            ext_module._call_extraction_llm = original
-
 
 class TestLCMEngineCloning:
     def test_clone_for_agent_isolates_session_binding_while_sharing_store(self, tmp_path):

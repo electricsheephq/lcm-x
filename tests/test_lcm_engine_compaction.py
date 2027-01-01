@@ -7,6 +7,8 @@ from types import ModuleType
 
 import pytest
 
+from tests.date_settings import PLAIN_SUMMARIES
+
 from hermes_lcm import expand_query_tools
 
 import hermes_lcm.engine as lcm_engine
@@ -302,53 +304,6 @@ class TestEscalationStripReasoning:
         assert seen["extra_body"] == {"unrelated": True}
         assert seen.get("reasoning_config") == expected
         assert "reasoning" not in seen["extra_body"]
-
-
-    def test_call_extraction_llm_strips_reasoning_from_response(self, monkeypatch):
-        """Integration: pre-compaction extraction routes through
-        extraction._call_extraction_llm, the third LLM call path on top of
-        _call_llm_for_summary (escalation) and _synthesize_expansion_answer
-        (tools). All three must strip reasoning blocks before returning,
-        otherwise the daily extraction .md file ends up with the model's
-        internal reasoning instead of clean bullet points."""
-        import hermes_lcm.extraction as extr
-
-        class _FakeMessage:
-            def __init__(self, content):
-                self.content = content
-
-        class _FakeChoice:
-            def __init__(self, content):
-                self.message = _FakeMessage(content)
-
-        class _FakeResponse:
-            def __init__(self, content):
-                self.choices = [_FakeChoice(content)]
-
-        contaminated = (
-            "<think>Let me extract the relevant information from this "
-            "conversation segment. Decisions made: ... Let me format these "
-            "as clean bullet points.</think>"
-            "- Decision: ship docker rollout on 2026-07-22\n"
-            "- Action: Yvonne files FCC paperwork by 2026-06-30"
-        )
-
-        def fake_call_llm(**kwargs):
-            return _FakeResponse(contaminated)
-
-        self._install_fake_auxiliary_client(monkeypatch, fake_call_llm)
-
-        result = extr._call_extraction_llm(
-            prompt="extract decisions",
-            model="any",
-            timeout=10.0,
-        )
-
-        assert result is not None
-        assert "<think>" not in result
-        assert "</think>" not in result
-        assert "Decision: ship docker rollout" in result
-
 
 
 class TestEngineCompress:
@@ -1576,7 +1531,6 @@ class TestEngineCompress:
         config = LCMConfig(
             fresh_tail_count=2,
             leaf_chunk_tokens=50,
-            dynamic_leaf_chunk_enabled=True,
             dynamic_leaf_chunk_max=120,
             database_path=str(tmp_path / "lcm_dynamic_leaf.db"),
         )
@@ -1632,9 +1586,8 @@ class TestEngineCompress:
         config = LCMConfig(
             fresh_tail_count=2,
             leaf_chunk_tokens=50,
-            dynamic_leaf_chunk_enabled=True,
             dynamic_leaf_chunk_max=120,
-            database_path=str(tmp_path / "lcm_dynamic_leaf_retry.db"),
+            database_path=str(tmp_path / "lcm_dynamic_leaf_retry.db"), **PLAIN_SUMMARIES,
         )
         engine = LCMEngine(config=config)
         engine._session_id = "test-session"
@@ -1652,7 +1605,7 @@ class TestEngineCompress:
         candidate_raw = messages[1:-config.fresh_tail_count]
         initial_chunk = engine._select_oldest_leaf_chunk(
             candidate_raw,
-            engine._working_leaf_chunk_tokens(count_messages_tokens(candidate_raw)),
+            config.dynamic_leaf_chunk_max,
         )
         assert len(initial_chunk) == 2
         first_msg_tokens = count_message_tokens(candidate_raw[0])
@@ -1687,97 +1640,10 @@ class TestEngineCompress:
         assert candidate_raw[2]["content"] in compressed_contents
         assert candidate_raw[3]["content"] in compressed_contents
 
-    def test_dynamic_leaf_chunk_sizing_runs_bounded_catchup_passes_when_pressure_remains_high(self, tmp_path, monkeypatch):
-        config = LCMConfig(
-            fresh_tail_count=4,
-            leaf_chunk_tokens=180,
-            dynamic_leaf_chunk_enabled=True,
-            dynamic_leaf_chunk_max=360,
-            database_path=str(tmp_path / "lcm_dynamic_leaf_catchup.db"),
-        )
-        engine = LCMEngine(config=config)
-        engine._session_id = "test-session"
-        engine.context_length = 1200
-        # Set threshold so estimated_active_tokens stays above it across at
-        # least two compaction passes (794 → ~463 after pass 1 → ~375 after
-        # pass 2), forcing the loop to run bounded catch-up.
-        engine.threshold_tokens = 450
-
-        messages = [{"role": "system", "content": "You are a helpful assistant."}]
-        for i in range(16):
-            role = "user" if i % 2 == 0 else "assistant"
-            messages.append({
-                "role": role,
-                "content": f"Message {i}: " + ("dense " * 40),
-            })
-
-        import hermes_lcm.engine as engine_module
-
-        def mock_summary(**kwargs):
-            return "Catchup summary.\nExpand for details about: oldest raw chunk", 1
-
-        monkeypatch.setattr(engine_module, "summarize_with_escalation", mock_summary)
-
-        compressed = engine.compress(messages, current_tokens=count_messages_tokens(messages))
-
-        nodes = engine._dag.get_session_nodes("test-session")
-        assert len(nodes) >= 2
-        # Verify compaction reduced token count (assembly adds an LCM note to
-        # the system message, so compare against starting tokens, not threshold)
-        assert count_messages_tokens(compressed) < count_messages_tokens(messages)
-        compressed_contents = [msg.get("content") for msg in compressed]
-        assert messages[-1]["content"] in compressed_contents
-
-    def test_dynamic_leaf_chunk_pressure_uses_current_working_window_after_each_pass(self, tmp_path, monkeypatch):
-        config = LCMConfig(
-            fresh_tail_count=2,
-            leaf_chunk_tokens=1,
-            dynamic_leaf_chunk_enabled=True,
-            dynamic_leaf_chunk_max=200,
-            database_path=str(tmp_path / "lcm_dynamic_leaf_current_window.db"),
-        )
-        engine = LCMEngine(config=config)
-        engine._session_id = "test-session"
-        engine.context_length = 200000
-        engine.threshold_tokens = 0
-
-        messages = [{"role": "system", "content": "You are a helpful assistant."}]
-        for i in range(8):
-            role = "user" if i % 2 == 0 else "assistant"
-            messages.append({
-                "role": role,
-                "content": f"Message {i}: " + ((f"token{i} ") * (20 + i * 7)),
-            })
-
-        token_pairs: list[tuple[int | None, int]] = []
-        last_pressure_tokens: int | None = None
-
-        def record_working_leaf_chunk_tokens(raw_tokens: int) -> int:
-            nonlocal last_pressure_tokens
-            last_pressure_tokens = raw_tokens
-            return 1
-
-        def select_one(candidate_raw, _token_limit):
-            token_pairs.append((last_pressure_tokens, count_messages_tokens(candidate_raw)))
-            return candidate_raw[:1]
-
-        def fake_summary(chunk, focus_topic=None):
-            return chunk, count_messages_tokens(chunk), "Window summary.\nExpand for details about: current window", 1, 0
-
-        monkeypatch.setattr(engine, "_working_leaf_chunk_tokens", record_working_leaf_chunk_tokens)
-        monkeypatch.setattr(engine, "_select_oldest_leaf_chunk", select_one)
-        monkeypatch.setattr(engine, "_summarize_leaf_chunk_with_rescue", fake_summary)
-
-        engine.compress(messages, current_tokens=count_messages_tokens(messages))
-
-        assert len(token_pairs) >= 2
-        assert all(pressure == candidate for pressure, candidate in token_pairs)
-
     def test_adaptive_leaf_rescue_stops_after_bounded_retry_worthy_failures(self, tmp_path, monkeypatch):
         config = LCMConfig(
             fresh_tail_count=2,
             leaf_chunk_tokens=50,
-            dynamic_leaf_chunk_enabled=True,
             dynamic_leaf_chunk_max=120,
             database_path=str(tmp_path / "lcm_dynamic_leaf_retry_fail.db"),
         )
@@ -1815,7 +1681,6 @@ class TestEngineCompress:
         config = LCMConfig(
             fresh_tail_count=2,
             leaf_chunk_tokens=50,
-            dynamic_leaf_chunk_enabled=True,
             dynamic_leaf_chunk_max=120,
             database_path=str(tmp_path / "lcm_dynamic_leaf_retry_nonretry.db"),
         )
@@ -1869,7 +1734,7 @@ class TestEngineCompress:
             })
         calls: list[tuple[int, list[str]]] = []
 
-        def fake_leaf(chunk, focus_topic=None, deadline=None):
+        def fake_leaf(chunk, focus_topic=None, deadline=None, *, stamps=None, policy_context=""):
             del focus_topic, deadline
             source_tokens = count_messages_tokens(chunk)
             calls.append((source_tokens, [message["content"].split()[0] for message in chunk]))
@@ -1947,7 +1812,7 @@ class TestEngineCompress:
                 "content": f"budget-{index} " + ("token " * 20),
             })
 
-        def fake_leaf(chunk, focus_topic=None, deadline=None):
+        def fake_leaf(chunk, focus_topic=None, deadline=None, *, stamps=None, policy_context=""):
             del focus_topic, deadline
             return chunk, count_messages_tokens(chunk), "bounded", 1, 0
 
@@ -1996,7 +1861,7 @@ class TestEngineCompress:
             {"role": "assistant", "content": "fresh answer"},
         ]
 
-        def fake_leaf(chunk, focus_topic=None, deadline=None):
+        def fake_leaf(chunk, focus_topic=None, deadline=None, *, stamps=None, policy_context=""):
             del focus_topic, deadline
             return chunk, count_messages_tokens(chunk), "raw retained fact", 1, 0
 
@@ -2042,7 +1907,7 @@ class TestEngineCompress:
         def fake_monotonic():
             return 121.0 if leaf_called else 0.0
 
-        def fake_leaf(chunk, focus_topic=None, deadline=None):
+        def fake_leaf(chunk, focus_topic=None, deadline=None, *, stamps=None, policy_context=""):
             nonlocal leaf_called
             del focus_topic, deadline
             leaf_called = True
@@ -2082,7 +1947,7 @@ class TestEngineCompress:
         ]
         calls = 0
 
-        def flaky_leaf(chunk, focus_topic=None, deadline=None):
+        def flaky_leaf(chunk, focus_topic=None, deadline=None, *, stamps=None, policy_context=""):
             del focus_topic, deadline
             nonlocal calls
             calls += 1
@@ -2132,196 +1997,19 @@ class TestEngineCompress:
             instance.shutdown()
 
 
-
 class TestDeferredMaintenanceDebt:
-    @staticmethod
-    def _make_backlog_messages(count: int = 12) -> list[dict]:
-        messages = [{"role": "system", "content": "sys"}]
-        for i in range(count):
-            role = "user" if i % 2 == 0 else "assistant"
-            messages.append({"role": role, "content": (f"chunk-{i} " * 220).strip()})
-        return messages
-
-    def test_debt_persists_when_bounded_leaf_passes_leave_raw_backlog(self, engine, monkeypatch):
-        engine._config.dynamic_leaf_chunk_enabled = True
-        engine._config.dynamic_leaf_chunk_max = 100
-        engine._config.leaf_chunk_tokens = 100
-        engine._config.fresh_tail_count = 2
-        engine._config.deferred_maintenance_enabled = True
-        engine._config.deferred_maintenance_max_passes = 1
+    def test_status_and_lcm_status_surface_debt_state(self, engine):
         engine.on_session_start("debt-session", platform="cli", context_length=200000)
+        # A store last opened by a release with deferred maintenance enabled can already contain this note.
+        with engine._lifecycle._conn as conn:
+            conn.execute(
+                "UPDATE lcm_lifecycle_state SET debt_kind = ?, debt_size_estimate = ? WHERE conversation_id = ?",
+                ("raw_backlog", 500, engine._conversation_id),
+            )
 
-        monkeypatch.setattr(lcm_engine, "summarize_with_escalation", lambda **kwargs: ("debt summary", 1))
-        monkeypatch.setattr(engine, "_working_leaf_chunk_tokens", lambda raw_tokens: 100)
-        monkeypatch.setattr(
-            engine,
-            "_assemble_context",
-            lambda system_msg, tail_messages, assembly_cap_override=None, include_lcm_note=True: [system_msg, *tail_messages],
-        )
-
-        compressed = engine.compress(self._make_backlog_messages())
-        state = engine._lifecycle.get_by_conversation(engine._conversation_id)
-
-        assert state is not None
-        assert state.debt_kind == "raw_backlog"
-        assert state.debt_size_estimate > 0
-        assert engine.should_compress_preflight(compressed) is False
-        refreshed = engine._lifecycle.get_by_conversation(engine._conversation_id)
-        assert refreshed is not None
-        assert refreshed.debt_kind == "raw_backlog"
-
-    def test_bounded_catchup_reduces_then_clears_debt_only_after_backlog_shrinks(self, engine, monkeypatch):
-        engine._config.dynamic_leaf_chunk_enabled = True
-        engine._config.dynamic_leaf_chunk_max = 100
-        engine._config.leaf_chunk_tokens = 100
-        engine._config.fresh_tail_count = 2
-        engine._config.deferred_maintenance_enabled = True
-        engine.on_session_start("debt-session", platform="cli", context_length=200000)
-
-        monkeypatch.setattr(lcm_engine, "summarize_with_escalation", lambda **kwargs: ("debt summary", 1))
-        monkeypatch.setattr(engine, "_working_leaf_chunk_tokens", lambda raw_tokens: 100)
-        monkeypatch.setattr(
-            engine,
-            "_assemble_context",
-            lambda system_msg, tail_messages, assembly_cap_override=None, include_lcm_note=True: [system_msg, *tail_messages],
-        )
-
-        first = engine.compress(self._make_backlog_messages())
-        debt1 = engine._lifecycle.get_by_conversation(engine._conversation_id)
-        assert debt1 is not None and debt1.debt_kind == "raw_backlog"
-
-        engine._config.deferred_maintenance_max_passes = 1
-        second = engine.compress(first)
-        debt2 = engine._lifecycle.get_by_conversation(engine._conversation_id)
-        assert debt2 is not None and debt2.debt_kind == "raw_backlog"
-        assert debt2.debt_size_estimate < debt1.debt_size_estimate
-        assert debt2.last_maintenance_attempt_at is not None
-
-        engine._config.deferred_maintenance_max_passes = 10
-        third = engine.compress(second)
-        debt3 = engine._lifecycle.get_by_conversation(engine._conversation_id)
-        assert debt3 is not None
-        assert debt3.debt_kind is None
-        assert debt3.debt_size_estimate == 0
-        assert third[0]["role"] == "system"
-
-    def test_status_and_lcm_status_surface_debt_state(self, engine, monkeypatch):
-        engine._config.dynamic_leaf_chunk_enabled = True
-        engine._config.dynamic_leaf_chunk_max = 100
-        engine._config.leaf_chunk_tokens = 100
-        engine._config.fresh_tail_count = 2
-        engine._config.deferred_maintenance_enabled = True
-        engine.on_session_start("debt-session", platform="cli", context_length=200000)
-
-        monkeypatch.setattr(lcm_engine, "summarize_with_escalation", lambda **kwargs: ("debt summary", 1))
-        monkeypatch.setattr(engine, "_working_leaf_chunk_tokens", lambda raw_tokens: 100)
-        monkeypatch.setattr(
-            engine,
-            "_assemble_context",
-            lambda system_msg, tail_messages, assembly_cap_override=None, include_lcm_note=True: [system_msg, *tail_messages],
-        )
-
-        engine.compress(self._make_backlog_messages())
-        status = engine.get_status()
-        assert status["lifecycle"]["debt_kind"] == "raw_backlog"
-        assert status["lifecycle"]["debt_size_estimate"] > 0
-
-        tool_status = json.loads(engine.handle_tool_call("lcm_status", {}))
-        assert tool_status["lifecycle"]["debt_kind"] == "raw_backlog"
-        assert tool_status["config"]["deferred_maintenance_enabled"] is True
-        assert tool_status["config"]["critical_budget_pressure_ratio"] == 0.0
-
-    def test_critical_budget_pressure_drains_under_threshold_deferred_debt(self, engine, monkeypatch):
-        engine._config.leaf_chunk_tokens = 10_000
-        engine._config.fresh_tail_count = 1
-        engine._config.deferred_maintenance_enabled = True
-        engine._config.critical_budget_pressure_ratio = 0.90
-        engine.on_session_start("critical-debt-session", platform="cli", context_length=100)
-        engine._lifecycle.record_debt(engine._conversation_id, kind="raw_backlog", size_estimate=500)
-
-        messages = [
-            {"role": "system", "content": "sys"},
-            {"role": "user", "content": "small raw backlog"},
-            {"role": "assistant", "content": "small raw answer"},
-            {"role": "user", "content": "fresh tail"},
-        ]
-
-        monkeypatch.setattr(lcm_engine, "summarize_with_escalation", lambda **kwargs: ("critical debt summary", 1))
-        monkeypatch.setattr(
-            engine,
-            "_assemble_context",
-            lambda system_msg, tail_messages, assembly_cap_override=None, include_lcm_note=True: [system_msg, *tail_messages],
-        )
-
-        compressed = engine.compress(messages, current_tokens=90)
-        state = engine._lifecycle.get_by_conversation(engine._conversation_id)
-
-        assert state is not None
-        assert state.debt_kind is None
-        assert state.debt_size_estimate == 0
-        assert len(engine._dag.get_session_nodes("critical-debt-session", depth=0)) == 1
-        assert compressed == [messages[0], messages[-1]]
-
-    def test_critical_budget_pressure_continues_dynamic_catchup_after_first_pass(self, engine, monkeypatch):
-        # #1013 part B: deferred catchup covers the feature-off leaf mechanism
-        engine._config.large_output_externalization_enabled = False
-        engine._config.large_output_active_replay_stubbing_enabled = False
-        engine._config.temporal_rollups_enabled = False
-        engine._config.leaf_chunk_tokens = 50
-        engine._config.dynamic_leaf_chunk_enabled = True
-        engine._config.dynamic_leaf_chunk_max = 50
-        engine._config.fresh_tail_count = 1
-        engine._config.deferred_maintenance_enabled = True
-        engine._config.deferred_maintenance_max_passes = 4
-        engine._config.critical_budget_pressure_ratio = 0.90
-        engine.on_session_start("critical-dynamic-debt-session", platform="cli", context_length=100)
-        engine._lifecycle.record_debt(engine._conversation_id, kind="raw_backlog", size_estimate=500)
-
-        messages = [
-            {"role": "system", "content": "sys"},
-            {"role": "user", "content": "first " + ("chunk " * 20)},
-            {"role": "assistant", "content": "second " + ("chunk " * 20)},
-            {"role": "user", "content": "third " + ("chunk " * 20)},
-            {"role": "assistant", "content": "fresh tail"},
-        ]
-
-        monkeypatch.setattr(lcm_engine, "summarize_with_escalation", lambda **kwargs: ("critical dynamic summary", 1))
-        monkeypatch.setattr(
-            engine,
-            "_assemble_context",
-            lambda system_msg, tail_messages, assembly_cap_override=None, include_lcm_note=True: [system_msg, *tail_messages],
-        )
-
-        engine.compress(messages, current_tokens=90)
-        state = engine._lifecycle.get_by_conversation(engine._conversation_id)
-
-        assert len(engine._dag.get_session_nodes("critical-dynamic-debt-session", depth=0)) >= 2
-        assert state is not None
-        assert state.debt_kind is None
-        assert state.debt_size_estimate == 0
-
-    def test_critical_budget_pressure_needs_context_telemetry_for_under_threshold_debt(self, engine):
-        engine._config.leaf_chunk_tokens = 10_000
-        engine._config.fresh_tail_count = 1
-        engine._config.deferred_maintenance_enabled = True
-        engine._config.critical_budget_pressure_ratio = 0.90
-        engine.on_session_start("missing-telemetry-debt-session", platform="cli", context_length=0)
-        engine._lifecycle.record_debt(engine._conversation_id, kind="raw_backlog", size_estimate=500)
-
-        messages = [
-            {"role": "system", "content": "sys"},
-            {"role": "user", "content": "small raw backlog"},
-            {"role": "assistant", "content": "small raw answer"},
-            {"role": "user", "content": "fresh tail"},
-        ]
-
-        assert engine._should_run_deferred_maintenance(messages, observed_tokens=90) is False
-        engine._refresh_raw_backlog_debt(messages, observed_tokens=90)
-        state = engine._lifecycle.get_by_conversation(engine._conversation_id)
-        assert state is not None
-        assert state.debt_kind is None
-        assert state.debt_size_estimate == 0
-
+        for status in (engine.get_status(), json.loads(engine.handle_tool_call("lcm_status", {}))):
+            assert status["lifecycle"]["debt_kind"] == "raw_backlog"
+            assert status["lifecycle"]["debt_size_estimate"] == 500
 
 
 class TestUnlimitedCondensationDepth:
@@ -2357,103 +2045,3 @@ class TestUnlimitedCondensationDepth:
             assert len(d12) >= 1
         finally:
             esc._call_llm_for_summary = original_fn
-
-
-
-class TestExtractionDuringCompress:
-    """Integration test: extraction runs end-to-end through engine.compress()."""
-
-    def test_compress_with_extraction_enabled_writes_daily_file(self, tmp_path, monkeypatch):
-        from pathlib import Path
-        import hermes_lcm.engine as engine_module
-        import hermes_lcm.extraction as ext_module
-
-        config = LCMConfig(
-            database_path=str(tmp_path / "lcm_extract.db"),
-            extraction_enabled=True,
-            extraction_output_path=str(tmp_path / "extractions"),
-            extraction_model="test-extract-model",
-            fresh_tail_count=4,
-            leaf_chunk_tokens=100,
-            threshold_full_sweep_enabled=False,  # #1013: pin the pre-#1013 single-pass compaction
-        )
-        eng = LCMEngine(config=config, hermes_home=str(tmp_path / "hermes"))
-        eng._session_id = "extract-integration"
-        eng.context_length = 200000
-        eng.threshold_tokens = 500
-
-        extraction_calls = []
-
-        def mock_extraction_llm(prompt, model="", timeout=None, deadline=None):
-            extraction_calls.append({"prompt": prompt, "model": model, "timeout": timeout,
-                                     "deadline": deadline})
-            return "- Decided to use PostgreSQL\n- Will migrate by Friday"
-
-        def mock_summary(**kwargs):
-            return "Leaf summary.\nExpand for details about: test", 1
-
-        monkeypatch.setattr(ext_module, "_call_extraction_llm", mock_extraction_llm)
-        monkeypatch.setattr(engine_module, "summarize_with_escalation", mock_summary)
-
-        messages = [{"role": "system", "content": "You are a helpful assistant."}]
-        for i in range(20):
-            messages.append({"role": "user", "content": f"Q{i}: " + "x" * 200})
-            messages.append({"role": "assistant", "content": f"A{i}: " + "y" * 200})
-
-        result = eng.compress(messages)
-
-        # Extraction was invoked with correct model
-        assert len(extraction_calls) > 0
-        assert extraction_calls[0]["model"] == "test-extract-model"
-        # #1149: the compress budget's absolute deadline reaches the extraction call
-        assert isinstance(extraction_calls[0]["deadline"], float)
-
-        # Extraction prompt contains serialized message roles
-        assert "[USER]:" in extraction_calls[0]["prompt"]
-        assert "[ASSISTANT]:" in extraction_calls[0]["prompt"]
-
-        # Daily file created with extracted content
-        files = list(Path(tmp_path / "extractions").glob("*.md"))
-        assert len(files) >= 1
-        content = files[0].read_text()
-        assert "PostgreSQL" in content
-        assert "extract-integration" in content
-
-        # Compression still completed (extraction didn't block it)
-        assert result[0]["role"] == "system"
-        assert len(eng._dag.get_session_nodes("extract-integration")) > 0
-
-    def test_compress_proceeds_when_extraction_fails(self, tmp_path, monkeypatch):
-        import hermes_lcm.engine as engine_module
-        import hermes_lcm.extraction as ext_module
-
-        config = LCMConfig(
-            database_path=str(tmp_path / "lcm_extract_fail.db"),
-            extraction_enabled=True,
-            extraction_output_path=str(tmp_path / "extractions"),
-            fresh_tail_count=4,
-            leaf_chunk_tokens=100,
-        )
-        eng = LCMEngine(config=config)
-        eng._session_id = "extract-fail"
-        eng.context_length = 200000
-        eng.threshold_tokens = 500
-
-        def failing_extraction_llm(prompt, model="", timeout=None, deadline=None):
-            raise RuntimeError("LLM service down")
-
-        def mock_summary(**kwargs):
-            return "Leaf summary.\nExpand for details about: test", 1
-
-        monkeypatch.setattr(ext_module, "_call_extraction_llm", failing_extraction_llm)
-        monkeypatch.setattr(engine_module, "summarize_with_escalation", mock_summary)
-
-        messages = [{"role": "system", "content": "You are helpful."}]
-        for i in range(20):
-            messages.append({"role": "user", "content": f"Q{i}: " + "x" * 200})
-            messages.append({"role": "assistant", "content": f"A{i}: " + "y" * 200})
-
-        # Should not raise — extraction failure is non-blocking
-        result = eng.compress(messages)
-        assert result[0]["role"] == "system"
-        assert len(eng._dag.get_session_nodes("extract-fail")) > 0

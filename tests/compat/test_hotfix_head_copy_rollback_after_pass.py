@@ -12,6 +12,7 @@ import pytest
 
 from hermes_lcm.config import host_message_uid_mode
 from hermes_lcm.tokens import count_messages_tokens
+from tests.old_form import without_rendered_spans
 from tests.compat.test_hotfix_head_copy_rollback import (
     BINDING,
     GREP,
@@ -30,9 +31,9 @@ SUMMARIZED_PHRASE = "alpha beta gamma delta"
 LINEAGE_STOP = "selected leaf chunk lacks raw store lineage"
 
 
-def message_hashes(conn):
+def message_hashes(conn, normalize=None):
     return [
-        [store_id, role, sha256(content.encode()).hexdigest()]
+        [store_id, role, sha256((normalize(content) if normalize and role == "user" else content).encode()).hexdigest()]
         for store_id, role, content in conn.execute("SELECT store_id, role, content FROM messages ORDER BY store_id")
     ]
 
@@ -196,7 +197,7 @@ def test_v0302_rollback_after_hotfix_compacts_across_known_head_copy(
     assert all(engine._last_compacted_store_id < copy_id for engine in (clean, copied))
 
     stores = {"clean": clean, "copy": copied}
-    clean_seed_rows = message_hashes(clean._store.connection)
+    clean_seed_rows = message_hashes(clean._store.connection, without_rendered_spans)
     clean_seed_frontier = clean._last_compacted_store_id
     views, before, frontiers, paths = {}, {}, {}, {}
     hotfix_passes = []
@@ -231,6 +232,8 @@ def test_v0302_rollback_after_hotfix_compacts_across_known_head_copy(
             "SELECT store_id, content FROM messages"
         ) if store_id in covered_ids)
         assert views["copy"] == views["clean"]
+        # Only the cross-version comparison omits the ranges. Rollback still compares every stored byte.
+        clean_rows = message_hashes(clean._store.connection, without_rendered_spans)
         for name, engine in stores.items():
             paths[name] = Path(engine._store.db_path)
             before[name] = message_hashes(engine._store.connection)
@@ -295,8 +298,8 @@ def test_v0302_rollback_after_hotfix_compacts_across_known_head_copy(
     assert pure_base["occupied_id"] == copy_id
     assert pure_base["seed_rows"] == clean_seed_rows
     assert pure_base["seed_frontier"] == clean_seed_frontier
-    assert pure_base["head"] == clean_head["content"]
-    assert before["pure_base"] == before["clean"]
+    assert pure_base["head"] == without_rendered_spans(clean_head["content"])
+    assert before["pure_base"] == clean_rows
 
     clean_report, copy_report = reports["clean"], reports["copy"]
     pure_base_report = reports["pure_base"]

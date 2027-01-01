@@ -9,6 +9,10 @@ from threading import Event
 
 import pytest
 
+from hermes_lcm.summary_stamps import without_span
+from tests.old_form import without_spans
+from tests.date_settings import PLAIN_SUMMARIES
+
 from hermes_lcm import engine as engine_module
 from hermes_lcm.dag import SummaryDAG, SummaryNode
 from tests.test_issue_2851_rebind_cursor import _view
@@ -28,7 +32,7 @@ def _summarize(*, text, depth, **kwargs):
 
 def _new_engine(tmp_path, *, sweep, **config):
     return _engine(tmp_path, embeddings_enabled=False, temporal_rollups_enabled=False,
-                   threshold_full_sweep_enabled=sweep, **config)
+                   threshold_full_sweep_enabled=sweep, **{**PLAIN_SUMMARIES, **config})
 
 
 def _nodes(engine):
@@ -267,7 +271,7 @@ def _snapshot(engine):
     return {
         "depth_counts": dict(Counter(node.depth for node in nodes)),
         "nodes_and_edges_sha256": _digest(json.dumps([
-            (n.node_id, n.depth, _digest(n.summary), n.source_type, n.source_ids) for n in nodes
+            (n.node_id, n.depth, _digest(without_span(n.summary)), n.source_type, n.source_ids) for n in nodes
         ])),
         "summary_frontier": [n.node_id for n in engine._summary_frontier_nodes()],
         "raw_frontier": _frontier(engine),
@@ -275,7 +279,8 @@ def _snapshot(engine):
 
 
 def _solo_snapshot(engine, results):
-    return {**_snapshot(engine), "returned_lists_sha256": _digest(json.dumps(results, sort_keys=True))}
+    plain = [without_spans(view) for view in results]
+    return {**_snapshot(engine), "returned_lists_sha256": _digest(json.dumps(plain, sort_keys=True))}
 
 
 # Characterization of the two synthetic shapes on origin/main at 0ff64e73 (including the model-only mark since #3586).

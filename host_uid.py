@@ -18,6 +18,7 @@ import os
 import re
 import sqlite3
 from collections import Counter, defaultdict
+from contextlib import closing
 from contextvars import ContextVar
 from decimal import Decimal
 from functools import wraps
@@ -32,9 +33,10 @@ from .ingest_persisted import _is_hermes_persisted_output_marker, recover_hermes
 from .message_analysis import _tool_call_id
 from .message_content import normalize_content_value
 from .reconcile import (
-    _HERMES_PRUNED_TOOL_PLACEHOLDER, _OOB_MESSAGE_BLOCK_RE, _PRESERVED_TODO_CONTEXT_PREFIX, _todo_annotation_span,
+    _HERMES_PRUNED_TOOL_PLACEHOLDER, _OOB_MESSAGE_BLOCK_RE, _PRESERVED_OBJECTIVE_CONTEXT_PREFIX,
+    _PRESERVED_TODO_CONTEXT_PREFIX, _todo_annotation_span,
 )
-from .reconcile import _EXTERNALIZED_PLACEHOLDER_PREFIX
+from .reconcile import _COMPACTION_COMMIT_PROOF_METADATA_PREFIX, _EXTERNALIZED_PLACEHOLDER_PREFIX
 from .reconcile import _has_lossy_redacted_identity as _lossy_identity
 
 logger = logging.getLogger(__name__)
@@ -90,8 +92,6 @@ def _joined_new_text(content: str, parts: list) -> str:
     """#2116: ``content`` without the stored texts at its two ends. ``parts``: per joined host row its possible stored
     texts, longest first, None for a row that is not stored. The whole ``content`` where they do not fit."""
     new = [at for at, texts in enumerate(parts) if texts is None]
-    if any(texts and texts[0] for texts in parts[new[0]:new[-1]]):
-        return content  # stored text between two new ones
     rest = f"\n{content}\n"
     for texts, front in [(texts, True) for texts in parts[:new[0]]] + [(texts, False) for texts in parts[:new[-1]:-1]]:
         text = next((text for text in texts if not text or (
@@ -155,23 +155,42 @@ class HostUidShadowMixin:
             return current[1]
         return host_uid_recognition_enabled() and self._uid_recognition_allowed()
 
-    def _host_uid_lineage_key(self, session_id=None, *, require_complete=False, hermes_home=None, store=None) -> tuple:
+    def _host_uid_lineage_key(self, session_id=None, *, require_complete=False, hermes_home=None, store=None,
+                              host=None) -> tuple:
         """R3-4: ``("<home_tag>:<root>", None)``, the root by Hermes' own walk (``_session_turn_lease_key_on_conn``:
         up while the parent ended by compression and the row is no fork child), else ``(None, "read_error" |
         "unresolved")`` (no state.db, missing row, cycle, over 256 hops). ``home_tag`` (#836) = 16 hex of the
-        sha256 of the resolved state.db path. Cached per (state.db, session id): a key, or a missing state.db."""
+        sha256 of the original resolved state.db path. Only an unshared home can carry its tag to a new path."""
         session_id = str(self._session_id if session_id is None else session_id or "")
         cache = {} if require_complete else self.__dict__.setdefault("_host_uid_lineage_cache", {})
         try:
             path = Path(self._state_db_path(**(dict(hermes_home=hermes_home,
                 db_path=store.db_path if store is not None else None) if hermes_home is not None else {})))
+            store = self.__dict__.get("_store") if store is None else store
+            shared = getattr(getattr(self, "_config", None), "allow_shared_database", False)
+            if store is not self.__dict__.get("_store"):
+                cache = {}  # Detached recovery must never reuse the foreground store's tag.
             key = (str(path), session_id)  # keyed by the home too: a profile switch changes the state.db
             if key in cache:
                 return cache[key]
             found = (self._host_uid_read_lineage(path, session_id, require_complete=True) if require_complete
+                     else self._host_uid_read_lineage(path, session_id, host=host) if host is not None
                      else self._host_uid_read_lineage(path, session_id))
             if found[0] is not None:  # a resolve error is a read error below, never an exception into ingest
                 tag = hashlib.sha256(str(path.resolve()).encode()).hexdigest()[:16]
+                if store is not None and not shared:
+                    home = self._hermes_home if hermes_home is None else hermes_home
+                    if home and store.db_identity == str(Path(home).resolve() / "lcm.db"):
+                        try:
+                            tag, record = self._host_uid_home_tag(store, found[0], tag, *found[2:])
+                        except (TypeError, ValueError):  # A damaged note says nothing; the place still does.
+                            record = None
+                        # By lineage: another root can be read before this one binds. Kept after the write, because
+                        # its transaction can still be rolled back; the next look takes it out.
+                        origins = store.__dict__.setdefault("_host_uid_origins", {})
+                        origins.pop(f"{tag}:{found[0]}", None)
+                        if record:
+                            origins[f"{tag}:{found[0]}"] = record
                 found = (f"{tag}:{found[0]}", None)
         except Exception as exc:  # host DB drift: no root, no binding; counted as an error
             if require_complete:
@@ -184,7 +203,7 @@ class HostUidShadowMixin:
                 cache.pop(next(iter(cache)))
         return found
 
-    def _host_uid_read_lineage(self, path: Path, session_id: str, *, require_complete=False) -> tuple:
+    def _host_uid_read_lineage(self, path: Path, session_id: str, *, require_complete=False, host=None) -> tuple:
         """One uncached read of the lineage root. Only FileNotFoundError means a missing state.db (unresolved,
         never an error); PermissionError and every other OSError propagate as a read error, never cached."""
         try:
@@ -192,7 +211,7 @@ class HostUidShadowMixin:
         except FileNotFoundError:
             return _NO_STATE_DB
         root = None
-        conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=1.0)
+        conn = host or sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=1.0)
         conn.row_factory = sqlite3.Row
         try:
             def read(sid: str) -> Optional[dict]:
@@ -212,9 +231,65 @@ class HostUidShadowMixin:
                     break
                 seen.add(parent_id)
                 current = parent
+            if root is not None:
+                try:
+                    row = conn.execute("SELECT value FROM state_meta WHERE key='store_instance_id'").fetchone()
+                    if row and row[0]:
+                        return root, None, hashlib.sha256(row[0].encode()).hexdigest()
+                except sqlite3.OperationalError as exc:
+                    if str(exc) != "no such table: state_meta":
+                        raise
+                # Upgraded stores can lack an instance id. The first user row can prove a move, but can change.
+                try:
+                    first = conn.execute("SELECT message_uid, content FROM messages WHERE session_id=? "
+                                         "AND role='user' ORDER BY id LIMIT 1", (root,)).fetchone()
+                except sqlite3.OperationalError as exc:
+                    if not str(exc).startswith("no such "):
+                        raise  # A busy database says nothing about whose it is.
+                    first = None
+                if first and _valid_uid(first[0]) and first[1]:
+                    return root, None, hashlib.sha256(json.dumps(list(first)).encode()).hexdigest()
         finally:
-            conn.close()
+            if host is None:
+                conn.close()
         return (root, None) if root is not None else (None, "unresolved")
+
+    def _host_uid_home_tag(self, store, root, at, instance=None):
+        """A repair in place keeps the namespace. Only a move needs matching evidence."""
+        key = "host_uid:origin:" + root
+        saved = store.read_metadata_json(key)
+        tag = at
+        if saved is not None:
+            if not isinstance(saved, dict) or not re.fullmatch("[0-9a-f]{16}", saved.get("tag") or ""):
+                return at, None
+            if saved.get("at") != at and (not instance or saved.get("instance") != instance):
+                return at, None
+            tag = saved["tag"]
+        elif not instance:
+            return at, None
+
+        # A pre-marker #3972 proof also needs a canonical occurrence in this host.
+        proof = None if saved else store.read_metadata_json(f"{_COMPACTION_COMMIT_PROOF_METADATA_PREFIX}:{root}")
+        if (isinstance(proof, dict) and proof.get("own_store") is True and proof.get("session_id") == root
+                and isinstance(proof.get("hermes_home"), str) and proof["hermes_home"]):
+            previous = hashlib.sha256(str(Path(proof["hermes_home"]) / "state.db").encode()).hexdigest()[:16]
+            # Ids that were stored here since the move stay the ones to use.
+            if previous != tag and store._host_uid_table_exists() and not store.connection.execute(
+                    "SELECT 1 FROM host_uid_bindings WHERE lineage_key=? AND kind='canonical' LIMIT 1",
+                    (f"{tag}:{root}",)).fetchone():
+                match = store.connection.execute(
+                    "SELECT b.uid, m.content FROM messages m JOIN host_uid_bindings b USING(store_id) "
+                    "WHERE m.session_id=? AND m.role='user' AND b.lineage_key=? AND b.kind='canonical' "
+                    "ORDER BY m.store_id LIMIT 1", (root, f"{previous}:{root}")).fetchone()
+                if match and match[1]:
+                    path = Path(store.db_identity).with_name("state.db")
+                    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1.0)) as host:
+                        if host.execute("SELECT 1 FROM messages WHERE session_id=? AND role='user' AND "
+                                        "message_uid=? AND content=? LIMIT 1", (root, *match)).fetchone():
+                            tag = previous
+        # Save only alongside a real binding, never from a read or a failed ingest.
+        record = dict(instance=instance, tag=tag, at=at)
+        return tag, None if record == saved else (key, record)
 
     def _mint_engine_uids(self, generated, taken=()) -> None:
         """R4-1 (B1's gate, a resolved lineage): ``[(row, kind, basis | None, proof_kind)]`` in emitted order gets
@@ -534,21 +609,45 @@ class HostUidShadowMixin:
         return any(content == text or text and content.startswith(text + "\n\n")
                    and _WHOLE_TASK_LIST_RE.fullmatch(content, len(text) + 2) for text in texts)
 
-    def _host_uid_own_block(self, message) -> bool:
-        """LCM's own summary block and nothing else: no row of the host in it, no summary twice (then one is quoted).
-        Only as a user row: a compaction cannot pass over an assistant one that has no stored row (#3425)."""
-        text = message.get("content")
-        if message.get("role") != "user" or message.get("_absorbed_message_uids") or not isinstance(text, str):
+    def _host_uid_own_block(self, message, bound=None) -> bool:
+        """LCM's own summary block, with nothing behind it but messages that are stored: what each joined id names says
+        literally the next part of the text (#1286). No summary twice (then one is quoted). Only as a user row: a
+        compaction cannot pass over an assistant one that has no stored row (#3425)."""
+        text, joined = message.get("content"), message.get("_absorbed_message_uids") or ()
+        if message.get("role") != "user" or not isinstance(text, str):
             return False
+        if text.startswith(front := _PRESERVED_OBJECTIVE_CONTEXT_PREFIX + "\n"):  # the preserved task, then our summary
+            for header in self._LCM_SUMMARY_PART_HEADER_RE.finditer(text, len(front) + 7):
+                task = {"role": "user", "content": text[len(front):header.start() - 7]}
+                if (text.startswith("\n\n---\n\n", header.start() - 7)
+                        and self._matches_stored_objective_source(task, self._store_complete_frontier())):
+                    text = text[header.start():]
+                    break
         end, nodes = self._verified_lcm_summary_prefix(text)
-        return end == len(text) and len(set(nodes)) == len(nodes)
+        if end is None or len(set(nodes)) != len(nodes):
+            return False
+        carry, reowned = (self._load_compression_carry_ranges(), self._reowned_receipt_store_ids()) if joined else ((), ())
+        conversation = {"", str(self._conversation_id or "")}  # the compactions of another one never read the row
+        for uid in joined:
+            rows = self._store.get_batch([sid for sid, _kind in (bound or {}).get(uid, ())]).values()
+            row = next((row for row in rows if row["role"] == "user" and self._identity_anchor_owned(row, carry) and (
+                str(row.get("conversation_id") or "").strip() in conversation or row["store_id"] in reowned)), None)
+            if row is None or len({(one["content"] or "").rstrip() for one in rows}) > 1:  # edited: which text is meant?
+                return False
+            said = [said for said in (row["content"] or "", (row["content"] or "").rstrip())  # Hermes cuts blanks off the end
+                    if text.startswith(f"\n\n{said}", end) and text[end + 2 + len(said):][:2] in ("", "\n\n")]
+            if not said:
+                return False
+            end += 2 + len(said[0])
+        return end == len(text)
 
     def _host_uid_known_rows(self, messages, identities, rows, remainders=()) -> set:
         """#1674, last look before the write, in the default ``shadow`` mode too: which of ``rows``, the (index, row) pairs
         about to be stored, a stored row with the same host id already says literally. The host keeps a message's id
         when it writes the row anew with another time. Any doubt and any fault stores the row, as before; so does one of
         ``remainders``, the rows that hold only the new part of a message. ``on`` has decided every other row before, with
-        what other rows claimed left out: there only the rows Hermes joined and their results are looked at (#2116)."""
+        what other rows claimed left out: there only joined rows are looked at, those of Hermes with their results (#2116)
+        and our summary (#1286)."""
         try:
             if (mode := host_message_uid_mode()) == "off":
                 return set()
@@ -558,9 +657,10 @@ class HostUidShadowMixin:
             joined = {idx: [m.get("message_uid"), *absorbed] for idx, _row in rows if (m := messages[idx]).get("role") == "assistant"
                       and isinstance(absorbed := m.get("_absorbed_message_uids"), (list, tuple)) and absorbed
                       and all(_valid_uid(uid) for uid in (m.get("message_uid"), *absorbed))}
-            if mode == "on" and not joined:
+            if mode == "on" and not (joined or any(messages[idx].get("_absorbed_message_uids") for idx, _row in rows)):
                 return set()
             wanted.update(uid for uids in joined.values() for uid in uids)
+            wanted.update(uid for idx, _row in rows for uid in messages[idx].get("_absorbed_message_uids") or () if _valid_uid(uid))
             if not wanted or (lineage := self._host_uid_lineage_key()[0]) is None:
                 return set()
             pending = self.__dict__.get("_engine_uids_pending", {})
@@ -569,9 +669,9 @@ class HostUidShadowMixin:
             bound = self._store.host_uid_bindings_for(lineage, wanted)
             if not (ours or bound) or not self._uid_recognition_allowed():
                 return set()
-            known = {idx for idx, _row in rows if mode == "shadow"
-                     and messages[idx].get("message_uid") in ours and self._host_uid_own_block(messages[idx])}
-            if not bound:
+            known = {idx for idx, _row in rows
+                     if messages[idx].get("message_uid") in ours and self._host_uid_own_block(messages[idx], bound)}
+            if not bound or mode == "on" and not joined:
                 return known
             token = _UID_RECOGNITION.set((self._uid_recognition_binding(), True))
             try:
@@ -617,9 +717,37 @@ class HostUidShadowMixin:
 
     def _host_uid_part_texts(self, parts) -> list:
         """``_host_uid_texts`` per part of a joined row, None for a part without a stored row. Several ids can name the same
-        stored rows (messages that were stored together): the first says their text, the others nothing."""
+        stored rows (messages that were stored together): the first says their text, the others — and any stored part already
+        spanned between them (#3927) — nothing."""
         ids = [{row["store_id"] for row in part} for part in parts]
-        return [None if not part else [""] if ids[at] in ids[:at] else self._host_uid_texts(part) for at, part in enumerate(parts)]
+        last = {sid: at for at, sids in enumerate(ids) for sid in sids}
+        seen: set = set()
+        cover_end = -1
+        out = []
+        for at, part in enumerate(parts):
+            if not part:
+                out.append(None)
+            elif at < cover_end or ids[at] <= seen:
+                out.append([""])
+            else:
+                out.append(self._host_uid_texts(part))
+            seen |= ids[at]
+            for sid in ids[at]:
+                if last[sid] > cover_end:
+                    cover_end = last[sid]
+        return out
+
+    def _host_uid_joined_match(self, message, parts):
+        """A stored row of ``parts`` that proves ``message`` is already stored whole or in parts, else None."""
+        content = message.get("content")
+        if not isinstance(content, str):
+            return None
+        rows = list({row["store_id"]: row for part in parts for row in part}.values())
+        found = [row for row in rows if self._host_uid_says_the_same(message, row)]
+        if not found and all(parts) and self._host_uid_calls_stored(message.get("tool_calls"), rows):
+            found = [row for row in rows if self._host_uid_texts([row])[0] == _joined_new_text(
+                content.strip(), self._host_uid_part_texts([[] if row in part else part for part in parts]))]
+        return found[0] if found else None
 
     def _host_uid_joined_known(self, messages, joined, bound, ours) -> dict:
         """#2116: ``{index: a stored row}`` for the assistant rows Hermes joined from other rows of its own that are stored
@@ -628,17 +756,13 @@ class HostUidShadowMixin:
         out, fetched = {}, {}
         self._host_uid_fetch({sid for uids in joined.values() for uid in uids for sid, _kind in bound.get(uid, ())}, fetched)
         for idx, uids in joined.items():
-            message, content = messages[idx], messages[idx].get("content")
-            if not ours.isdisjoint(uids) or not isinstance(content, str):
+            message = messages[idx]
+            if not ours.isdisjoint(uids) or not isinstance(message.get("content"), str):
                 continue
             parts = [[row for sid, _kind in bound.get(uid, ()) if (row := fetched.get(sid))] for uid in uids]
-            rows = list({row["store_id"]: row for part in parts for row in part}.values())
-            found = [row for row in rows if self._host_uid_says_the_same(message, row)]
-            if not found and all(parts) and self._host_uid_calls_stored(message.get("tool_calls"), rows):
-                found = [row for row in rows if self._host_uid_texts([row])[0] == _joined_new_text(
-                    content.strip(), self._host_uid_part_texts([[] if row in part else part for part in parts]))]
-            if found:
-                out[idx] = found[0]
+            found = self._host_uid_joined_match(message, parts)
+            if found is not None:
+                out[idx] = found
         return out
 
     def _host_uid_joined_asks(self, messages, joined, bound) -> dict:
@@ -659,7 +783,7 @@ class HostUidShadowMixin:
                 out[id(messages[idx])] = set(rows)
         return out
 
-    def _host_uid_joined_parts(self, messages) -> dict:
+    def _host_uid_joined_parts(self, messages, *, through=None) -> dict:
         """#2116: ``{id(row): the ids of its stored rows}`` for each row Hermes joined that is stored in parts only."""
         joined = {idx: [m.get("message_uid"), *absorbed] for idx, m in enumerate(messages) if m.get("role") in ("assistant", "user")
                   and isinstance(absorbed := m.get("_absorbed_message_uids"), (list, tuple)) and absorbed
@@ -670,6 +794,12 @@ class HostUidShadowMixin:
             bound = self._store.host_uid_bindings_for(lineage, {uid for uids in joined.values() for uid in uids})
             if not bound or not self._uid_recognition_allowed():
                 return {}
+            if through is not None and host_message_uid_mode() == "on":
+                # Prove the words again without later child copies. A child edit cannot stand for a parent part.
+                later = {sid for links in bound.values() for sid, _ in links if sid > through}
+                rows = self._store.get_batch_chunked(sorted(later)) if later else {}
+                foreign = {sid for sid, row in rows.items() if row["session_id"] != self._session_id}
+                bound = {uid: [link for link in links if link[0] not in foreign] for uid, links in bound.items()}
             asks = {idx: joined.pop(idx) for idx in list(joined) if messages[idx]["role"] == "user"}
             known = self._host_uid_joined_known(messages, joined, bound, set())
             return self._host_uid_joined_asks(messages, asks, bound) | {
@@ -794,6 +924,15 @@ class HostUidShadowMixin:
                     delta["bound.disagree.stored_despite_match" if hit is not None else "bound.version_new"] += 1
                     if hit is not None:
                         checks.append((uid, hit, False))
+                        # A parent match cannot stand for the child's copy after a carry edit (#3304).
+                        # An undo needs its own A even if B is bound. A second A stays a hidden-copy candidate.
+                        session = self._session_id if capture["session_id"] is None else capture["session_id"]
+                        if (host_uid_recognition_enabled() and not absorbed(messages[idx])
+                                and fetched[hit]["session_id"] != session):
+                            own = [sid for sid in bound if (fetched.get(sid) or {}).get("session_id") == session]
+                            if not own or self._host_uid_bytes_match(own, identity[idx], fetched,
+                                                                    saved_form=False, **detached) is None:
+                                bind(stored, uid, "version", "version_new")
                     else:
                         bind(stored, uid, "version", "version_new")
                 elif rows:  # #436 replayed onto one row: AGREE when it is a row bound to this uid
@@ -830,6 +969,9 @@ class HostUidShadowMixin:
             else:
                 delta["replay.skipped.unmapped_replay" if unmapped else "skipped.not_stored"] += 1
         store.add_host_uid_bindings(lineage, writes)
+        origin = store.__dict__.get("_host_uid_origins", {}).get(lineage) if writes else None
+        if origin and store.read_metadata_json(origin[0]) != origin[1]:
+            store.write_metadata_json([origin[0]], json.dumps(origin[1]))
         store.record_host_uid_checks(lineage, checks)
         if aliases:
             self._host_uid_alias_candidates(lineage, capture, stored_at, matched, bindings, fetched, aliases, delta)

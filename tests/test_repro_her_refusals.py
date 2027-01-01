@@ -24,7 +24,7 @@ def engine(tmp_path, monkeypatch, provider, request):
     _state_db(tmp_path, [("S", None, None)])
     tool_payloads = getattr(request, "param", False)
     instance = _engine(
-        tmp_path, dynamic_leaf_chunk_enabled=False, embeddings_enabled=False,
+        tmp_path, embeddings_enabled=False,
         large_output_externalization_enabled=tool_payloads,
         large_output_externalization_path=str(tmp_path / "payloads"),
         large_output_active_replay_stubbing_enabled=tool_payloads,
@@ -187,7 +187,7 @@ def test_r1_tool_result_representation_changes_budget(engine, _isolated, caplog,
     with caplog.at_level(logging.INFO):
         if form != "externalized":
             # Exercise promotion without the earlier stub-only exit.
-            monkeypatch.setattr(engine._config, "stub_first_exit_target_ratio", 0.00001)
+            monkeypatch.setattr(engine, "_stub_first_exit", lambda *_args, **_kwargs: None)
             _assert_slice_published(engine, _isolated, caplog, monkeypatch, host, chain[0])
             return
         matched = _match(engine, host, len(host) - 2, host_map)

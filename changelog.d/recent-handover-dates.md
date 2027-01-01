@@ -1,0 +1,1 @@
+- Fix: after a handover and a reset, a group no longer sees a gap for a day known only from a different chat’s summary.

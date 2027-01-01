@@ -94,14 +94,12 @@ def min_fill(sysmsg, view, config, fixed_load, m, boundary=None):
         if any(row.get("role") == "tool" and may_stub(row) for row in protected):
             proof_withheld.append("tail_tool_result_may_stub")
     system = m.tokens.count_message_tokens(sysmsg)
-    reserve = config.proactive_recall_budget_tokens if config.proactive_recall_enabled else 0
     return {
         "system_tokens": system,
         "fixed_load_tokens": fixed_load,
         "protected_tail_tokens": tail.tokens,
         "protected_tail_messages": tail.count,
-        "recall_reserve_tokens": reserve,
-        "min_achievable_fill_tokens": system + fixed_load + tail.tokens + reserve,
+        "min_achievable_fill_tokens": system + fixed_load + tail.tokens,
         "floor_kind": FLOOR_KIND,
         "proof_withheld": proof_withheld,
     }

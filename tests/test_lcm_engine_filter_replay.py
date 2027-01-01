@@ -621,19 +621,22 @@ class TestMessageFiltering:
         finally:
             second.shutdown()
 
-    @pytest.mark.parametrize("externalized", [
-        False,
-        pytest.param(True, marks=pytest.mark.xfail(
+    @pytest.mark.parametrize("externalized,settings", [
+        (False, {}),
+        pytest.param(True, {}, marks=pytest.mark.xfail(strict=True, raises=AssertionError,
+                     reason="#1053: externalization and active replay can store the literal twice")),
+        pytest.param(True, {"depth_target_ratio": 0.0}, marks=pytest.mark.xfail(
             strict=True, raises=AssertionError,
-            reason="#1053: with externalization + active-replay stubbing on, the literal is stored twice")),
-    ], ids=["externalization-off", "externalization-on"])
-    def test_new_placeholder_literal_after_rollover_is_stored_losslessly(self, tmp_path, externalized):
+            reason="#1053: without the depth target, externalization and active replay can store the literal twice")),
+    ], ids=["externalization-off", "externalization-on", "externalization-on-no-depth"])
+    def test_new_placeholder_literal_after_rollover_is_stored_losslessly(self, tmp_path, externalized, settings):
         db_path = tmp_path / "lcm_msg_ignore_placeholder_rollover_new_literal.db"
         first = LCMEngine(
             config=LCMConfig(
                 database_path=str(db_path),
                 fresh_tail_count=1,
                 leaf_chunk_tokens=10,
+                **settings,
                 ignore_message_patterns=[r"api_key=sk-ignore\.\.\.cdef"],
                 sensitive_patterns_enabled=True,
                 sensitive_patterns=["api_key"],
@@ -666,6 +669,7 @@ class TestMessageFiltering:
                 database_path=str(db_path),
                 fresh_tail_count=10,
                 leaf_chunk_tokens=10,
+                **settings,
             )
         )
         try:

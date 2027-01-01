@@ -5,6 +5,8 @@ from copy import deepcopy
 
 import pytest
 
+from tests.date_settings import PLAIN_SUMMARIES
+
 import hermes_lcm.engine as engine_module
 import hermes_lcm.store_complete as store_complete
 from hermes_lcm.command import handle_lcm_command
@@ -42,11 +44,11 @@ def _late_row(engine, text):
     return store_id
 
 
-def _chat(tmp_path, *, turns=20, words=60, chunk=600, between=(), late=True):
+def _chat(tmp_path, *, turns=20, words=60, chunk=600, between=(), late=True, **settings):
     """Two covered turns, then our summary with TEXT behind it in one message, then the turns that still wait."""
     _state_db(tmp_path, [("S", None, None)])
     engine = _open(tmp_path, fresh_tail_count=4, leaf_chunk_tokens=chunk, survival_fit=False,
-                   dynamic_leaf_chunk_enabled=False, dynamic_leaf_chunk_max=chunk, temporal_rollups_enabled=False)
+                   dynamic_leaf_chunk_max=chunk, temporal_rollups_enabled=False, **settings)
     waiting = _turns(2, turns, words)
     engine.ingest(deepcopy([*_turns(0, 2), *between, *waiting]))
     covered = [row["store_id"] for row in _rows(engine)][:4]
@@ -259,6 +261,7 @@ def test_order_rule_leaves_the_only_row_when_no_later_message_is_stored_before_i
         engine.shutdown()
 
 
+@pytest.mark.usefixtures("no_look_past_late_messages")
 def test_second_choice_never_pays_for_a_summary_that_cannot_be_stored(tmp_path, monkeypatch, summaries, lines):  # noqa: F811
     """The first pass covers rows that the list still shows. The second choice would summarise only these again."""
     monkeypatch.setenv("LCM_HOST_MESSAGE_UID", "shadow")
@@ -294,7 +297,7 @@ def test_text_that_a_restart_stored_again_under_its_id(tmp_path, monkeypatch, su
     engine, head, waiting, _late = _chat(tmp_path, words=400)
     engine.shutdown()
     engine = _open(tmp_path, fresh_tail_count=4, leaf_chunk_tokens=600, survival_fit=False,
-                   dynamic_leaf_chunk_enabled=False, dynamic_leaf_chunk_max=600, temporal_rollups_enabled=False)
+                   dynamic_leaf_chunk_max=600, temporal_rollups_enabled=False)
     try:
         _goes_on(engine, [head, *deepcopy(waiting)], lines, summaries)
     finally:
@@ -321,7 +324,7 @@ def test_shorter_second_try_is_asked_first_too(tmp_path, monkeypatch, lines):  #
     own before the others, so its summary could not be stored."""
     monkeypatch.setenv("LCM_HOST_MESSAGE_UID", "shadow")
     monkeypatch.setattr(store_complete, "_SCAN_LIMIT", 2)
-    engine, head, waiting, _late = _chat(tmp_path, words=160)
+    engine, head, waiting, _late = _chat(tmp_path, words=160, **PLAIN_SUMMARIES)
     asked = []
 
     def respond(**kwargs):
@@ -342,7 +345,7 @@ def test_shorter_second_try_is_asked_first_too(tmp_path, monkeypatch, lines):  #
 def test_no_shorter_try_after_the_chat_has_changed(tmp_path, monkeypatch, mode):
     """A shorter try builds its text anew and writes large results to files under the chat of the moment (#3081)."""
     monkeypatch.setenv("LCM_HOST_MESSAGE_UID", mode)
-    engine, head, waiting, _late = _chat(tmp_path, words=160)
+    engine, head, waiting, _late = _chat(tmp_path, words=160, **PLAIN_SUMMARIES)
     asked = []
 
     def respond(**kwargs):
@@ -368,7 +371,7 @@ def test_second_choice_ends_with_its_own_summary(tmp_path, monkeypatch, summarie
     monkeypatch.setattr(store_complete, "_SCAN_LIMIT", 7)
     _state_db(tmp_path, [("S", None, None)])
     engine = _open(tmp_path, fresh_tail_count=4, leaf_chunk_tokens=600, survival_fit=False,
-                   dynamic_leaf_chunk_enabled=False, dynamic_leaf_chunk_max=600, temporal_rollups_enabled=False,
+                   dynamic_leaf_chunk_max=600, temporal_rollups_enabled=False,
                    threshold_full_sweep_enabled=True)
 
     class Ignored:
@@ -395,9 +398,27 @@ def test_second_choice_ends_with_its_own_summary(tmp_path, monkeypatch, summarie
 
 
 @pytest.mark.parametrize("mode", ["shadow", "off"])
+def test_a_summary_in_front_of_messages_that_the_list_still_shows(tmp_path, monkeypatch, summaries, lines, mode):  # noqa: F811
+    """The chat of the next test, with the look past the late message: it goes on."""
+    monkeypatch.setenv("LCM_HOST_MESSAGE_UID", mode)
+    monkeypatch.setattr(store_complete, "_SCAN_LIMIT", 12)
+    engine, head, waiting, _late = _chat(tmp_path, turns=24)
+    try:
+        view, _seen = _pass(engine, [head, *(deepcopy(m) for i, m in enumerate(waiting) if i not in range(3, 7))], lines)
+        first = _covered(engine)
+        view, seen = _pass(engine, view, lines)
+        assert not seen["reason"] and len(_covered(engine)) > len(first) and len(view) < len(waiting) - 4
+        assert sorted(_covered(engine)) == list(range(1, seen["frontier"] + 1))
+        assert any("an older summary that was not recognised" in prompt for prompt in summaries)
+    finally:
+        engine.shutdown()
+
+
+@pytest.mark.parametrize("mode", ["shadow", "off"])
+@pytest.mark.usefixtures("no_look_past_late_messages")
 def test_chat_that_stays_stuck_says_so(tmp_path, monkeypatch, summaries, lines, mode):  # noqa: F811
-    """This form is not repaired: the first pass summarises messages that the list still shows, and after it the second
-    choice could not be stored either. No call is paid for it, and the status names the chat as stuck."""
+    """Without the look past a late message this form is stuck: the first pass summarises messages that the list still shows,
+    and after it the second choice could not be stored either. No call is paid for it, and the status names the chat as stuck."""
     monkeypatch.setenv("LCM_HOST_MESSAGE_UID", mode)
     monkeypatch.setattr(store_complete, "_SCAN_LIMIT", 12)
     engine, head, waiting, _late = _chat(tmp_path, turns=24)

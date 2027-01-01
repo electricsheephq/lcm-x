@@ -23,6 +23,7 @@ import sqlite3
 import threading
 import time
 from collections import Counter, OrderedDict
+from contextlib import closing
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -38,6 +39,7 @@ from .db_bootstrap import (
     read_existing_schema_version,
     read_store_uuid,
     refuse_schema_version_too_new,
+    trigram_supported,
     verify_chunk_schema,
     verify_embedding_schema,
 )
@@ -82,6 +84,9 @@ def wal_sidecars_missing(db_path: str | Path) -> bool:
     files when the directory is writable (a filesystem write, possibly as the wrong user),
     or fail when it is not. Stock SQLite deletes both when the last connection closes.
     """
+    # Both files suffice in either journal mode. Avoid pinning a header descriptor for each live plugin import.
+    if Path(f"{db_path}-wal").exists() and Path(f"{db_path}-shm").exists():
+        return False
     return _wal_header_state(db_path) is True  # an unreadable or short file opens as before
 
 
@@ -164,6 +169,56 @@ def open_readonly_connection(
         raise
     conn.row_factory = row_factory
     return conn
+
+
+def _stopped_file(path: Path):
+    info = path.stat()
+    if any(Path(f"{path}{suffix}").exists() for suffix in ("-wal", "-shm", "-journal")):
+        return None
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def read_profile_counts(path: Path, home: Path, profile: str, session_id: str | None):
+    """Only the before-first-turn commands can also answer from a cleanly stopped WAL store (#2125)."""
+    from .store_owner import read_stamp
+
+    def snapshot(conn):
+        # Ownership and counts must describe the same transaction. Never bind or shut down a sibling engine.
+        with closing(conn):
+            conn.execute("BEGIN")
+            stamp = read_stamp(conn)
+            if stamp is None:
+                profiles = home / "profiles"
+                if not path.is_relative_to(home) or (profiles.exists() and any(
+                        parent.samefile(profiles) for parent in path.parents)):
+                    return None
+            elif stamp != profile:
+                return None
+            version = check_schema(conn)
+            if session_id == "":
+                return version, "unavailable without a session ID", "unavailable without a session ID"
+            # Doctor counts the whole store. Status counts only this chat.
+            where, args = ("", ()) if session_id is None else (" WHERE session_id = ?", (session_id,))
+            messages = conn.execute("SELECT COUNT(*) FROM messages" + where, args).fetchone()[0]
+            nodes = conn.execute("SELECT COUNT(*) FROM summary_nodes" + where, args).fetchone()[0]
+            return version, messages, nodes
+
+    try:
+        return snapshot(open_readonly_connection(path, timeout=1))
+    except StoreOfflineError:
+        pass
+    # Immutable ignores journals and takes no locks. Discard even an apparent error if a writer intervened.
+    before = _stopped_file(path)
+    if before is not None:
+        try:
+            counts = snapshot(sqlite3.connect(f"{path.as_uri()}?mode=ro&immutable=1", uri=True))
+        except (sqlite3.Error, SchemaRefusedError):
+            if _stopped_file(path) == before:
+                raise
+        else:
+            if _stopped_file(path) == before:
+                return counts
+    return snapshot(open_readonly_connection(path, timeout=1))
 
 
 def store_uuid_for(conn: sqlite3.Connection, db_path: str | Path) -> tuple[str, str]:
@@ -327,6 +382,8 @@ class ReadOnlyMessageStore(_CloseWithoutCheckpoint, MessageStore):
         self._transaction_owner = TransactionOwner(self._write_lock)
         self._manual_chunk_backlog_pending = False
         self._stem_usable = bool(stem_usable)
+        self._trigram_readonly = True
+        self._trigram_usable = trigram_supported() and bool(get_existing_table_names(conn, ["messages_fts_tri"]))
         self._fts_usable = bool(fts_usable)
         self._last_fts_index = "plain"
         self.ingest_prelock_counts, self._ingest_prelock_state = Counter(), None  # #2293 stock fields (never ingests)
@@ -371,6 +428,12 @@ class ReadOnlySummaryDAG(_CloseWithoutCheckpoint, SummaryDAG):
     def __init__(self, db_path: str | Path, conn: sqlite3.Connection, *, fts_usable: bool = True,
                  provenance_table: bool = True, event_time_dates: bool = True) -> None:
         self.db_path = Path(db_path)
+        try:
+            self._resolved_db_path = (
+                self.db_path if str(self.db_path) == ":memory:" else self.db_path.resolve()
+            )
+        except (OSError, RuntimeError, ValueError):
+            self._resolved_db_path = self.db_path
         self._event_time_dates = event_time_dates
         self._conn = conn
         self._db_lock = threading.RLock()
@@ -455,7 +518,6 @@ class ReadOnlyVectorStore(_CloseWithoutCheckpoint, VectorStore):
         self.bounded_scan_rows = (resolved_config.embedding_bounded_scan_rows if bounded_scan_rows is None
                                   else int(bounded_scan_rows))
         self.knn_prescreen_multiplier = max(1, int(getattr(resolved_config, "knn_prescreen_multiplier", 4) or 4))
-        self._write_binary_prescreen = bool(getattr(resolved_config, "embedding_binary_prescreen", False))
         self._conn = None
         self._write_lock = threading.RLock()
         self._cache_lock = threading.RLock()

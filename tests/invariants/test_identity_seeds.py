@@ -249,6 +249,13 @@ def test_rotation_tool_arguments_and_active_ownership():
         machine.teardown()
 
 
+def assert_first_exchange_summary(machine):
+    # The dated leaves can merge into an arc. Verify the actual head and the two deliveries behind it.
+    end, nodes = machine.engine._verified_lcm_summary_prefix(machine.host[0]["content"])
+    assert end
+    assert [sid for node in nodes for sid in machine.engine._dag.source_message_ids(node, limit=3)] == [1, 2]
+
+
 def test_compress_replay_resume_append():
     machine = ExactlyOnceMachine()
     try:
@@ -257,7 +264,7 @@ def test_compress_replay_resume_append():
         before = machine.engine._dag.get_session_node_count("identity-session")
         machine.compress()
         assert machine.engine._dag.get_session_node_count("identity-session") > before
-        assert machine.host[0]["content"].startswith("[Recent Summary (")
+        assert_first_exchange_summary(machine)
         machine.exactly_once()
         machine.replay()
         machine.exactly_once()
@@ -360,7 +367,7 @@ def test_recover_replay_resume_append(text):
         machine.recover()
         assert machine.occurrences == ledger
         if text == "alpha":
-            assert machine.host[0]["content"].startswith("[Recent Summary (")
+            assert_first_exchange_summary(machine)
             assert machine.engine._generated_context_carrier_remainder(machine.host[0]) == "alpha"
             assert machine.host[-2]["content"] == "alpha"
         else:
@@ -520,6 +527,7 @@ def test_rotation_resume_replay_append_compress():
     pytest.param(2, id="repeated-fit", marks=pytest.mark.xfail(
         strict=True, reason=REPROJECTED_USER, raises=ReprojectedUserStored)),
 ])
+@pytest.mark.usefixtures("local_token_estimate")
 def test_repeated_recovery_preserves_user_source(recoveries):
     machine = RecoveryMachine()
     try:
@@ -550,6 +558,7 @@ def test_repeated_recovery_preserves_user_source(recoveries):
     # #1403: the accepted compaction prefix keeps the warm ingest from re-storing the projected user.
     pytest.param("βeta", id="equal-source-warm"),
 ])
+@pytest.mark.usefixtures("local_token_estimate")
 def test_recovery_reprojection_warm_ingest(first_text):
     machine = RecoveryMachine()
     try:

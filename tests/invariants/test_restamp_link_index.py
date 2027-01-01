@@ -151,7 +151,7 @@ def test_predecessor_alias_and_decreasing_source_ids(tmp_path, monkeypatch):
 
     monkeypatch.setattr(host_uid_emit, "_host_uid_capability", False)
     engine = make_engine(tmp_path, window=200_000, session_id="S", conversation_id="conv",
-                         embeddings_enabled=False, deferred_maintenance_enabled=False)
+                         embeddings_enabled=False)
     try:
         def user(content, stamp):
             return {"role": "user", "content": content, "timestamp": stamp}

@@ -31,7 +31,7 @@ def _child_turn_then_next_turn(host, steer):  # noqa: F811
     _verified_chain(host)
     try:  # the imported helpers assert; their failure must not read as the expected xfail
         _turns(host, "reasoning")
-        result, before = host.cleanup_pass(preflight=True)
+        result, before = host.cleanup_pass()
     except AssertionError as error:
         pytest.fail(f"setup: {error}")
     host.engine.on_session_end(SID, before)

@@ -69,43 +69,6 @@ def _seed(engine, session="old"):
     return target
 
 
-@pytest.mark.parametrize("provider,model", [("voyage", "voyage-3"), ("ollama", "nomic-embed-text")])
-@pytest.mark.parametrize("flag", [None, "false", "true"])
-@pytest.mark.parametrize("loader", ["env", "constructor"])
-def test_proactive_override_requires_explicit_consent(tmp_path, monkeypatch, transport, provider, model, flag, loader):
-    monkeypatch.setenv("VOYAGE_API_KEY", "synthetic-fixture-key")
-    warm = LCMConfig(embeddings_enabled=True, embedding_provider=provider, embedding_model=model)
-    engine = _engine(tmp_path, warm)
-    try:
-        assert isinstance(command._embedding_register_profiles(warm, warm.database_path, allow_download=False), dict)
-        _seed(engine)
-        assert "error" not in str(maintenance.run_incremental_embedding_pass(warm.database_path, warm))
-        monkeypatch.setenv("LCM_EMBEDDING_PROVIDER", "fastembed")
-        monkeypatch.setenv("LCM_EMBEDDING_MODEL", model)
-        monkeypatch.setenv("LCM_PROACTIVE_RECALL_ENABLED", "true")
-        monkeypatch.setenv("LCM_PROACTIVE_RECALL_PROVIDER", provider)
-        if flag is None:
-            monkeypatch.delenv("LCM_EMBEDDINGS_ENABLED", raising=False)
-        else:
-            monkeypatch.setenv("LCM_EMBEDDINGS_ENABLED", flag)
-        engine._config = LCMConfig.from_env()
-        if loader == "constructor":
-            settings = {} if flag is None else {"embeddings_enabled": flag == "true"}
-            engine._config = LCMConfig(embedding_provider="fastembed", embedding_model=model,
-                                       proactive_recall_enabled=True, proactive_recall_provider=provider, **settings)
-        sent, sockets = transport
-        sent.clear()
-        engine._assemble_context({"role": "system", "content": "fixture"},
-                                 [{"role": "user", "content": MARK}])
-        print(json.dumps({"provider": provider, "loader": loader, "flag": flag, "sent": sent, "sockets": sockets}))
-        assert sockets == []
-        assert any(row["carries_mark"] for row in sent) is (flag == "true")
-        if flag != "true":
-            assert sent == []
-    finally:
-        engine.shutdown()
-
-
 @pytest.mark.parametrize("provider", [None, "", "fastembed", "fast-embed", "voyage", "openai-compatible", "ollama", "siliconflow"])
 @pytest.mark.parametrize("enable", [None, False, True])
 def test_constructor_provider_scoped_default(provider, enable):

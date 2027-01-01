@@ -34,6 +34,10 @@ scratch.mkdir()
 config = LCMConfig(database_path=str(scratch / "cost.db"), embeddings_enabled=False,
                    temporal_rollups_enabled=False)
 engine = LCMEngine(config=config, hermes_home=str(scratch / "home"))
+# The baseline calls three engine methods that went with deferred maintenance (v0.36.0). With default settings they
+# returned at once, so this is what they did.
+engine._refresh_raw_backlog_debt = lambda *args, **kwargs: None
+engine._critical_budget_pressure_reached = engine._should_run_deferred_maintenance = lambda *args, **kwargs: False
 engine.on_session_start("cost", conversation_id="cost", context_length=200_000)
 view = [{"role": "user" if i % 2 == 0 else "assistant", "content": f"Synthetic row {i}",
          "timestamp": 1760000000.0 + i} for i in range(24)]

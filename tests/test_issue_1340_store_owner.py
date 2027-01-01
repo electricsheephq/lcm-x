@@ -278,7 +278,7 @@ def test_warm_rebind_detaches_old_store_and_preserves_pending_tail(tmp_path, bin
         engine.on_session_start("foreign", hermes_home=str(tmp_path / "visitor"))
     assert not any(str(args[0]).endswith("?mode=ro") for args, _ in calls.connect)
     assert not calls.put and not calls.hold
-    assert all(engine.__dict__[name] is None for name in (*engine._CLOSING_ORDER, "_assertion_extractor"))
+    assert all(engine.__dict__[name] is None for name in engine._CLOSING_ORDER)
     assert not engine._storage_ready and not engine.current_session_id
     assert (original.connection is not None) == pending
     if pending:
@@ -397,7 +397,8 @@ def test_registered_diagnostics_report_refusal_after_command_authorization(tmp_p
     registration.connects.clear()  # Exclude fixture setup from the dispatch trace.
     engine, registered = registration.register()
     # The tool descriptions name the store's own day (#3280): one read-only look, before any owner is checked.
-    assert len(registration.connects) == 1
+    read_only = path.resolve().as_uri() + "?mode=ro"
+    assert registration.connects == [read_only + "&immutable=1"]
     assert not engine._config.embeddings_enabled
     for command in ("status", "doctor"):
         assert "refused database" in registered.commands["lcm"](command)
@@ -407,4 +408,4 @@ def test_registered_diagnostics_report_refusal_after_command_authorization(tmp_p
     context["HERMES_SESSION_PROFILE"] = "different"
     for command in ("status", "doctor"):
         assert "run it from a process launched for this profile" in registered.commands["lcm"](command)
-    assert len(registration.connects) == 2 and all(target.endswith("?mode=ro") for target in registration.connects)
+    assert registration.connects == [read_only + "&immutable=1", read_only]

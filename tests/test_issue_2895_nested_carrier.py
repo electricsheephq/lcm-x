@@ -491,6 +491,7 @@ def _five_passes(tmp_path, monkeypatch, plans, seed, system, tag):
 
 
 @pytest.mark.parametrize("system", [True, False], ids=["system-led", "no-system"])
+@pytest.mark.usefixtures("fixed_summary_time")
 def test_lists_unchanged_without_an_incoming_carrier(tmp_path, monkeypatch, stand_ins, system):
     """Assembly is byte-identical to main off the carrier path, with or without a leading system row."""
     fixed_home, main_home = tmp_path / "fixed", tmp_path / "main"

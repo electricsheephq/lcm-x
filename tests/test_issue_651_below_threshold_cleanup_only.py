@@ -73,15 +73,14 @@ def _stored(engine) -> int:
 
 
 def _maintenance_engine(tmp_path, threshold: int | None = None, **config):
-    """Deferred maintenance under critical budget pressure, below the host threshold: the preflight asks for
-    the engine-driven sub-threshold compress() the host logs as 'below N threshold'."""
-    engine = _engine(tmp_path, deferred_maintenance_enabled=True, critical_budget_pressure_ratio=0.5, **config)
+    """Exercise the cleanup-only request below the host threshold."""
+    engine = _engine(tmp_path, **config)
     view = _view()
     rough = count_messages_tokens(view)
     engine.threshold_tokens = 100_000 if threshold is None else threshold
-    engine.context_length = int(rough * 1.6)  # pressure ~0.62 >= 0.5; the survival ceiling stays above rough
+    engine.context_length = int(rough * 1.6)  # the survival ceiling stays above rough
     assert rough < engine.threshold_tokens
-    assert engine.should_compress_preflight(view) is True
+    assert engine._mark_below_threshold_maintenance() is True
     return engine, view, rough
 
 

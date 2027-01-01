@@ -46,6 +46,35 @@ def test_each_promoted_bar_gates(cell, host):
         assert len(problems) == 1 and f"uncovered bars ['{bar}']" in problems[0]
 
 
+@pytest.mark.parametrize("open_issues", [set(), {871}])
+@pytest.mark.parametrize("cell,accepted", [("crash-between-end-and-start/rotation", ("B1", "B2")),
+                                           ("gateway-second-restart/rotation", ("B1", "B2", "B8"))])
+def test_only_the_known_second_copy_after_a_crash_is_accepted(cell, accepted, open_issues):
+    """One question is stored twice there (#871). Any other count, and every bar that is not accepted, still gates."""
+    known = {**ci.ONE_VISIBLE_COPY, "externalized": {"deficit_rows": 0}}
+
+    def problems(failed=accepted, twice=None, **b2):
+        rows = rows_for(cell, FIXTURE_HOST, "in-process", failed)
+        for row in rows:
+            if row["cell"] == cell:
+                row["numbers"] = {"B2": {**known, **b2}}
+                row["failed_bars"]["B1"] = {"T05": {"expected": 1, "stored": 2}} if twice is None else twice
+        return ci.gate(rows, open_issues)
+
+    assert problems() == []
+    wrong = [{key: None} for key in known] + [{key: known[key] + 1} for key in known if key != "externalized"] + [
+        {"externalized": {"deficit_rows": 1}},                                       # a payload is gone
+        {"surplus_rows": 60, "visible_surplus_rows": 60}, {"silent_surplus_rows": 1, "visible_surplus_rows": 0},
+        {"twice": {}}, {"twice": {"reply T05": {"expected": 1, "stored": 2}}},       # the copy is no question
+        {"twice": {"T05": {"expected": 1, "stored": 3}}}, {"twice": {"T05": {"expected": 1, "stored": 0}}},
+        {"twice": {tag: {"expected": 1, "stored": 2} for tag in ("T05", "T06")}}]
+    for case in wrong:
+        found = problems(**case)
+        assert len(found) == 1 and "uncovered bars ['B2ONE']" in found[0], case
+    for bar in set(cells.BARS) - set(accepted):
+        assert f"uncovered bars ['{bar}']" in problems(failed=(*accepted, bar))[0]
+
+
 def test_retired_host_excuses_are_gone():
     assert cells.ISSUE_HOSTS == {}
     assert not RETIRED & set(cells.ISSUE_TRANSPORTS)

@@ -19,6 +19,7 @@ from hermes_lcm.reconcile import (
     _PRESERVED_OBJECTIVE_CONTEXT_PREFIX,
     _PRESERVED_TODO_CONTEXT_PREFIX,
 )
+from hermes_lcm.summary_prefix import _summary_part_text
 from tests.test_host_uid_shadow import _state_db
 from tests.test_issue_581_582_store_complete_survival import _covered, summaries as summaries
 
@@ -37,7 +38,7 @@ def default_mode(monkeypatch):
 def opened(path, session="S", **config):
     engine = LCMEngine(config=LCMConfig(**{**dict(
         database_path=str(path / "lcm.db"), embeddings_enabled=False, temporal_rollups_enabled=False, fresh_tail_count=8,
-        leaf_chunk_tokens=1, dynamic_leaf_chunk_enabled=False, threshold_full_sweep_enabled=False, survival_fit=False), **config}),
+        leaf_chunk_tokens=1, threshold_full_sweep_enabled=False, survival_fit=False), **config}),
         hermes_home=str(path))
     engine.on_session_start(session, platform="telegram", context_length=48_000, conversation_id="conv")
     try:
@@ -454,8 +455,10 @@ def test_a_quote_of_the_summary_that_the_host_joined_to_it_is_stored(tmp_path, s
 def test_what_the_own_block_is(tmp_path, summaries):
     """The rule by itself, for a block of two summaries: a host row joined to it, a word more and another role end it."""
     first, _, _ = _start_after_a_lost_compaction(tmp_path / "home")
-    two = {**first, "content": first["content"] + "\n\n---\n\n" + first["content"].replace("node 1)", "node 2)")}
     with opened(tmp_path / "home") as engine:
+        # Node 2 has its own source range even when the writer repeats the same words.
+        second = _summary_part_text(engine._dag.get_node(2))
+        two = {**first, "content": first["content"] + "\n\n---\n\n" + second}
         assert engine._host_uid_own_block(first) and engine._host_uid_own_block(two)
         for other in ({"_absorbed_message_uids": ["a-quote"]}, {"content": two["content"] + " more"}, {"role": "assistant"}):
             assert not engine._host_uid_own_block({**two, **other})
@@ -818,7 +821,8 @@ def test_next_turn_compacts_and_restarts_after_omitted_rows(tmp_path, summaries)
     chat, path = Chat(), tmp_path / "chat"
     before = lived(path, chat)
     rows = question_taken_back(chat)
-    config = dict(fresh_tail_count=4, leaf_chunk_tokens=200, threshold_full_sweep_enabled=True, context_threshold=0.1)
+    # This case needs the sweep to finish the older rows, including their input labels.
+    config = dict(fresh_tail_count=4, leaf_chunk_tokens=320, threshold_full_sweep_enabled=True, context_threshold=0.1)
     turn = chat.turn("next")
     with opened(path, **config) as engine:
         engine.ingest(deepcopy(rows))

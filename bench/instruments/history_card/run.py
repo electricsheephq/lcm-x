@@ -13,12 +13,11 @@ from tempfile import TemporaryDirectory
 
 from bench.instruments.gate_kit.live_rows import rt
 
-SWITCHES = ("recall_exact_rerun_enabled", "rollup_paged_read_enabled")
+SWITCHES = ("rollup_paged_read_enabled",)
 ARMS = {
     "default": {},
     "all-off": {f"LCM_{name.upper()}": "false" for name in SWITCHES},
-    "s2-on": {"LCM_RECALL_EXACT_RERUN_ENABLED": "true", "LCM_ROLLUP_PAGED_READ_ENABLED": "false"},
-    "s3-on": {"LCM_RECALL_EXACT_RERUN_ENABLED": "false", "LCM_ROLLUP_PAGED_READ_ENABLED": "true"},
+    "s3-on": {"LCM_ROLLUP_PAGED_READ_ENABLED": "true"},
 }
 SEED = 0  # Fixed fixtures with no random sampling.
 

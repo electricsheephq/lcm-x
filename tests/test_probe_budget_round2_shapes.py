@@ -31,7 +31,7 @@ def engine(tmp_path, monkeypatch, provider, request):
     monkeypatch.setattr(host_uid_emit, "_host_uid_capability", True)
     _state_db(tmp_path, [("S", None, None)])
     instance = _engine(
-        tmp_path, dynamic_leaf_chunk_enabled=False, embeddings_enabled=False,
+        tmp_path, embeddings_enabled=False,
         fresh_tail_count=getattr(request, "param", 2),
     )
     try:
@@ -60,7 +60,7 @@ def _result(tag, repeat=0, *, call_id=_CALL_ID):
 
 def _assert_budget(engine, stored_slice, probe_rows):
     budget = engine._config.leaf_chunk_tokens
-    assert engine._working_leaf_chunk_tokens(tokens.count_messages_tokens(probe_rows)) == budget
+    assert engine._working_leaf_chunk_tokens() == budget
     assert 0 < tokens.count_messages_tokens(stored_slice) < budget
     assert 0 < tokens.count_messages_tokens(probe_rows) < budget
 
@@ -327,7 +327,7 @@ def test_unread_dependent_is_merged_before_next_host_boundary_fix_only(engine, _
     monkeypatch.setattr(engine, "_prepared_host_group_intact", observe_guard)
     match = engine._match_prepared_leaf(
         chunk, state.working_messages, leaf.publication_excluded_store_ids, dependents,
-        engine.threshold_tokens + 1, tokens.count_messages_tokens(chunk),
+        engine.threshold_tokens + 1,
     )
     # The unread caller belongs before the host user boundary. A result after
     # that boundary cannot be its answer, even though the call ID is the same.

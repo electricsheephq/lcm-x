@@ -42,7 +42,6 @@ ROUTES = (
     Route(("rotate",), "_rotate_text"),
     Route(("rotate", "apply"), "_rotate_apply_text"),
     Route(("rollups",), "_rollups_text", "tail"),
-    Route(("assertions",), "_assertions_text", "tail"),
     Route(("preset",), "_preset_text", "tail"),
     Route(("embed", "warmup"), "_embedding_warmup_text"),
     Route(("embed", "backfill"), "_embedding_backfill_text", "tail"),

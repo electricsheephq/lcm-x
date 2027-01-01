@@ -20,8 +20,7 @@ def _m(role, content, stamp):
 
 def _engine(tmp_path):
     engine = LCMEngine(config=LCMConfig(
-        database_path=str(tmp_path / "lcm.db"), temporal_rollups_enabled=False, embeddings_enabled=False,
-        deferred_maintenance_enabled=False))
+        database_path=str(tmp_path / "lcm.db"), temporal_rollups_enabled=False, embeddings_enabled=False))
     engine.on_session_start("S", platform="cli", conversation_id="conv", context_length=200_000)
     return engine
 

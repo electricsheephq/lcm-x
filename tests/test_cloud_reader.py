@@ -32,6 +32,7 @@ from hermes_lcm import cloud_reader as cr
 from hermes_lcm import cloud_view as cv
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.dag import SummaryDAG, SummaryNode
+from hermes_lcm.summary_prefix import _summary_part_text
 from tests.test_claude_code_store import _entry, _transcript
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -120,7 +121,7 @@ runpy.run_path(sys.argv.pop(1), run_name='__main__')
 '''
 
 
-def make_store(base, session, text=None):
+def make_store(base, session, text=None, summary_in_front=False):
     home = base / session
     config = LCMConfig(database_path=str(home / 'lcm.db'), embeddings_enabled=False,
                        large_output_externalization_enabled=True,
@@ -143,6 +144,11 @@ def make_store(base, session, text=None):
     dag.add_node(SummaryNode(session_id=session, depth=1, summary=f'{session} marker parent',
                              source_ids=[leaf], source_type='nodes', token_count=10,
                              source_token_count=80, expand_hint='lcm_expand(node_id=2)'))
+    if summary_in_front:  # as store_id 5
+        store._ensure_identity_anchor_schema()
+        row = store.append(session, {'role': 'user', 'content': _summary_part_text(dag.get_node(leaf)) + '\n\nMy own words.'})
+        store.add_message_relations([[(row, 'generated_unproven', None, None, None)]])
+        assert row == 5
     dag.close()
     assert cc.to_rollback_journal(store.connection)
     store.close()
@@ -581,7 +587,8 @@ def key_paths(value, path=()):
 
 
 def test_11_unknown_keys_and_inventory(tmp_path, corpus, clients):
-    local, sources = corpus
+    local, _ = corpus
+    sources = [make_store(tmp_path / 'front', 'remote0', summary_in_front=True)[0]]
     copy_generation(sources[0], local, COPIES[0])
     fake = clients(tmp_path, local, fake=True)
     hit = ready(fake)['other_stores'][0]['hits'][0]
@@ -590,13 +597,15 @@ def test_11_unknown_keys_and_inventory(tmp_path, corpus, clients):
     fake.close()
     client = clients(tmp_path, local)
     ready(client)
+    for place in ({}, {'content_offset': 0}):
+        assert "not the person's words" in client.body('lcm_expand', store_id=qualified(5), **place)['summary_in_front']
     calls = [('lcm_grep', dict(query='marker', mode=mode, content_scope=scope))
              for mode in ('full_text', 'semantic', 'hybrid') for scope in ('history', 'externalized', 'both')]
     calls += [('lcm_recall', dict(query='marker', detail=detail, seen_refs=[]))
               for detail in ('snippets', 'answer_ready')]
     calls += [('lcm_recall', dict(query='marker', detail='answer_ready', include_occurrence_time=True)),
               ('lcm_expand', {'store_id': 1, 'include_exact_ref': True}),
-              ('lcm_expand', {'store_id': 3}), ('lcm_expand', {'node_id': 1}),
+              ('lcm_expand', {'store_id': 3}), ('lcm_expand', {'store_id': 5}), ('lcm_expand', {'node_id': 1}),
               ('lcm_expand', {'node_id': 2, 'source_limit': 1}), ('lcm_expand', {'node_id': 0}),
               ('lcm_load_session', {'session_id': 'remote0', 'limit': 1, 'include_exact_ref': True}),
               ('lcm_load_session', {'session_id': 'remote0', 'anchor_store_id': 1}),
@@ -612,26 +621,19 @@ def test_11_unknown_keys_and_inventory(tmp_path, corpus, clients):
         body = plain.body(tool, **args)
         paths.update(key_paths(body))
     # Profile modes run on the source fixture, never by adding a .env to a generation.
-    for unit in ('hits', 'session'):
-        for guidance in ('v1', 'v2'):
-            for strict in ('true', 'false'):
-                (sources[0] / '.env').write_text(
-                    'LCM_EMBEDDINGS_ENABLED=false\n'
-                    f'LCM_RECALL_DELIVERY_UNIT={unit}\nLCM_RECALL_GUIDANCE={guidance}\n'
-                    f'LCM_RECALL_REFERENCE_STRICT={strict}\nLCM_RECALL_SESSION_HINTS=true\n'
-                    'LCM_RECALL_ADJACENT_REPLY=true\nLCM_RECALL_SNIPPET_WINDOW_HITS=2\n'
-                    'LCM_RECALL_LATER_STATEMENTS=2\nLCM_RECALL_EXTRA_ENTRIES=1\n'
-                    'LCM_RECALL_SUMMARY_EVENT_TIME=true\n')
-                profile = clients(tmp_path, sources[0], stock=True)
-                for detail in ('snippets', 'answer_ready'):
-                    answer = profile.body('lcm_recall', query='marker', detail=detail, seen_refs=[])
-                    assert 'hits' in answer, answer
-                    paths.update(key_paths(answer))
-                    rebuilt = cr.rebuild(answer, PREFIX)
-                    list(scan(rebuilt))
-                    if unit == 'session':
-                        assert rebuilt['provenance']['delivery']['sessions']
-                profile.close()
+    for strict in ('true', 'false'):
+        (sources[0] / '.env').write_text(
+            'LCM_EMBEDDINGS_ENABLED=false\n'
+            f'LCM_RECALL_REFERENCE_STRICT={strict}\n'
+            'LCM_RECALL_SUMMARY_EVENT_TIME=true\n')
+        profile = clients(tmp_path, sources[0], stock=True)
+        for detail in ('snippets', 'answer_ready'):
+            answer = profile.body('lcm_recall', query='marker', detail=detail, seen_refs=[])
+            assert 'hits' in answer, answer
+            paths.update(key_paths(answer))
+            rebuilt = cr.rebuild(answer, PREFIX)
+            list(scan(rebuilt))
+        profile.close()
     print('INVENTORY_PATHS=' + json.dumps(sorted('.'.join(path) for path in paths)))
     temporal_dropped = {'reason', 'session_date', 'policy_version', 'support', 'quote',
                         'anchor_source', 'observation_is_not_occurrence'}
@@ -642,7 +644,7 @@ def test_11_unknown_keys_and_inventory(tmp_path, corpus, clients):
                     event_at=1699920000, event_date='2023-11-14', precision='day')
     for container in ('occurrence_time', 'observation_time'):
         assert cr.rebuild({container: {**temporal, 'reason': 'free text'}}, PREFIX) == {container: temporal}
-    assert {'results', 'hits', 'messages', 'depths', 'error'} <= {p[-1] for p in paths}
+    assert {'results', 'hits', 'messages', 'depths', 'error', 'summary_in_front'} <= {p[-1] for p in paths}
 
 
 def test_12_dead_replica(tmp_path, corpus, clients):
@@ -1559,7 +1561,7 @@ R13_HIDDEN = 'hiddensess'
 R13_QUERY = 'quokkaswirl'
 
 
-def r13_world(tmp_path, corpus, clients, mode='hits', nodes=False, conversation=False):
+def r13_world(tmp_path, corpus, clients, nodes=False, conversation=False):
     """S1-S4: never-held and locally deleted replicas beside the forgotten one."""
     local, sources = corpus
     source = sources[0]
@@ -1599,9 +1601,6 @@ def r13_world(tmp_path, corpus, clients, mode='hits', nodes=False, conversation=
     forget(local, R13_HIDDEN)
     assert R13_HIDDEN in forgotten_ids(local)
     generations['merger'] = copy_generation(source, local, COPIES[0])
-    if mode == 'session':
-        for generation in generations.values():
-            (view_folder(generation) / '.env').write_text('LCM_RECALL_DELIVERY_UNIT=session\n')
     readers = {}
     for label, home in homes.items():
         base = tmp_path if label == 'merger' else tmp_path / label
@@ -1645,9 +1644,9 @@ def r13_same(actual, expected):
     assert len(got) == len(want) and all(abs(a - b) <= 1e-4 for a, b in zip(got, want)), (got, want)
 
 
-@pytest.mark.parametrize('mode', ['hits', 'session', 'answer_ready', 'grep'])
+@pytest.mark.parametrize('mode', ['hits', 'answer_ready', 'grep'])
 def test_r13_forgotten_excluded_at_query_time(tmp_path, corpus, clients, mode):
-    world = r13_world(tmp_path, corpus, clients, mode)
+    world = r13_world(tmp_path, corpus, clients)
     tool = 'lcm_grep' if mode == 'grep' else 'lcm_recall'
     if mode == 'grep':
         ref = next((world.gen / 'lcm-large-outputs').iterdir()).name

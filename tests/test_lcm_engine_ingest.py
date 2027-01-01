@@ -285,14 +285,8 @@ class TestEngineABC:
         assert "Current user objective preserved" in combined_context
         assert latest_request in combined_context
 
-    def test_compaction_focus_topic_follows_newest_host_composed_request(self, tmp_path, monkeypatch):
-        """Issue #90: a recovered session must not steer on stale intent.
-
-        Recovery makes compaction fire on the very turn that carries the new
-        request. The host composes that turn as auto-loaded skill text followed
-        by the request, so the derived focus topic must still name the new
-        request and not just the older, shorter turns it replaced.
-        """
+    def test_distant_host_composed_request_stays_in_context_without_steering_old_work(self, tmp_path, monkeypatch):
+        """Keep the new request visible (#90) without applying it to an unrelated earlier leaf."""
         db_path = tmp_path / "gateway-newest-request-focus.db"
         config = LCMConfig(
             fresh_tail_count=3,
@@ -335,10 +329,7 @@ class TestEngineABC:
             engine.shutdown()
 
         assert observed_focus_topics
-        assert any(latest_request in topic for topic in observed_focus_topics), (
-            "compaction steered on stale intent: the newest request never "
-            f"reached the summarizer focus topic ({observed_focus_topics!r})"
-        )
+        assert not any(observed_focus_topics)
         combined_context = "\n".join(str(msg.get("content", "")) for msg in active_context)
         assert latest_request in combined_context
 

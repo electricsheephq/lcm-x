@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import random
 import re
+import time
 from copy import deepcopy
 
 import pytest
@@ -93,7 +94,7 @@ def test_no_shown_part_holds_what_a_load_cuts(quote):
     assert _loaded([{"role": "user", "content": shown}])[0]["content"] == shown
     assert MARK not in shown  # only a confirmation expires
     assert TASKS not in shown  # Hermes up to 1.0.7 cuts at this text in the middle of a line too
-    assert [_known(form, node)[1] for form in summary_part_renderings(node)] == [[1]] * 4
+    assert all(_known(form, node)[1] == [1] for form in summary_part_renderings(node))
 
 
 @pytest.mark.parametrize("seed", range(200))
@@ -110,6 +111,24 @@ def test_hermes_leaves_a_made_up_summary_message_as_it_is(seed):
     assert _loaded([{"role": "user", "content": shown}])[0]["content"].strip() == shown
     assert _known(shown, *nodes)[1] == [1, 2]
     assert summary_prefix._without_host_triggers(shown) == shown
+
+
+def test_the_tag_is_found_in_the_same_places_as_with_two_runs_of_blanks():
+    before = re.compile("|".join([*map(re.escape, summary_prefix._HOST_FIXED_TEXTS), r"<\s*/?\s*memory-context\s*>"]), re.IGNORECASE)
+    rng, found = random.Random(3962), 0
+    for _ in range(20_000):
+        text = "".join(rng.choices([" ", "\n", "\t", "/", "<", ">", "memory-context", "Memory-Context"], k=12))
+        spans = [match.span() for match in before.finditer(text)]
+        assert [match.span() for match in summary_prefix._HOST_TRIGGER_RE.finditer(text)] == spans
+        found += len(spans)
+    assert found > 1000
+
+
+def test_a_long_run_of_blanks_behind_a_bracket_costs_no_time():
+    text = "memory-context <" + " " * 100_000
+    started = time.monotonic()
+    assert summary_prefix._without_host_triggers(text) == text
+    assert time.monotonic() - started < 2
 
 
 def test_an_old_confirmation_is_marked_as_expired():
@@ -252,14 +271,10 @@ def test_every_way_to_show_a_summary_breaks_the_phrase(monkeypatch, chat, said):
     """With the older coverage line, without it, and for a summary that is shown again."""
     _compressed(chat, _turns(0, 7))
     node, line = chat._dag.get_session_nodes("S")[0], "Covers: a day"
-    monkeypatch.setattr(chat, "_legacy_summary_coverage", lambda node, **_: line)
-    monkeypatch.setattr(chat, "_load_legacy_coverage_line", lambda node: setattr(node, "legacy_coverage_line", line))
-    chat._config.summary_coverage_line_legacy = True
-    lined = chat._render_summary_part(node)
     again = chat._render_existing_summary_part(node.node_id)
-    chat._config.summary_coverage_line_legacy = False
     node.legacy_coverage_line = line
     plain = chat._render_summary_part(node)
-    assert f"\n{line}\n" in lined and lined == again and line not in plain
+    lined = summary_prefix._summary_part_text(node)
+    assert f"\n{line}\n" in lined and plain == again and line not in plain
     for shown in (lined, plain):
         assert "stone 4711" in shown and _loaded([{"role": "user", "content": shown}])[0]["content"] == shown

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import re
 import stat as stat
 from pathlib import Path
@@ -658,17 +657,19 @@ def scan_sqlite_payload_risks(conn: Any, *, limit: int = 5) -> dict[str, Any]:
     }
 
 def externalized_payload_stats(config: Any, hermes_home: str = "") -> dict[str, Any]:
-    from .externalize import get_large_output_storage_dir
+    from .externalize import _read_payload
 
     storage_dir = get_large_output_storage_dir(config, hermes_home=hermes_home, create=False)
     count = 0
     total_bytes = 0
+    damaged = 0
     total_chars = 0
     latest_path = ""
     latest_mtime = 0.0
     if storage_dir.exists() and storage_dir.is_dir():
         for path in storage_dir.glob("*.json"):
             if not path.is_file():
+                damaged += 1
                 continue
             count += 1
             try:
@@ -677,11 +678,12 @@ def externalized_payload_stats(config: Any, hermes_home: str = "") -> dict[str, 
                 if stat.st_mtime > latest_mtime:
                     latest_mtime = stat.st_mtime
                     latest_path = str(path)
-                payload = json.loads(path.read_text(encoding="utf-8"))
+                payload = _read_payload(path)
                 total_chars += int(payload.get("content_chars") or len(payload.get("content", "") or ""))
             except Exception:
-                continue
+                damaged += 1
     return {
+        **({"externalized_payload_damaged": damaged} if damaged else {}),
         "externalized_payload_dir": str(storage_dir),
         "externalized_payload_count": count,
         "externalized_payload_bytes": total_bytes,

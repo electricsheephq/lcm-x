@@ -42,7 +42,6 @@ def test_newest_placeholder_is_changed_result_after_user_restamp(
         large_output_externalization_enabled=False,
         large_output_active_replay_stubbing_enabled=False,
         temporal_rollups_enabled=False, embeddings_enabled=False,
-        deferred_maintenance_enabled=False,
     ) as engine:
         rows = u1_rows()
         engine.ingest(deepcopy(rows))

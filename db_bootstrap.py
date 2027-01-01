@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import errno
 import json
-from functools import lru_cache
 import logging
 import math
 import os
@@ -23,9 +22,10 @@ import types
 import unicodedata
 import uuid
 import weakref
-from contextlib import closing, contextmanager, suppress
+from contextlib import closing, contextmanager, nullcontext, suppress
+from contextvars import ContextVar
 from pathlib import Path
-from typing import Iterable, Sequence
+from typing import Callable, Iterable, Sequence
 from urllib.parse import unquote
 
 try:
@@ -61,6 +61,13 @@ def rotation_predecessor_session_ids(
         return json.loads(row[0]) if row and row[0] else None
 
     return walk_rotation_predecessors(read_metadata, session_id, max_hops)
+
+
+SESSION_BEGAN_SINCE_KEY = "session_began_since"  # when this store wrote its first note of the next kind
+
+
+def session_began_key(session_id: str) -> str:
+    return f"session_began:{session_id}"
 
 
 def session_route_names_key(session_id: str) -> str:
@@ -154,6 +161,10 @@ class ExternalContentFtsSpec:
         indexed_column: str,
         trigger_sqls: Sequence[str],
         tokenize: str = "",
+        state_key: str = "fts_stem",
+        partial: bool = False,
+        write_lock=None,
+        setup_sql: str = "",
     ) -> None:
         self.table_name = table_name
         self.content_table = content_table
@@ -161,6 +172,11 @@ class ExternalContentFtsSpec:
         self.indexed_column = indexed_column
         self.trigger_sqls = tuple(trigger_sqls)
         self.tokenize = tokenize
+        # The optional indexes built in the background (stem, trigram): the prefix of their metadata keys, whether
+        # ``content_table`` holds only some of the messages, and what must exist before the index.
+        self.state_key = state_key
+        self.partial, self.write_lock = partial, write_lock
+        self.setup_sql = setup_sql
 
 
 def _is_sqlite_lock_error(exc: BaseException) -> bool:
@@ -189,7 +205,26 @@ def _is_sqlite_lock_error(exc: BaseException) -> bool:
     return False
 
 
-class HeldCheckpointConnection(sqlite3.Connection):
+class StoreConnection(sqlite3.Connection):
+    """A connection that can write to the store. Our own check of a word index gives way to what it writes (#4119)."""
+
+    def execute(self, sql, *args):
+        if _running_integrity_scans:
+            _stop_the_check_for(self, sql)
+        return super().execute(sql, *args)
+
+    def executemany(self, sql, *args):
+        if _running_integrity_scans:
+            _stop_the_check_for(self, sql)
+        return super().executemany(sql, *args)
+
+    def executescript(self, sql):
+        if _running_integrity_scans:
+            _stop_the_check_for(self, sql)
+        return super().executescript(sql)
+
+
+class HeldCheckpointConnection(StoreConnection):
     """A writer on an SQLite with the WAL-reset bug (#1085).
 
     There, a checkpoint that starts while another connection commits can skip part of the WAL, and the
@@ -283,14 +318,24 @@ _StoreLocks = dict[_File, tuple[int, int]]  # a store's files, each with the pla
 _store_locks: list[_StoreLocks] = []  # one entry for each store that this process has open
 _store_lock_names: dict[int, frozenset[str]] = {}  # keyed by the identity of each locks record
 _configured_store_names: set[str] = set()  # names this copy opens, even if it has no locks on them
-_store_locks_guard = threading.RLock()  # reentrant: a garbage collection while it is held can close a store
-_inherited_files: set[_File] = set()  # in a forked process: the files that its parent had locked
+
+
+# Unlocking touches every handle in the process. Keep each import's audit check local, but decide the last close together.
+def _process_lock_state():
+    name = "_lcm_x_store_owners"
+    state = sys.modules.setdefault(name, types.ModuleType(name))
+    return vars(state).setdefault(str(os.getpid()), (threading.RLock(), {}, set()))
+
+
+_store_locks_guard, _process_owners, _inherited_files = _process_lock_state()
 
 
 def _forget_inherited_store_locks() -> None:
     """In a forked process: SQLite's handles are its parent's too, and an unlock here would unlock them for the parent."""
-    global _store_locks_guard
-    _store_locks_guard = threading.RLock()  # another thread may have held it at that moment
+    global _store_locks_guard, _process_owners, _inherited_files
+    inherited = _inherited_files
+    _store_locks_guard, _process_owners, _inherited_files = _process_lock_state()
+    _inherited_files.update(inherited)
     registry = sys.modules.get(_AUDIT_REGISTRY)
     if registry is not None:
         registry.guard = threading.RLock()
@@ -378,6 +423,7 @@ def hold_store_locks(conn: sqlite3.Connection, path: str, locks: _StoreLocks) ->
         ) if name)
         with _store_locks_guard:
             _store_locks.append(locks)
+            _process_owners[id(locks)] = locks
             _store_lock_names[id(locks)] = names
             _watch_for_replaced_stores()
             locks.update(files)  # before the first lock is set: the close cleans up after an interrupt
@@ -396,8 +442,9 @@ def release_store_locks(locks: _StoreLocks) -> None:
     with _store_locks_guard:
         _store_locks[:] = [other for other in _store_locks if other is not locks]
         _store_lock_names.pop(id(locks), None)
+        _process_owners.pop(id(locks), None)
         last = {file: place for file, place in locks.items()
-                if file not in _inherited_files and not any(file in other for other in _store_locks)}
+                if file not in _inherited_files and not any(file in other for other in list(_process_owners.values()))}
         if last:
             with suppress(OSError):
                 _lock_handles(last, fcntl.F_UNLCK)
@@ -543,20 +590,16 @@ def _watch_for_replaced_stores() -> None:
         _watching_for_replaced_stores = True
 
 
-class _LinkedStoreConnection(sqlite3.Connection):
-    """Retains the opening name when SQLite and the store use the resolved path."""
-
-
 def writer_connection(database: str, **kwargs) -> sqlite3.Connection:
     """``sqlite3.connect`` for a connection that can write to the store."""
     register_store_check_name(database)
     linked = os.path.islink(database)
     affected = sqlite_wal_reset_affected()
-    if not affected and (not linked or "factory" in kwargs):
+    if not affected and "factory" in kwargs:
         return sqlite3.connect(database, **kwargs)
-    factory = HeldCheckpointConnection if affected else _LinkedStoreConnection
+    factory = HeldCheckpointConnection if affected else StoreConnection
     conn = sqlite3.connect(database, factory=factory, **kwargs)
-    if linked:
+    if linked:  # SQLite and the store use the resolved path; keep the name it was opened by
         conn._lcm_opened_name = os.path.basename(os.fsdecode(database))
     if affected:
         conn.execute("PRAGMA wal_autocheckpoint=0")
@@ -564,7 +607,72 @@ def writer_connection(database: str, **kwargs) -> sqlite3.Connection:
     return conn
 
 
-def held_checkpoint(conn: sqlite3.Connection, wait: float = 0.2, mode: str = "PASSIVE") -> None:
+_REQUIRE_EXISTING_DB: ContextVar[bool | Callable[[], bool]] = ContextVar(
+    "lcm_require_existing_db", default=False,
+)
+_SUPPRESS_BACKGROUND_DB_WORKERS: ContextVar[bool | Callable[[], bool]] = ContextVar(
+    "lcm_suppress_background_db_workers", default=False,
+)
+
+
+def require_existing_db() -> bool:
+    """True inside a bounded existing-only first-open scope (e.g., unloaded lazy clone)."""
+    val = _REQUIRE_EXISTING_DB.get()
+    return bool(val()) if callable(val) else bool(val)
+
+
+def background_db_workers_suppressed() -> bool:
+    """True inside a bounded scope that must not spawn detached FTS/stem daemon threads."""
+    val = _SUPPRESS_BACKGROUND_DB_WORKERS.get()
+    return bool(val()) if callable(val) else bool(val)
+
+
+@contextmanager
+def existing_db_only(predicate: Callable[[], bool] | None = None):
+    """Force SQLite opens in this context to fail atomically if the target file is absent."""
+    token = _REQUIRE_EXISTING_DB.set(predicate if callable(predicate) else True)
+    try:
+        yield
+    finally:
+        _REQUIRE_EXISTING_DB.reset(token)
+
+
+@contextmanager
+def suppress_background_db_workers(predicate: Callable[[], bool] | None = None):
+    """Skip spawning detached FTS integrity/stem daemon threads during unloaded ephemeral opens."""
+    token = _SUPPRESS_BACKGROUND_DB_WORKERS.set(predicate if callable(predicate) else True)
+    try:
+        yield
+    finally:
+        _SUPPRESS_BACKGROUND_DB_WORKERS.reset(token)
+
+
+def existing_sqlite_target(path: str | Path) -> tuple[str, bool]:
+    """Return ``(connect_target, use_uri)`` for opening an existing SQLite file without creating it.
+
+    Uses an atomic ``?mode=rw`` URI for POSIX paths, local Windows drive paths
+    (``file:///...``), and Windows UNC paths (rewritten from ``file://host/share/...``
+    to empty-authority ``file:////host/share/...`` so SQLite's win32 VFS opens the
+    UNC file atomically with ``?mode=rw`` without ``invalid uri authority``).
+    """
+    raw = str(path)
+    if raw == ":memory:":
+        return raw, False
+    candidate = Path(path)
+    if not candidate.is_file():
+        raise sqlite3.OperationalError(f"unable to open database file: {raw}")
+    try:
+        uri = candidate.resolve().as_uri()
+    except ValueError:
+        return raw, False
+    if uri.startswith("file:///"):
+        return f"{uri}?mode=rw", True
+    if uri.startswith("file://"):
+        return f"file:////{uri[len('file://'):]}?mode=rw", True
+    return raw, False
+
+
+def held_checkpoint(conn: sqlite3.Connection, wait: float = 0.2, mode: str = "PASSIVE") -> bool:
     """Checkpoint. With the WAL-reset bug: PASSIVE, and only while a private connection holds the write lock.
 
     A busy write lock skips the checkpoint. It never runs without the lock, as a TRUNCATE could after its wait.
@@ -572,18 +680,22 @@ def held_checkpoint(conn: sqlite3.Connection, wait: float = 0.2, mode: str = "PA
     wait for the lock, and a checkpoint on ``conn`` would wait for that write.
     """
     if not sqlite_wal_reset_affected():
-        conn.execute(f"PRAGMA wal_checkpoint({mode})")
-        return
+        busy, pages, copied = conn.execute(f"PRAGMA wal_checkpoint({mode})").fetchone()
+        return not busy and pages == copied
     path = getattr(conn, "_lcm_path", "")
     if conn.in_transaction or not path:
-        return
-    # mode=rw: a store that was moved away is not created again.
-    uri, options = f"{Path(path).as_uri()}?mode=rw", {"uri": True, "timeout": wait, "isolation_level": None}
-    with closing(sqlite3.connect(uri, **options)) as holder, closing(sqlite3.connect(uri, **options)) as checkpointer:
+        return False
+    # Existing-file open: a store that was moved away is not created again, and UNC paths stay valid.
+    target, use_uri = existing_sqlite_target(path)
+    options = {"timeout": wait, "isolation_level": None}
+    if use_uri:
+        options["uri"] = True
+    with closing(sqlite3.connect(target, **options)) as holder, closing(sqlite3.connect(target, **options)) as checkpointer:
         holder.execute("PRAGMA wal_autocheckpoint=0")
         holder.execute("BEGIN IMMEDIATE")
         try:
-            checkpointer.execute("PRAGMA wal_checkpoint(PASSIVE)")
+            busy, pages, copied = checkpointer.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+            return not busy and pages == copied
         finally:
             holder.execute("ROLLBACK")
 
@@ -820,10 +932,9 @@ _KNOWN_FEATURE_TABLE_PREFIXES = (
     "lcm_rollup",
     "lcm_embedding",
     "lcm_chunk",
-    "lcm_assertion",
     "lcm_query",
     "lcm_trajectory",
-    "lcm_entit", "lcm_memory_",
+    "lcm_assertion", "lcm_entit", "lcm_memory_",  # removed in v0.36.0: older stores keep the tables; nothing judges or drops them
     "summary_node_provenance",  # #441 per-node level/model sidecar, not a derived cache
 )
 
@@ -860,14 +971,9 @@ _INTERIM_FEATURE_FAMILIES: tuple[dict[str, str], ...] = (
         "prefix": "lcm_chunk",
         "rebuild_hint": "derived chunk cache — re-run `/lcm embed backfill --corpus chunks --apply`",
     },
-    {
-        "name": "assertion",
-        "prefix": "lcm_assertion",
-        "rebuild_hint": "derived assertion state — re-run the bounded assertion rebuild workflow",
-    },
 )
 
-_PRESERVED_FEATURE_FAMILIES = ("lcm_query", "lcm_trajectory", "lcm_entit", "lcm_memory_")
+_PRESERVED_FEATURE_FAMILIES = ("lcm_query", "lcm_trajectory")
 
 
 def _family_verifier(prefix: str):
@@ -880,10 +986,6 @@ def _family_verifier(prefix: str):
         return verify_embedding_schema
     if prefix == "lcm_chunk":
         return verify_chunk_schema
-    if prefix in ("lcm_entit", "lcm_memory_"):
-        return verify_entity_schema
-    if prefix == "lcm_assertion":
-        return verify_assertion_schema
     if prefix == "lcm_query":
         from .query_view_store import _verify_query_view_schema
 
@@ -911,28 +1013,9 @@ _NEWER_BUILD_FINDING_PREFIXES = (
     "unexpected-trigger:",
 )
 
-# The assertion family has no shipped legacy shape. A same-name table, index,
-# or trigger whose semantics differ from this build therefore cannot be safely
-# identified as an early, rebuildable variant: it may belong to a future build.
-# Missing assertion objects remain an allowlisted interim signature, while
-# malformed same-name objects fail closed and are never dropped by downgrade
-# remediation. Older embedding/chunk families retain their established rename
-# handling.
-_ASSERTION_NEWER_BUILD_FINDING_PREFIXES = (
-    "malformed table:",
-    "malformed index:",
-    "malformed trigger:",
-)
-
-
-def _family_reports_newer_shape(
-    findings: Iterable[str], *, family_prefix: str | None = None
-) -> bool:
+def _family_reports_newer_shape(findings: Iterable[str]) -> bool:
     """True when verifier findings cannot be safely treated as an early shape."""
-    prefixes = _NEWER_BUILD_FINDING_PREFIXES
-    if family_prefix == "lcm_assertion":
-        prefixes += _ASSERTION_NEWER_BUILD_FINDING_PREFIXES
-    return any(str(finding).startswith(prefixes) for finding in findings)
+    return any(str(finding).startswith(_NEWER_BUILD_FINDING_PREFIXES) for finding in findings)
 
 
 def _user_table_names(conn: sqlite3.Connection) -> set[str]:
@@ -995,8 +1078,8 @@ def classify_version_mismatch(conn: sqlite3.Connection) -> str:
     # The feature table's *internal* shape is intentionally NOT checked here — an
     # early-variant feature table is still an interim stamp, repaired on apply.
     allowed = set(_V5_CORE_TABLE_COLUMNS) | set(_V5_CORE_PRESENCE_ONLY)
-    allowed.add("messages_fts_stem")
-    for fts in (*_V5_CORE_PRESENCE_ONLY, "messages_fts_stem"):
+    allowed.update(("messages_fts_stem", "messages_fts_tri"))
+    for fts in (*_V5_CORE_PRESENCE_ONLY, "messages_fts_stem", "messages_fts_tri"):
         allowed.update(get_fts_shadow_table_names(fts))
     for table in tables:
         if table in allowed:
@@ -1024,7 +1107,7 @@ def classify_version_mismatch(conn: sqlite3.Connection) -> str:
             findings = verify(conn)
         except sqlite3.DatabaseError:
             return VERSION_MISMATCH_GENUINELY_NEWER
-        if _family_reports_newer_shape(findings, family_prefix=prefix):
+        if _family_reports_newer_shape(findings):
             return VERSION_MISMATCH_GENUINELY_NEWER
 
     # Query views and trajectories are preserved source/derived records, not
@@ -1073,7 +1156,7 @@ def _interim_family_drops(conn: sqlite3.Connection) -> list[dict[str, object]]:
         if not findings:
             # Verifier clean — the family is at the final shape; keep it.
             continue
-        if _family_reports_newer_shape(findings, family_prefix=prefix):
+        if _family_reports_newer_shape(findings):
             # An extra/unknown column is a newer-build signature, never an early
             # interim variant — never drop it (defense in depth; the DB is
             # already classified genuinely-newer and remediation has refused).
@@ -2463,583 +2546,6 @@ def verify_chunk_schema(conn: sqlite3.Connection) -> list[str]:
     return sorted(set(errors))
 
 
-ASSERTION_MIGRATION_STEP = "assertion_store_v1"
-
-_ASSERTION_TABLE_COLUMNS: dict[str, frozenset[str]] = {
-    "lcm_assertion_sources": frozenset({
-        "source_store_id", "extraction_version", "source_content_sha256",
-        "source_session_id", "source_role", "source_name", "source_timestamp",
-        "candidate_digest", "assertion_count", "relation_count", "processed_at",
-        "invalidated_at", "invalidation_reason",
-    }),
-    "lcm_assertions": frozenset({
-        "assertion_id", "source_store_id", "extraction_version",
-        "source_content_sha256", "subject_key", "predicate_key", "object_json",
-        "value_text", "kind", "polarity", "strength", "scope_key",
-        "speaker_role", "observed_at", "event_at", "valid_from", "valid_to",
-        "source_span_start", "source_span_end", "source_quote", "confidence",
-        "created_at",
-    }),
-    "lcm_assertion_relations": frozenset({
-        "relation_id", "source_store_id", "extraction_version",
-        "source_content_sha256", "from_assertion_id", "relation_type",
-        "to_assertion_id", "source_span_start", "source_span_end",
-        "source_quote", "confidence", "created_at",
-    }),
-}
-
-_ASSERTION_INDEX_SHAPES: dict[
-    str,
-    tuple[str, tuple[tuple[str, int], ...], int, int, str | None],
-] = {
-    "idx_lcm_assertion_sources_current": (
-        "lcm_assertion_sources",
-        (("source_store_id", 0), ("extraction_version", 0)),
-        1,
-        1,
-        "invalidated_atisnull",
-    ),
-    "idx_lcm_assertions_source": (
-        "lcm_assertions",
-        (
-            ("source_store_id", 0),
-            ("extraction_version", 0),
-            ("source_content_sha256", 0),
-        ),
-        0,
-        0,
-        None,
-    ),
-    "idx_lcm_assertions_state": (
-        "lcm_assertions",
-        (
-            ("subject_key", 0),
-            ("predicate_key", 0),
-            ("kind", 0),
-            ("scope_key", 0),
-            ("observed_at", 1),
-        ),
-        0,
-        0,
-        None,
-    ),
-    "idx_lcm_assertion_relations_source": (
-        "lcm_assertion_relations",
-        (
-            ("source_store_id", 0),
-            ("extraction_version", 0),
-            ("source_content_sha256", 0),
-        ),
-        0,
-        0,
-        None,
-    ),
-    "idx_lcm_assertion_relations_from": (
-        "lcm_assertion_relations",
-        (("from_assertion_id", 0), ("relation_type", 0)),
-        0,
-        0,
-        None,
-    ),
-    "idx_lcm_assertion_relations_to": (
-        "lcm_assertion_relations",
-        (("to_assertion_id", 0), ("relation_type", 0)),
-        0,
-        0,
-        None,
-    ),
-}
-
-_ASSERTION_TRIGGER_FRAGMENTS: dict[str, tuple[str, ...]] = {
-    "lcm_assertion_source_insert_guard": (
-        "before insert on lcm_assertion_sources",
-        "from messages",
-        "coalesce(m.observed_at, m.timestamp) = new.source_timestamp",
-        "raise(abort, 'assertion source row is missing or metadata changed')",
-    ),
-    "lcm_assertion_row_insert_guard": (
-        "before insert on lcm_assertions",
-        "join lcm_assertion_sources",
-        "substr(coalesce(m.content, ''), new.source_span_start + 1",
-        "raise(abort, 'assertion source provenance mismatch')",
-    ),
-    "lcm_assertion_relation_insert_guard": (
-        "before insert on lcm_assertion_relations",
-        "from lcm_assertions",
-        "join lcm_assertion_sources",
-        "raise(abort, 'assertion relation provenance mismatch')",
-    ),
-    "lcm_assertion_message_update": (
-        "after update of content on messages",
-        "invalidation_reason = 'source_updated'",
-    ),
-    "lcm_assertion_message_delete": (
-        "after delete on messages",
-        "invalidation_reason = 'source_deleted'",
-    ),
-    "lcm_assertion_source_delete": (
-        "after delete on lcm_assertion_sources",
-        "delete from lcm_assertion_relations",
-        "delete from lcm_assertions",
-    ),
-}
-
-
-@lru_cache(maxsize=1)
-def _assertion_schema_statements() -> dict[str, str]:
-    """Keep initialization and schema verification on the same DDL contract."""
-    schema_sql = """
-        CREATE TABLE IF NOT EXISTS lcm_assertion_sources (
-            source_store_id INTEGER NOT NULL,
-            extraction_version TEXT NOT NULL
-                CHECK(length(trim(extraction_version)) BETWEEN 1 AND 128),
-            source_content_sha256 TEXT NOT NULL
-                CHECK(length(source_content_sha256) = 64),
-            source_session_id TEXT NOT NULL,
-            source_role TEXT NOT NULL,
-            source_name TEXT NOT NULL DEFAULT '',
-            source_timestamp REAL NOT NULL,
-            candidate_digest TEXT NOT NULL CHECK(length(candidate_digest) = 64),
-            assertion_count INTEGER NOT NULL DEFAULT 0 CHECK(assertion_count >= 0),
-            relation_count INTEGER NOT NULL DEFAULT 0 CHECK(relation_count >= 0),
-            processed_at REAL NOT NULL DEFAULT (strftime('%s','now')),
-            invalidated_at REAL,
-            invalidation_reason TEXT,
-            PRIMARY KEY(source_store_id, extraction_version, source_content_sha256),
-            CHECK(
-                (invalidated_at IS NULL AND invalidation_reason IS NULL)
-                OR (invalidated_at IS NOT NULL AND length(trim(invalidation_reason)) > 0)
-            )
-        );
-
-        CREATE UNIQUE INDEX IF NOT EXISTS idx_lcm_assertion_sources_current
-            ON lcm_assertion_sources(source_store_id, extraction_version)
-            WHERE invalidated_at IS NULL;
-
-        CREATE TABLE IF NOT EXISTS lcm_assertions (
-            assertion_id TEXT PRIMARY KEY CHECK(length(assertion_id) = 64),
-            source_store_id INTEGER NOT NULL,
-            extraction_version TEXT NOT NULL,
-            source_content_sha256 TEXT NOT NULL CHECK(length(source_content_sha256) = 64),
-            subject_key TEXT NOT NULL CHECK(length(trim(subject_key)) > 0),
-            predicate_key TEXT NOT NULL CHECK(length(trim(predicate_key)) > 0),
-            object_json TEXT NOT NULL,
-            value_text TEXT NOT NULL DEFAULT '',
-            kind TEXT NOT NULL CHECK(kind IN (
-                'fact', 'event', 'preference', 'recommendation', 'commitment',
-                'action', 'status', 'quotation'
-            )),
-            polarity TEXT NOT NULL CHECK(polarity IN ('positive', 'negative', 'unknown')),
-            strength REAL CHECK(strength IS NULL OR (strength >= 0.0 AND strength <= 1.0)),
-            scope_key TEXT NOT NULL DEFAULT '',
-            speaker_role TEXT NOT NULL DEFAULT '',
-            observed_at REAL NOT NULL,
-            event_at REAL,
-            valid_from REAL,
-            valid_to REAL,
-            source_span_start INTEGER NOT NULL CHECK(source_span_start >= 0),
-            source_span_end INTEGER NOT NULL CHECK(source_span_end > source_span_start),
-            source_quote TEXT NOT NULL,
-            confidence REAL NOT NULL CHECK(confidence >= 0.0 AND confidence <= 1.0),
-            created_at REAL NOT NULL DEFAULT (strftime('%s','now')),
-            CHECK(valid_from IS NULL OR valid_to IS NULL OR valid_to > valid_from)
-        );
-
-        CREATE INDEX IF NOT EXISTS idx_lcm_assertions_source
-            ON lcm_assertions(source_store_id, extraction_version, source_content_sha256);
-        CREATE INDEX IF NOT EXISTS idx_lcm_assertions_state
-            ON lcm_assertions(subject_key, predicate_key, kind, scope_key, observed_at DESC);
-
-        CREATE TABLE IF NOT EXISTS lcm_assertion_relations (
-            relation_id TEXT PRIMARY KEY CHECK(length(relation_id) = 64),
-            source_store_id INTEGER NOT NULL,
-            extraction_version TEXT NOT NULL,
-            source_content_sha256 TEXT NOT NULL CHECK(length(source_content_sha256) = 64),
-            from_assertion_id TEXT NOT NULL,
-            relation_type TEXT NOT NULL CHECK(relation_type IN (
-                'confirms', 'supersedes', 'contradicts', 'narrows', 'weakens',
-                'reverses', 'cancels', 'fulfills', 'quotes'
-            )),
-            to_assertion_id TEXT NOT NULL,
-            source_span_start INTEGER NOT NULL CHECK(source_span_start >= 0),
-            source_span_end INTEGER NOT NULL CHECK(source_span_end > source_span_start),
-            source_quote TEXT NOT NULL,
-            confidence REAL NOT NULL CHECK(confidence >= 0.0 AND confidence <= 1.0),
-            created_at REAL NOT NULL DEFAULT (strftime('%s','now')),
-            CHECK(from_assertion_id <> to_assertion_id)
-        );
-
-        CREATE INDEX IF NOT EXISTS idx_lcm_assertion_relations_source
-            ON lcm_assertion_relations(source_store_id, extraction_version, source_content_sha256);
-        CREATE INDEX IF NOT EXISTS idx_lcm_assertion_relations_from
-            ON lcm_assertion_relations(from_assertion_id, relation_type);
-        CREATE INDEX IF NOT EXISTS idx_lcm_assertion_relations_to
-            ON lcm_assertion_relations(to_assertion_id, relation_type);
-
-        CREATE TRIGGER IF NOT EXISTS lcm_assertion_source_insert_guard
-        BEFORE INSERT ON lcm_assertion_sources
-        WHEN NOT EXISTS (
-            SELECT 1 FROM messages AS m
-            WHERE m.store_id = NEW.source_store_id
-              AND m.session_id = NEW.source_session_id
-              AND m.role = NEW.source_role
-              AND m.source = NEW.source_name
-              AND COALESCE(m.observed_at, m.timestamp) = NEW.source_timestamp
-        )
-        BEGIN
-            SELECT RAISE(ABORT, 'assertion source row is missing or metadata changed');
-        END;
-
-        CREATE TRIGGER IF NOT EXISTS lcm_assertion_row_insert_guard
-        BEFORE INSERT ON lcm_assertions
-        WHEN NOT EXISTS (
-            SELECT 1
-            FROM messages AS m
-            JOIN lcm_assertion_sources AS s
-              ON s.source_store_id = NEW.source_store_id
-             AND s.extraction_version = NEW.extraction_version
-             AND s.source_content_sha256 = NEW.source_content_sha256
-             AND s.invalidated_at IS NULL
-            WHERE m.store_id = NEW.source_store_id
-              AND NEW.source_span_end <= length(coalesce(m.content, ''))
-              AND substr(
-                    coalesce(m.content, ''),
-                    NEW.source_span_start + 1,
-                    NEW.source_span_end - NEW.source_span_start
-                  ) = NEW.source_quote
-        )
-        BEGIN
-            SELECT RAISE(ABORT, 'assertion source provenance mismatch');
-        END;
-
-        CREATE TRIGGER IF NOT EXISTS lcm_assertion_relation_insert_guard
-        BEFORE INSERT ON lcm_assertion_relations
-        WHEN NOT EXISTS (
-            SELECT 1
-            FROM messages AS m
-            JOIN lcm_assertion_sources AS s
-              ON s.source_store_id = NEW.source_store_id
-             AND s.extraction_version = NEW.extraction_version
-             AND s.source_content_sha256 = NEW.source_content_sha256
-             AND s.invalidated_at IS NULL
-            WHERE m.store_id = NEW.source_store_id
-              AND NEW.source_span_end <= length(coalesce(m.content, ''))
-              AND substr(
-                    coalesce(m.content, ''),
-                    NEW.source_span_start + 1,
-                    NEW.source_span_end - NEW.source_span_start
-                  ) = NEW.source_quote
-              AND EXISTS (
-                    SELECT 1
-                    FROM lcm_assertions AS endpoint
-                    JOIN lcm_assertion_sources AS endpoint_source
-                      ON endpoint_source.source_store_id = endpoint.source_store_id
-                     AND endpoint_source.extraction_version = endpoint.extraction_version
-                     AND endpoint_source.source_content_sha256 = endpoint.source_content_sha256
-                     AND endpoint_source.invalidated_at IS NULL
-                    WHERE endpoint.assertion_id = NEW.from_assertion_id
-                  )
-              AND EXISTS (
-                    SELECT 1
-                    FROM lcm_assertions AS endpoint
-                    JOIN lcm_assertion_sources AS endpoint_source
-                      ON endpoint_source.source_store_id = endpoint.source_store_id
-                     AND endpoint_source.extraction_version = endpoint.extraction_version
-                     AND endpoint_source.source_content_sha256 = endpoint.source_content_sha256
-                     AND endpoint_source.invalidated_at IS NULL
-                    WHERE endpoint.assertion_id = NEW.to_assertion_id
-                  )
-        )
-        BEGIN
-            SELECT RAISE(ABORT, 'assertion relation provenance mismatch');
-        END;
-
-        CREATE TRIGGER IF NOT EXISTS lcm_assertion_message_update
-        AFTER UPDATE OF content ON messages
-        WHEN OLD.content IS NOT NEW.content
-        BEGIN
-            UPDATE lcm_assertion_sources
-               SET invalidated_at = CAST(strftime('%s','now') AS REAL),
-                   invalidation_reason = 'source_updated'
-             WHERE source_store_id = OLD.store_id
-               AND invalidated_at IS NULL;
-        END;
-
-        CREATE TRIGGER IF NOT EXISTS lcm_assertion_message_delete
-        AFTER DELETE ON messages
-        BEGIN
-            UPDATE lcm_assertion_sources
-               SET invalidated_at = CAST(strftime('%s','now') AS REAL),
-                   invalidation_reason = 'source_deleted'
-             WHERE source_store_id = OLD.store_id
-               AND invalidated_at IS NULL;
-        END;
-
-        CREATE TRIGGER IF NOT EXISTS lcm_assertion_source_delete
-        AFTER DELETE ON lcm_assertion_sources
-        BEGIN
-            DELETE FROM lcm_assertion_relations
-             WHERE (
-                    source_store_id = OLD.source_store_id
-                AND extraction_version = OLD.extraction_version
-                AND source_content_sha256 = OLD.source_content_sha256
-             )
-                OR from_assertion_id IN (
-                    SELECT assertion_id FROM lcm_assertions
-                     WHERE source_store_id = OLD.source_store_id
-                       AND extraction_version = OLD.extraction_version
-                       AND source_content_sha256 = OLD.source_content_sha256
-                )
-                OR to_assertion_id IN (
-                    SELECT assertion_id FROM lcm_assertions
-                     WHERE source_store_id = OLD.source_store_id
-                       AND extraction_version = OLD.extraction_version
-                       AND source_content_sha256 = OLD.source_content_sha256
-                );
-            DELETE FROM lcm_assertions
-             WHERE source_store_id = OLD.source_store_id
-               AND extraction_version = OLD.extraction_version
-               AND source_content_sha256 = OLD.source_content_sha256;
-        END;
-        """
-    statements = {}
-    statement = ""
-    for line in schema_sql.splitlines(keepends=True):
-        statement += line
-        if sqlite3.complete_statement(statement):
-            match = re.match(
-                r"\s*CREATE (?:TABLE|(?:UNIQUE )?INDEX|TRIGGER) IF NOT EXISTS (\w+)",
-                statement,
-            )
-            assert match is not None
-            statements[match[1]] = statement.strip()
-            statement = ""
-    assert not statement.strip()
-    return statements
-
-
-def ensure_assertion_tables(conn: sqlite3.Connection) -> None:
-    """Materialize missing assertion objects; replace the source guard atomically."""
-    statements = _assertion_schema_statements()
-    guard = "lcm_assertion_source_insert_guard"
-
-    def pending() -> list[str]:
-        placeholders = ",".join("?" for _ in statements)
-        existing = dict(conn.execute(
-            f"SELECT name, sql FROM sqlite_master WHERE name IN ({placeholders})",
-            tuple(statements),
-        ).fetchall())
-        # Only the source-time guard has an in-place upgrade. Other malformed
-        # objects remain untouched and are rejected by verify_assertion_schema.
-        return [
-            name for name, sql in statements.items()
-            if name not in existing or (
-                name == guard
-                and _normalize_trigger_sql(existing[name]) != _normalize_trigger_sql(sql)
-            )
-        ]
-
-    if not pending():
-        return
-    # Do not use executescript here: its implicit commit would expose the gap
-    # between the DROP and CREATE to concurrent assertion/FTS connections.
-    conn.execute("BEGIN IMMEDIATE")
-    try:
-        # Another opener may have completed initialization while we waited.
-        for name in pending():
-            if name == guard:
-                conn.execute(f"DROP TRIGGER IF EXISTS {guard}")
-            conn.execute(statements[name])
-        conn.commit()
-    except BaseException:
-        conn.rollback()
-        raise
-
-
-@lru_cache(maxsize=1)
-def _expected_assertion_schema_contract() -> tuple[
-    dict[str, tuple[tuple[object, ...], ...]],
-    dict[str, frozenset[str]],
-    dict[str, str],
-]:
-    """Build the exact contract from this build's own idempotent DDL."""
-    scratch = sqlite3.connect(":memory:")
-    try:
-        scratch.execute(
-            """
-            CREATE TABLE messages(
-                store_id INTEGER PRIMARY KEY,
-                session_id TEXT NOT NULL,
-                source TEXT DEFAULT '',
-                role TEXT NOT NULL,
-                content TEXT,
-                timestamp REAL NOT NULL
-            )
-            """
-        )
-        ensure_assertion_tables(scratch)
-        table_shapes = {
-            table: tuple(
-                (
-                    str(row[1]),
-                    str(row[2]).upper(),
-                    int(row[3]),
-                    int(row[5]),
-                    None if row[4] is None else str(row[4]).lower(),
-                )
-                for row in scratch.execute(f"PRAGMA table_info({table})")
-            )
-            for table in _ASSERTION_TABLE_COLUMNS
-        }
-        table_checks = {
-            table: frozenset(_sql_check_expressions(str(row[0] or "")))
-            for table in _ASSERTION_TABLE_COLUMNS
-            if (
-                row := scratch.execute(
-                    "SELECT sql FROM sqlite_master WHERE type='table' AND name=?",
-                    (table,),
-                ).fetchone()
-            )
-        }
-        trigger_sql = {
-            str(row[0]): re.sub(r"\s+", "", str(row[1] or "").lower()).rstrip(";")
-            for row in scratch.execute(
-                "SELECT name, sql FROM sqlite_master "
-                "WHERE type='trigger' AND name LIKE 'lcm_assertion%'"
-            )
-        }
-        return table_shapes, table_checks, trigger_sql
-    finally:
-        scratch.close()
-
-
-def verify_assertion_schema(conn: sqlite3.Connection) -> list[str]:
-    """Return shape findings for the optional assertion tables and triggers."""
-    findings: list[str] = []
-    expected_table_shapes, expected_table_checks, expected_trigger_sql = (
-        _expected_assertion_schema_contract()
-    )
-    present_assertion_tables = {
-        str(row[0])
-        for row in conn.execute(
-            "SELECT name FROM sqlite_master "
-            "WHERE type='table' AND name LIKE 'lcm_assertion%'"
-        )
-    }
-    present_assertion_indexes = {
-        str(row[0])
-        for row in conn.execute(
-            "SELECT name FROM sqlite_master "
-            "WHERE type='index' AND name LIKE 'idx_lcm_assertion%'"
-        )
-    }
-    present_assertion_triggers = {
-        str(row[0])
-        for row in conn.execute(
-            "SELECT name FROM sqlite_master "
-            "WHERE type='trigger' AND name LIKE 'lcm_assertion%'"
-        )
-    }
-    for table in sorted(present_assertion_tables - set(_ASSERTION_TABLE_COLUMNS)):
-        findings.append(f"unexpected-table:{table}")
-    for index in sorted(present_assertion_indexes - set(_ASSERTION_INDEX_SHAPES)):
-        findings.append(f"unexpected-index:{index}")
-    for trigger in sorted(present_assertion_triggers - set(_ASSERTION_TRIGGER_FRAGMENTS)):
-        findings.append(f"unexpected-trigger:{trigger}")
-    for table, expected_columns in _ASSERTION_TABLE_COLUMNS.items():
-        row = conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name = ?", (table,)
-        ).fetchone()
-        if row is None:
-            findings.append(f"table:{table}")
-            continue
-        actual_columns = {
-            str(column[1]) for column in conn.execute(f"PRAGMA table_info({table})")
-        }
-        for missing in sorted(expected_columns - actual_columns):
-            findings.append(f"column:{table}.{missing}")
-        for extra in sorted(actual_columns - expected_columns):
-            findings.append(f"unexpected-column:{table}.{extra}")
-        actual_shape = tuple(
-            (
-                str(column[1]),
-                str(column[2]).upper(),
-                int(column[3]),
-                int(column[5]),
-                None if column[4] is None else str(column[4]).lower(),
-            )
-            for column in conn.execute(f"PRAGMA table_info({table})")
-        )
-        sql_row = conn.execute(
-            "SELECT sql FROM sqlite_master WHERE type='table' AND name=?", (table,)
-        ).fetchone()
-        actual_checks = frozenset(
-            _sql_check_expressions(str(sql_row[0] if sql_row else ""))
-        )
-        if (
-            actual_shape != expected_table_shapes[table]
-            or actual_checks != expected_table_checks[table]
-        ):
-            findings.append(f"malformed table:{table}")
-
-    for index, (
-        table,
-        expected_columns,
-        expected_unique,
-        expected_partial,
-        expected_predicate,
-    ) in (
-        _ASSERTION_INDEX_SHAPES.items()
-    ):
-        row = conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='index' AND name = ?", (index,)
-        ).fetchone()
-        if row is None:
-            findings.append(f"index:{index}")
-            continue
-        actual_columns = tuple(
-            (str(item[2]), int(item[3]))
-            for item in conn.execute(f"PRAGMA index_xinfo({index})")
-            if int(item[5]) == 1 and item[2] is not None
-        )
-        index_meta = {
-            str(item[1]): (int(item[2]), int(item[4]))
-            for item in conn.execute(f"PRAGMA index_list({table})")
-        }
-        sql_row = conn.execute(
-            "SELECT sql FROM sqlite_master WHERE type='index' AND name = ?", (index,)
-        ).fetchone()
-        sql = " ".join(str(sql_row[0] if sql_row else "").lower().split())
-        actual_predicate = None
-        if " where " in sql:
-            actual_predicate = re.sub(r"\s+", "", sql.split(" where ", 1)[1]).rstrip(";")
-        if (
-            actual_columns != expected_columns
-            or index_meta.get(index) != (expected_unique, expected_partial)
-            or actual_predicate != expected_predicate
-        ):
-            findings.append(f"malformed index:{index}")
-
-    for trigger, required_fragments in _ASSERTION_TRIGGER_FRAGMENTS.items():
-        row = conn.execute(
-            "SELECT sql FROM sqlite_master WHERE type='trigger' AND name = ?",
-            (trigger,),
-        ).fetchone()
-        if row is None:
-            findings.append(f"trigger:{trigger}")
-            continue
-        normalized = re.sub(r"\s+", "", str(row[0] or "").lower()).rstrip(";")
-        if (
-            normalized != expected_trigger_sql.get(trigger, "")
-            or any(
-                re.sub(r"\s+", "", fragment.lower()).rstrip(";") not in normalized
-                for fragment in required_fragments
-            )
-        ):
-            findings.append(f"malformed trigger:{trigger}")
-    return sorted(set(findings))
-
-
 def mark_migration_step_complete(conn: sqlite3.Connection, step_name: str) -> None:
     ensure_migration_state_table(conn)
     conn.execute(
@@ -3246,10 +2752,10 @@ DEFAULT_INTEGRITY_CHECK_INTERVAL_HOURS = 24.0
 
 
 def _integrity_check_interval_hours() -> float:
-    """Hours between startup FTS deep integrity-checks.
+    """Hours after which an FTS deep integrity-check is due when the store is opened.
 
-    ``0`` checks on every startup (previous behavior); a negative value never
-    checks on startup (relies on structural checks + LIKE fallback + doctor).
+    ``0``: due at every opening; a negative value: never (relies on structural
+    checks + LIKE fallback + doctor). A due check waits for a quiet time (#4119).
     """
     raw = lcm_env_get(INTEGRITY_CHECK_INTERVAL_ENV)
     if raw is None:
@@ -3300,6 +2806,30 @@ def _record_integrity_checked(
     )
 
 
+def index_check_ages(conn: sqlite3.Connection) -> dict[str, tuple[float | None, str]]:
+    """For the doctor: how many days ago the last recorded deep check of each index passed, and what keeps the next one.
+
+    ``"too large"``: a check has run in this process, and the time that we allow ourselves was too short. ``"overdue"``: one
+    is waiting for a quiet time, and the last pass is a week and one interval old or not on record. Reads only."""
+    hours, ages, path = _integrity_check_interval_hours(), {}, _database_path_for_connection(conn)
+    marks = dict(conn.execute("SELECT key, value FROM metadata WHERE key LIKE 'fts_integrity_checked_at:%'").fetchall())
+    for table in ("messages_fts", "nodes_fts"):
+        try:
+            days = max(0.0, time.time() - float(marks[f"fts_integrity_checked_at:{table}"])) / 86400
+        except (KeyError, TypeError, ValueError):
+            days = None
+        # A check becomes due when the store is opened: no waiting thread, nothing is late, also after weeks.
+        waiting = _integrity_scan_threads.get((path, table))
+        if waiting is None or not waiting.is_alive():
+            state = ""
+        elif waiting.lcm_too_long:
+            state = "too large"
+        else:
+            state = "overdue" if days is None or days * 24 > 7 * 24 + hours else ""
+        ages[table] = days, state
+    return ages
+
+
 def _should_run_integrity_check(
     conn: sqlite3.Connection, spec: ExternalContentFtsSpec, *, now: float | None = None
 ) -> bool:
@@ -3315,16 +2845,20 @@ def _should_run_integrity_check(
     return (current - last) >= hours * 3600.0
 
 
-# --- Non-blocking startup integrity scan (issue #6 / #235) -----------------
+# --- Integrity scan in quiet times (issues #6, #235, #4119) -----------------
 #
-# Even throttled, the O(index-size) FTS5 deep integrity-check still blocked the
-# bind on every cache-miss (first bind + each interval expiry): ~2min on a cold
-# production DB. When a deep check is due on the startup path we now run only the
-# cheap structural check synchronously and dispatch the deep scan to a daemon
-# thread that opens its OWN sqlite connection (never the store's — that
-# connection is not safe to drive from another thread). The background scan does
-# NOT rebuild: on corruption it records a ``fts_integrity_failed:<table>`` marker
-# that ``/lcm doctor`` surfaces, pointing operators at the explicit repair path.
+# The deep check is O(index size): minutes on a cold, very large store. It runs on
+# a daemon thread with its OWN sqlite connection (never the store's: that one is not
+# safe to drive from another thread, and an interrupted statement rolls back the
+# whole transaction of its connection). SQLite holds the store's WRITE lock for the
+# whole statement, so the opening of a store only notes that a check is due. The
+# thread starts it once nobody has written to the store for a while. It gives way as
+# soon as a connection of this process wants to write. Nothing tells us that another
+# process waits, so it also stops after INTEGRITY_SCAN_MAX_SECONDS, and an index that
+# needs longer is left to the full ``/lcm doctor``. A check that gave way is neither a pass nor a failure: it is tried again after a longer
+# quiet time, and ``/lcm doctor`` shows when the last one passed.
+# The scan does NOT rebuild: on corruption it records a ``fts_integrity_failed:<table>``
+# marker that ``/lcm doctor`` surfaces, pointing operators at the explicit repair path.
 
 BACKGROUND_INTEGRITY_ENV = "LCM_FTS_INTEGRITY_BACKGROUND"
 
@@ -3333,15 +2867,49 @@ BACKGROUND_INTEGRITY_ENV = "LCM_FTS_INTEGRITY_BACKGROUND"
 # forever behind a stamp no live thread will ever clear.
 INTEGRITY_SCAN_STALE_SECONDS = 15 * 60.0
 
-# The startup claim for a due deep scan waits at most this long for the write
-# lock before skipping the scan for this open (#622).
+# The claim for a due deep scan, and the scan itself, wait at most this long for the
+# write lock (#622). When it is taken, somebody writes: the scan waits for the next quiet time.
 INTEGRITY_SCAN_CLAIM_BUSY_TIMEOUT_MS = 50
+
+# How long nobody may have written to the store before a due scan starts.
+INTEGRITY_SCAN_QUIET_SECONDS = 60.0
+INTEGRITY_SCAN_LONGEST_QUIET_SECONDS = 3600.0  # twice as long after each try, up to this: a night always has it
+# The longest that one scan holds the write lock. Below the five seconds that another
+# process has for its last messages when it ends (_SESSION_END_SHUTDOWN_TIMEOUT_MS).
+INTEGRITY_SCAN_MAX_SECONDS = 4.0
 
 # Guards the in-process registry and the one-scan-at-a-time decision below.
 _integrity_scan_lock = threading.Lock()
 # (db_path, table_name) -> daemon Thread. Exposed so tests can join a dispatched
 # scan deterministically; entries are removed when the scan thread exits.
 _integrity_scan_threads: dict[tuple[str, str], threading.Thread] = {}
+_integrity_scan_turn = threading.Lock()  # one deep check at a time in this process; nobody waits for it
+
+
+class _RunningScan:
+    """A deep check that may hold the store's write lock now."""
+
+    def __init__(self) -> None:
+        self.thread, self.give_way, self.over = threading.get_ident(), threading.Event(), threading.Event()
+
+
+_own_scan_claims: dict[tuple[str, str], float] = {}  # the last claim of this process by (db_path, table_name)
+_running_integrity_scans: dict[str, _RunningScan] = {}  # by database path; every write of a StoreConnection looks here
+
+
+def _stop_the_check_for(conn: sqlite3.Connection, sql: str) -> None:
+    """Before a statement that may need the write lock: end our own check on this store, and wait until it let go.
+
+    The end of a transaction needs no new lock: one that has written holds it, and then no check runs."""
+    word = sql.lstrip()[:6].upper()
+    if word in ("SELECT", "SAVEPO", "RELEAS", "ROLLBA", "COMMIT") or word == "PRAGMA" and "checkpoint" not in sql:
+        return
+    scan = _running_integrity_scans.get(_database_path_for_connection(conn))
+    if scan is not None and scan.thread != threading.get_ident() and not scan.give_way.is_set():
+        scan.give_way.set()
+        # Milliseconds, and SQLite's own wait, which follows, looks again only after up to 0.1 s. Not longer: a count of all
+        # rows, at the start of the check, cannot be stopped, but it holds no lock.
+        scan.over.wait(0.1)
 
 
 def _background_integrity_enabled() -> bool:
@@ -3454,9 +3022,15 @@ def _clear_scan_started(
 
 
 def _run_background_integrity_scan(
-    db_path: str, spec: ExternalContentFtsSpec, started_at: float
-) -> None:
-    """Daemon-thread body: deep-check ``spec`` on a private connection.
+    db_path: str, spec: ExternalContentFtsSpec, started_at: float,
+    stop: threading.Event | None = None, only_if_due: bool = False,
+) -> str | None:
+    """One deep check of ``spec`` on a private connection.
+
+    Returns None when it is over (``only_if_due``: also when one has passed meanwhile), else why it is to
+    be tried again: ``"busy"`` (it gave way to a write, or somebody else had the lock or
+    the claim) or ``"too long"``. Then nothing is recorded as passed or failed. The claim
+    stays, because taking it back would be one more write beside the one it gave way to.
 
     Opens its own read/write connection for the scan (the FTS5 integrity-check is
     issued as an INSERT command that rolls back inside a savepoint, so it never
@@ -3466,25 +3040,34 @@ def _run_background_integrity_scan(
     key = (db_path, spec.table_name)
     timeout = SQLITE_BUSY_TIMEOUT_MS / 1000.0
     claim_args = (_integrity_scan_started_key(spec), str(started_at))
+    scan, gave_way = _RunningScan(), []
     try:
         if not os.path.exists(db_path):
-            return
-        scan_conn = writer_connection(db_path, timeout=timeout, check_same_thread=False)
+            return None
+        scan_conn = writer_connection(
+            db_path, timeout=INTEGRITY_SCAN_CLAIM_BUSY_TIMEOUT_MS / 1000.0, check_same_thread=False
+        )
         try:
-            scan_conn.execute(f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS}")
-            # Dispatch committed the claim in this database before starting the
-            # thread, so a missing metadata table means the path now leads to a
-            # different database (#3330): leave it to its initializer and create
-            # nothing.
+            # The store was open when the check became due, so a missing metadata
+            # table means the path now leads to a different database (#3330):
+            # leave it to its initializer and create nothing.
             if not get_existing_table_names(scan_conn, ("metadata",)):
-                return
-            # Record the claim again before scanning, without creating the
-            # table. A repair that ran after dispatch (the throttled startup
-            # trigger repair) cleared it; claiming again orders this scan after
-            # that repair, so its pass may publish. A repair during the scan
-            # clears the claim again, and the fence below keeps that pass out.
-            # The value is the dispatch's, so the staleness window still counts
-            # from dispatch and a crash mid-scan stays detectable cross-process.
+                return None
+            # Claim the scan in the store, without creating the table. Under the
+            # write lock two processes cannot both find no claim (F6), and the check
+            # is not due any more when another process has finished it meanwhile. A
+            # repair during the scan clears the claim, and the fence below keeps
+            # that pass out. A crash mid-scan stays detectable cross-process.
+            # From here on a write can stop us: one that waits for this short claim
+            # would otherwise find the long check in its place.
+            _running_integrity_scans[db_path] = scan
+            scan_conn.execute("BEGIN IMMEDIATE")
+            if only_if_due and not _should_run_integrity_check(scan_conn, spec, now=started_at):
+                return None
+            claimed_at = _load_scan_started_at(scan_conn, spec)
+            if (claimed_at not in (None, _own_scan_claims.get(key))
+                    and started_at - claimed_at < INTEGRITY_SCAN_STALE_SECONDS):
+                return "busy"
             scan_conn.execute(
                 """
                 INSERT INTO metadata(key, value)
@@ -3494,9 +3077,30 @@ def _run_background_integrity_scan(
                 claim_args,
             )
             scan_conn.commit()
+            _own_scan_claims[key] = started_at
+            # A write that looked for us just before we were there has the lock by then.
+            if scan.give_way.wait(INTEGRITY_SCAN_CLAIM_BUSY_TIMEOUT_MS / 1000.0):
+                return "busy"
+            deadline = time.monotonic() + INTEGRITY_SCAN_MAX_SECONDS
+
+            def must_give_way() -> bool:
+                if scan.give_way.is_set() or stop is not None and stop.is_set():
+                    gave_way.append("busy")
+                elif time.monotonic() > deadline:
+                    gave_way.append("too long")
+                return bool(gave_way)
+
+            # SQLite asks after every 100 steps of its machine, also inside FTS5's own reads.
+            scan_conn.set_progress_handler(must_give_way, 100)
             result = check_external_content_fts_integrity(scan_conn, spec)
+            if gave_way:  # whatever the interrupted check made of it: it proves nothing
+                return gave_way[0]
+            if result.get("status") == "unchecked" and "locked" in str(result.get("detail")):
+                return "busy"
         finally:
-            scan_conn.close()
+            _running_integrity_scans.pop(db_path, None)
+            scan_conn.close()  # rolls back what is open
+            scan.over.set()
 
         meta_conn = writer_connection(db_path, timeout=timeout, check_same_thread=False)
         try:
@@ -3544,7 +3148,9 @@ def _run_background_integrity_scan(
             meta_conn.commit()
         finally:
             meta_conn.close()
-    except Exception:  # pragma: no cover - defensive
+    except Exception as exc:  # pragma: no cover - defensive
+        if gave_way or _is_sqlite_lock_error(exc):
+            return gave_way[0] if gave_way else "busy"
         logger.exception(
             "Background FTS integrity-check for '%s' failed", spec.table_name
         )
@@ -3557,8 +3163,79 @@ def _run_background_integrity_scan(
                 cleanup.close()
         except sqlite3.DatabaseError:
             pass
+    return None
+
+
+def _last_write(db_path: str) -> tuple | None:
+    """Changes with every commit to the store, also one of another process. Opens nothing: closing the files here would
+    drop SQLite's locks on them (#3534)."""
+    seen = []
+    for suffix in ("", "-wal"):
+        try:
+            file = os.stat(db_path + suffix)
+        except OSError:
+            if not suffix:
+                return None  # the store is gone
+        else:
+            if file.st_size or not suffix:  # opening a store that nobody has open makes an empty WAL
+                seen.append((file.st_mtime_ns, file.st_size))
+    return tuple(seen)
+
+
+def _read_ahead(db_path: str, spec: ExternalContentFtsSpec, disturbed: Callable[[], bool]) -> None:
+    """Read what the check will read, without any lock. With the file in memory it holds the write lock for a fifth of the time.
+
+    Ends when it is ``disturbed``: on a cold disk it can take a minute, and a WAL cannot start over beside a reader."""
+    try:
+        with closing(writer_connection(db_path, check_same_thread=False)) as conn:
+            if conn.execute("PRAGMA journal_mode").fetchone()[0] != "wal":
+                return  # there a reader holds up every commit
+            conn.set_progress_handler(disturbed, 1000)
+            for table, column in ((spec.content_table, spec.indexed_column), (f"{spec.table_name}_data", "block"),
+                                  (f"{spec.table_name}_docsize", "sz")):
+                conn.execute(f"SELECT sum(length({quote_sql_identifier(column)})) FROM {quote_sql_identifier(table)}").fetchone()
+    except sqlite3.DatabaseError:
+        pass  # disturbed, or the check itself says what is wrong
+
+
+def _scan_in_a_quiet_time(
+    db_path: str, spec: ExternalContentFtsSpec, stop: threading.Event, now: float | None
+) -> None:
+    """Daemon-thread body: wait until nobody has written for a while, then check; again if the check gave way."""
+    quiet, last, since = INTEGRITY_SCAN_QUIET_SECONDS, None, time.monotonic()
+    try:
+        while not stop.wait(quiet / 6):
+            if not _integrity_scan_turn.acquire(blocking=False):
+                continue  # another check runs: a stop must not wait for it
+            try:
+                seen = _last_write(db_path)
+                if seen is None:
+                    return
+                if seen != last:  # also our marks for the other index: never two checks directly after each other
+                    since = time.monotonic()
+                last = seen
+                if time.monotonic() - since < quiet:
+                    continue
+
+                def disturbed(seen: tuple = seen) -> bool:
+                    return stop.is_set() or _last_write(db_path) != seen
+
+                _read_ahead(db_path, spec, disturbed)
+                again = "busy" if disturbed() else _run_background_integrity_scan(
+                    db_path, spec, time.time() if now is None else now, stop, True)
+                if again is None:
+                    return
+            finally:
+                _integrity_scan_turn.release()
+            if again == "too long":  # with the file in memory: the next time would be no shorter
+                threading.current_thread().lcm_too_long = True
+                stop.wait()
+                return
+            # Each try reads the whole index again.
+            since, quiet = time.monotonic(), min(quiet * 2, INTEGRITY_SCAN_LONGEST_QUIET_SECONDS)
     finally:
         with _integrity_scan_lock:
+            key = (db_path, spec.table_name)
             if _integrity_scan_threads.get(key) is threading.current_thread():
                 _integrity_scan_threads.pop(key, None)
 
@@ -3566,79 +3243,57 @@ def _run_background_integrity_scan(
 def _dispatch_background_integrity_scan(
     conn: sqlite3.Connection, spec: ExternalContentFtsSpec, *, now: float | None = None
 ) -> bool:
-    """Try to run the deep FTS integrity-check on a daemon thread.
+    """Note that the deep FTS integrity-check is due: a daemon thread runs it in a quiet time.
 
-    Returns ``True`` when the caller should NOT run the check synchronously —
-    either a scan was dispatched here or one is already in flight (in-process, or
-    in another process per a fresh ``fts_integrity_scan_started_at`` stamp), or
-    the scan was skipped for this open because the claim could not get the lock.
+    Returns ``True`` when the caller should NOT run the check synchronously. Writes
+    nothing, so the opening of a store never waits for it. The thread claims the scan
+    in the store when it starts (``fts_integrity_scan_started_at``).
     Returns ``False`` to fall back to the synchronous check (e.g. an in-memory or
     anonymous DB that cannot be reopened from another thread).
     """
+    if background_db_workers_suppressed():
+        return True
     db_path = _database_path_for_connection(conn)
     if not db_path or db_path == ":memory:":
         return False
-    current = time.time() if now is None else now
     key = (db_path, spec.table_name)
     with _integrity_scan_lock:
+        if background_db_workers_suppressed():
+            return True
         existing = _integrity_scan_threads.get(key)
         if existing is not None and existing.is_alive():
             return True
-        started = _load_scan_started_at(conn, spec)
-        if started is not None and (current - started) < INTEGRITY_SCAN_STALE_SECONDS:
-            # A recent scan (this or another process) owns this table; let it
-            # stamp the marker. The bind returns fast without a duplicate scan.
-            return True
-        # Durably claim the scan cross-process BEFORE starting the thread. The
-        # spawned thread stamps ``scan_started_at`` on its own connection, but
-        # ``thread.start()`` returns before that stamp is committed — a second
-        # process racing ``ensure_external_content_fts`` in that window would read
-        # no stamp and dispatch a duplicate deep scan (F6). Writing the stamp here
-        # under BEGIN IMMEDIATE closes that window. The claim waits only
-        # briefly: this runs inside plugin register(), which Hermes abandons
-        # after plugins.load_timeout_seconds (#622). When another writer (often
-        # a running deep scan) holds the lock, skip the check for this open; the
-        # marker stays due and a later open runs it.
-        try:
-            claim_conn = writer_connection(
-                db_path,
-                timeout=INTEGRITY_SCAN_CLAIM_BUSY_TIMEOUT_MS / 1000.0,
-                check_same_thread=False,
-            )
-            try:
-                claim_conn.execute(
-                    f"PRAGMA busy_timeout={INTEGRITY_SCAN_CLAIM_BUSY_TIMEOUT_MS}"
-                )
-                claim_conn.execute("BEGIN IMMEDIATE")
-                claim_conn.execute(f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS}")
-                _record_scan_started(claim_conn, spec, now=current)
-                claim_conn.commit()
-            finally:
-                claim_conn.close()
-        except sqlite3.DatabaseError:
-            return True
-
+        stop = threading.Event()
         thread = threading.Thread(
-            target=_run_background_integrity_scan,
-            args=(db_path, spec, current),
+            target=_scan_in_a_quiet_time,
+            args=(db_path, spec, stop, now),
             name=f"lcm-fts-integrity-{spec.table_name}",
             daemon=True,
         )
+        thread.lcm_stop, thread.lcm_too_long = stop, False
         _integrity_scan_threads[key] = thread
         thread.start()
         return True
 
 
-def join_background_integrity_scans(timeout: float | None = None) -> None:
-    """Block until in-flight background integrity scans finish.
+def join_background_integrity_scans(
+    timeout: float | None = None, *, include_backfills: bool = True, stop: bool = False,
+    only: sqlite3.Connection | None = None,
+) -> None:
+    """Block until the background integrity scans finish, ``only``: those of this connection's store.
 
-    Test/diagnostic helper so callers can deterministically observe the marker or
-    failure flag a dispatched scan writes."""
+    ``stop``: end them now, the next opening notes them again. Without ``stop`` it is a test/diagnostic helper, so callers can deterministically observe the marker or
+    failure flag a scan writes: it waits for the quiet time, too."""
+    path = None if only is None else _database_path_for_connection(only)
     with _integrity_scan_lock:
-        threads = list(_integrity_scan_threads.values())
+        threads = [thread for key, thread in _integrity_scan_threads.items() if path in (None, key[0])]
+    if stop:
+        for thread in threads:
+            thread.lcm_stop.set()
     for thread in threads:
         thread.join(timeout)
-    join_background_stem_backfills(timeout)
+    if include_backfills:
+        join_background_stem_backfills(timeout)
 
 
 def _fts_needs_rebuild(
@@ -3658,8 +3313,8 @@ def _fts_needs_rebuild(
     # structural checks cannot see.
     if throttle and not _should_run_integrity_check(conn, spec, now=now):
         return False
-    # The deep check is due. On the startup path, dispatch it to a background
-    # thread so the bind returns immediately (issue #6); the scan flags any
+    # The deep check is due. On the startup path, leave it to a background
+    # thread that waits for a quiet time (issues #6, #4119); the scan flags any
     # corruption via metadata rather than rebuilding here. The kill-switch and
     # non-file DBs fall back to the exact old synchronous behavior below.
     if throttle and _background_integrity_enabled():
@@ -3808,10 +3463,14 @@ def _fts_tokenize_clause(spec: ExternalContentFtsSpec) -> str:
 
 
 def _create_stem_fts(conn: sqlite3.Connection, spec: ExternalContentFtsSpec) -> None:
+    if spec.setup_sql:
+        conn.execute(spec.setup_sql)
     conn.execute(
         f"CREATE VIRTUAL TABLE IF NOT EXISTS {spec.table_name} USING fts5("
-        f"content, content='messages', content_rowid='store_id'{_fts_tokenize_clause(spec)})"
+        f"content, content='{spec.content_table}', content_rowid='store_id'{_fts_tokenize_clause(spec)})"
     )
+    if spec.partial:
+        conn.execute("INSERT INTO messages_fts_tri(messages_fts_tri, rank) VALUES('secure-delete', 1)")
     for sql in spec.trigger_sqls:
         conn.execute(sql)
 
@@ -3823,14 +3482,14 @@ def _stem_metadata(conn: sqlite3.Connection, key: str, value: str | None = None)
     return str(row[0]) if row else ""
 
 
-def _mark_stem_ready(conn: sqlite3.Connection) -> None:
-    _stem_metadata(conn, "fts_stem_state", "ready")
+def _mark_stem_ready(conn: sqlite3.Connection, spec: ExternalContentFtsSpec) -> None:
+    _stem_metadata(conn, f"{spec.state_key}_state", "ready")
     if not get_existing_table_names(conn, ["lcm_migration_state"]):
-        logger.warning("Stem index ready; migration history table missing, skipping marker")
+        logger.warning("%s ready; migration history table missing, skipping marker", spec.table_name)
         return
     conn.execute(
         "INSERT OR IGNORE INTO lcm_migration_state(step_name, completed_at) "
-        "VALUES('fts_stem_v1', strftime('%s','now'))"
+        "VALUES(?, strftime('%s','now'))", (f"{spec.state_key}_v1",),
     )
 
 
@@ -3873,7 +3532,7 @@ def ensure_message_stem_fts(conn: sqlite3.Connection, spec: ExternalContentFtsSp
                 _stem_metadata(conn, "fts_stem_state", "backfilling")
             elif (state != "ready" and _stem_metadata(conn, "fts_stem_reset") != "1"
                   and not conn.execute("SELECT 1 FROM messages LIMIT 1").fetchone()):
-                _mark_stem_ready(conn)
+                _mark_stem_ready(conn, spec)
             elif not state:
                 _stem_metadata(conn, "fts_stem_state", "backfilling")
     except sqlite3.OperationalError as exc:
@@ -3889,7 +3548,105 @@ def ensure_message_stem_fts(conn: sqlite3.Connection, spec: ExternalContentFtsSp
     return True
 
 
+_failed_trigrams: set[str] = set()
+
+
+def trigram_supported() -> bool:
+    return sqlite3.sqlite_version_info >= (3, 42)
+
+
+def drop_trigrams(conn: sqlite3.Connection) -> None:
+    """Discard only derived data. Filtered copies must not carry even the deleted postings."""
+    if (get_existing_table_names(conn, ["messages_fts_tri_data"])
+            and not conn.execute("SELECT 1 FROM messages_fts_tri_data WHERE id=1").fetchone()):
+        # FTS5 needs the structure record even to DROP a damaged table.
+        conn.execute("CREATE VIRTUAL TABLE temp.tri_blank USING fts5(content, tokenize='trigram')")
+        conn.execute("INSERT OR REPLACE INTO messages_fts_tri_data SELECT * FROM temp.tri_blank_data")
+        conn.execute("DROP TABLE temp.tri_blank")
+    _drop_fts_table(conn, "messages_fts_tri")
+    conn.execute("DROP VIEW IF EXISTS messages_tri_text")
+    conn.execute("DELETE FROM metadata WHERE key GLOB 'fts_tri_*'")
+    if get_existing_table_names(conn, ["lcm_migration_state"]):
+        conn.execute("DELETE FROM lcm_migration_state WHERE step_name='fts_tri_v1'")
+
+
+def ensure_message_trigram_fts(conn: sqlite3.Connection, spec: ExternalContentFtsSpec) -> bool:
+    if not trigram_supported() or _database_path_for_connection(conn) in _failed_trigrams:
+        return False
+    try:
+        if conn.execute("PRAGMA query_only").fetchone()[0]:
+            return True
+        conn.execute("PRAGMA secure_delete=ON")
+        state = _stem_metadata(conn, "fts_tri_state")
+        if (not state or not get_existing_table_names(conn, [spec.table_name])
+                or not conn.execute("SELECT 1 FROM messages_fts_tri_data WHERE id=1").fetchone()):
+            from .sqlite_util import _temporary_sqlite_busy_timeout
+            with conn, _temporary_sqlite_busy_timeout([conn], INTEGRITY_SCAN_CLAIM_BUSY_TIMEOUT_MS):
+                conn.execute("BEGIN IMMEDIATE")
+                if state:
+                    drop_trigrams(conn)
+                _create_stem_fts(conn, spec)
+                if conn.execute("SELECT 1 FROM messages LIMIT 1").fetchone():
+                    state = _stem_metadata(conn, "fts_tri_state", "backfilling")
+                else:
+                    _mark_stem_ready(conn, spec)
+        # Keep the first pre-image across repeated changes. A savepoint rollback undoes its queue too.
+        conn.execute("CREATE TEMP TABLE IF NOT EXISTS tri_changes(id INTEGER PRIMARY KEY, prior TEXT)")
+        from .search_query import TRIGRAM_SCRIPT_RANGES
+        # Skip the Unicode range test for ASCII text, especially during bulk deletes.
+        script = f"GLOB '*[{TRIGRAM_SCRIPT_RANGES}]*'"
+        for op, event, extra in (("delete", "DELETE", ""), ("update", "UPDATE OF content", f" OR new.content {script}")):
+            conn.execute(f"""CREATE TEMP TRIGGER IF NOT EXISTS msg_fts_tri_{op} AFTER {event} ON main.messages
+                WHEN length(CAST(old.content AS BLOB)) != length(old.content) AND old.content {script}{extra} BEGIN
+                    INSERT INTO tri_changes VALUES(old.store_id, old.content) ON CONFLICT DO NOTHING;
+                END""")
+        if state in ("backfilling", "reset"):
+            dispatch_background_stem_backfill(conn, spec)
+        return True
+    except sqlite3.Error as exc:
+        logger.warning("Trigram setup skipped: %s", exc)
+        return False
+
+
+def trigram_tail(conn: sqlite3.Connection) -> bool:
+    # A short tail without a posting needs neither a thread nor a commit. Recheck at most 63 rows after restart.
+    from .search_query import TRIGRAM_SCRIPT_RANGES
+    return bool(conn.execute(f"""SELECT count(*) = 64 OR max(CASE WHEN
+        length(CAST(content AS BLOB)) != length(content) THEN content GLOB '*[{TRIGRAM_SCRIPT_RANGES}]*' END) FROM
+        (SELECT content FROM messages WHERE store_id > COALESCE(
+            (SELECT CAST(value AS INTEGER) FROM metadata WHERE key='fts_tri_through'),0) LIMIT 64)""").fetchone()[0])
+
+
+# A page also ends after so many characters (about 50 ms): a turn, a session's end or a search can be waiting for it.
+_TRIGRAM_PAGE_CHARS = 200_000
+
+
+def catch_up_trigrams(conn: sqlite3.Connection, spec: ExternalContentFtsSpec, *, background=False) -> bool:
+    """Advance the cursor and postings together. Competing processes resume from the last committed page."""
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if conn.execute("UPDATE metadata SET value='backfilling' WHERE key='fts_tri_state' AND value='reset'").rowcount:
+            conn.execute("INSERT INTO messages_fts_tri(messages_fts_tri) VALUES('delete-all')")
+            conn.execute("DELETE FROM metadata WHERE key='fts_tri_through'")
+        last = int(_stem_metadata(conn, "fts_tri_through") or 0)
+        end = conn.execute("""SELECT max(store_id) FROM (SELECT store_id, sum(length(content)) OVER (ORDER BY store_id
+            ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS before FROM (SELECT store_id, content FROM messages
+            WHERE store_id > ? ORDER BY store_id LIMIT ?)) WHERE COALESCE(before, 0) < ?""",
+                           (last, 100 if background else 300, _TRIGRAM_PAGE_CHARS)).fetchone()[0]
+        if end is not None:
+            conn.execute("""INSERT INTO messages_fts_tri(rowid,content) SELECT store_id,content FROM messages_tri_text
+                WHERE store_id > ? AND store_id <= ? AND NOT EXISTS
+                (SELECT 1 FROM messages_fts_tri_docsize WHERE id=store_id)""", (last, end))
+            _stem_metadata(conn, "fts_tri_through", str(end))
+        if trigram_tail(conn):
+            return False
+        if _stem_metadata(conn, "fts_tri_state") != "ready":
+            _mark_stem_ready(conn, spec)
+        return True
+
+
 _stem_threads: dict[str, threading.Thread] = {}
+_stem_next: dict[str, dict[str, tuple[ExternalContentFtsSpec, str]]] = {}
 _stem_lock = threading.Lock()
 
 
@@ -3902,6 +3659,20 @@ def _run_stem_backfill(db_path: str, spec: ExternalContentFtsSpec, stamp: str) -
                 logger.warning("Low disk space: stem backfill skipped")
                 return False
 
+            if spec.partial:
+                conn.execute("PRAGMA secure_delete=ON")
+                # Yield to the same lock as foreground ingest, including its reads before BEGIN IMMEDIATE.
+                conn.execute("PRAGMA busy_timeout=0")
+                while disk_available():
+                    try:
+                        with spec.write_lock or nullcontext():
+                            if catch_up_trigrams(conn, spec, background=True):
+                                break
+                    except sqlite3.OperationalError as exc:
+                        if not _is_sqlite_lock_error(exc):
+                            raise
+                    time.sleep(0.03)
+                return
             if not disk_available():
                 return
             conn.execute("BEGIN IMMEDIATE")
@@ -3938,7 +3709,7 @@ def _run_stem_backfill(db_path: str, spec: ExternalContentFtsSpec, stamp: str) -
                 indexed = conn.execute("SELECT COUNT(*) FROM messages_fts_stem_docsize").fetchone()[0]
                 total = conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
                 if indexed == total and _stem_metadata(conn, "fts_stem_reset") != "1":
-                    _mark_stem_ready(conn)
+                    _mark_stem_ready(conn, spec)
                     conn.commit()
                     return
                 conn.commit()
@@ -3947,22 +3718,39 @@ def _run_stem_backfill(db_path: str, spec: ExternalContentFtsSpec, stamp: str) -
         logger.exception("Background stem backfill failed; leaving state backfilling")
     finally:
         try:
-            with closing(writer_connection(db_path, timeout=0.05)) as cleanup:
-                cleanup.execute("DELETE FROM metadata WHERE key='fts_stem_claim' AND value=?", (stamp,))
-                cleanup.commit()
+            if stamp:
+                with closing(writer_connection(db_path, timeout=0.05)) as cleanup:
+                    cleanup.execute("DELETE FROM metadata WHERE key='fts_stem_claim' AND value=?", (stamp,))
+                    cleanup.commit()
         except sqlite3.Error:
             logger.warning("Could not clear stem backfill claim; it will expire")
+
+
+def _fill_indexes(db_path: str) -> None:
+    # Each store has one worker. A request during the last page must not be lost.
+    while True:
         with _stem_lock:
-            if _stem_threads.get(db_path) is threading.current_thread():
-                _stem_threads.pop(db_path, None)
+            queue = _stem_next[db_path]
+            if not queue:
+                del _stem_threads[db_path], _stem_next[db_path]
+                return
+            spec, stamp = queue.pop(next(iter(queue)))
+        _run_stem_backfill(db_path, spec, stamp)
 
 
-def dispatch_background_stem_backfill(conn: sqlite3.Connection, spec: ExternalContentFtsSpec) -> None:
-    db_path = _database_path_for_connection(conn)
-    if not db_path or db_path == ":memory:":
+def dispatch_background_stem_backfill(conn: sqlite3.Connection | str, spec: ExternalContentFtsSpec) -> None:
+    if background_db_workers_suppressed():
+        return
+    db_path = conn if isinstance(conn, str) else _database_path_for_connection(conn)
+    if not db_path or db_path.startswith(":memory:"):
         return
     with _stem_lock:
-        if db_path in _stem_threads and _stem_threads[db_path].is_alive():
+        if background_db_workers_suppressed():
+            return
+        if spec.partial:
+            _schedule_index(db_path, spec, "")
+            return
+        if spec.table_name in _stem_next.get(db_path, {}):
             return
         stamp = str(time.time())
         try:
@@ -3976,7 +3764,15 @@ def dispatch_background_stem_backfill(conn: sqlite3.Connection, spec: ExternalCo
         except sqlite3.Error:
             logger.warning("Stem backfill claim locked; skipped for this open")
             return
-        thread = threading.Thread(target=_run_stem_backfill, args=(db_path, spec, stamp), daemon=True)
+        if background_db_workers_suppressed():
+            return
+        _schedule_index(db_path, spec, stamp)
+
+
+def _schedule_index(db_path: str, spec: ExternalContentFtsSpec, stamp: str) -> None:
+    _stem_next.setdefault(db_path, {})[spec.table_name] = spec, stamp
+    if db_path not in _stem_threads:
+        thread = threading.Thread(target=_fill_indexes, args=(db_path,), name="_run_stem_backfill", daemon=True)
         _stem_threads[db_path] = thread
         thread.start()
 
@@ -3988,14 +3784,59 @@ def join_background_stem_backfills(timeout: float | None = None) -> None:
         thread.join(timeout)
 
 
+def join_background_db_workers_for_paths(db_paths: Iterable[str | Path], timeout: float) -> bool:
+    """Stop the FTS integrity scans and join the stem backfills for ``db_paths`` within one shared timeout."""
+    targets: set[str] = set()
+    for raw in db_paths:
+        if not raw or str(raw) == ":memory:":
+            continue
+        targets.add(str(raw))
+        try:
+            targets.add(str(Path(raw).resolve()))
+        except OSError:
+            pass
+    if not targets:
+        return True
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    threads: list[threading.Thread] = []
+    all_checked = True
+    if _integrity_scan_lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
+        try:
+            for (scan_path, _table), thread in _integrity_scan_threads.items():
+                if scan_path in targets and thread.is_alive():
+                    thread.lcm_stop.set()  # it may wait for a quiet time
+                    threads.append(thread)
+        finally:
+            _integrity_scan_lock.release()
+    else:
+        all_checked = False
+    if _stem_lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
+        try:
+            for stem_path, thread in _stem_threads.items():
+                if stem_path in targets and thread.is_alive():
+                    threads.append(thread)
+        finally:
+            _stem_lock.release()
+    else:
+        all_checked = False
+    for thread in threads:
+        remaining = max(0.0, deadline - time.monotonic())
+        thread.join(remaining)
+    return all_checked and all(not thread.is_alive() for thread in threads)
+
+
 def stem_index_status(conn: sqlite3.Connection | None) -> str:
+    """The word-form index's state, with the trigram index's behind it while that one is being filled."""
     try:
-        state = _stem_metadata(conn, "fts_stem_state")
+        state = _stem_metadata(conn, "fts_stem_state") or "absent"
         if state == "backfilling":
             indexed = conn.execute("SELECT COUNT(*) FROM messages_fts_stem_docsize").fetchone()[0]
             total = conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
-            return f"backfilling {indexed}/{total}"
-        return state or "absent"
+            state = f"backfilling {indexed}/{total}"
+        if trigram_supported() and _stem_metadata(conn, "fts_tri_state") == "backfilling":
+            indexed = conn.execute("SELECT COUNT(*) FROM messages_fts_tri_docsize").fetchone()[0]
+            state += f"; for Arabic, Thai, Korean, Japanese and Chinese: backfilling, {indexed} messages so far"
+        return state
     except (sqlite3.Error, AttributeError, TypeError):
         return "absent"
 
@@ -4369,108 +4210,3 @@ def run_versioned_migrations(conn: sqlite3.Connection) -> None:
     # lets parallel engine clones coexist with legitimate WAL writers.
     if current_version != initial_version:
         set_schema_version(conn, current_version)
-# Entity source records are preserved even when the feature is disabled.
-ENTITY_MIGRATION_STEP = "entity_memory_v1"
-
-
-@lru_cache(maxsize=1)
-def _entity_schema_statements() -> dict[str, str]:
-    sql = """
-CREATE TABLE IF NOT EXISTS lcm_entities (
- entity_id TEXT PRIMARY KEY CHECK(length(entity_id)=36 AND substr(entity_id,1,4)='ent_' AND substr(entity_id,5) NOT GLOB '*[^0-9a-f]*'),
- scope_key TEXT NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('person','agent','org','project','place','thing','topic','other')),
- display_name TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('active','merged','forgotten')),
- merged_into TEXT, created_at REAL NOT NULL);
-CREATE TABLE IF NOT EXISTS lcm_entity_aliases (
- alias_id INTEGER PRIMARY KEY AUTOINCREMENT, entity_id TEXT NOT NULL, scope_key TEXT NOT NULL,
- alias_norm TEXT NOT NULL, alias_display TEXT NOT NULL,
- alias_kind TEXT NOT NULL CHECK(alias_kind IN ('name','nickname','relation_phrase','platform_id')),
- owner_entity_id TEXT, source_store_ids TEXT NOT NULL CHECK(json_type(source_store_ids)='array'),
- created_at REAL NOT NULL, retired_at REAL);
-CREATE TABLE IF NOT EXISTS lcm_entity_keys (
- key_id INTEGER PRIMARY KEY AUTOINCREMENT, subject_key TEXT NOT NULL, owner_entity_id TEXT,
- entity_id TEXT NOT NULL, method TEXT NOT NULL CHECK(method IN ('alias_match','override')),
- source_store_ids TEXT NOT NULL CHECK(json_type(source_store_ids)='array'), scope_key TEXT NOT NULL,
- created_at REAL NOT NULL, retired_at REAL);
-CREATE TABLE IF NOT EXISTS lcm_memory_notes (
- note_id TEXT PRIMARY KEY CHECK(length(note_id)=37 AND substr(note_id,1,5)='note_' AND substr(note_id,6) NOT GLOB '*[^0-9a-f]*'),
- scope_key TEXT NOT NULL, entity_id TEXT, about_entity_id TEXT,
- kind TEXT NOT NULL CHECK(kind IN ('relationship','preference','fact','context','instruction','retraction','history')),
- text TEXT NOT NULL, asserted_by_entity_id TEXT,
- cites TEXT NOT NULL CHECK(json_type(cites)='array'),
- cites_file_revisions TEXT NOT NULL CHECK(json_type(cites_file_revisions)='array'),
- author TEXT NOT NULL CHECK(author IN ('agent','consolidator','user','host_memory_file','detector')),
- superseded_by TEXT, retracts_note_id TEXT, retracts_store_ids TEXT NOT NULL CHECK(json_type(retracts_store_ids)='array'),
- created_at REAL NOT NULL, CHECK(json_array_length(cites)>0 OR json_array_length(cites_file_revisions)>0));
-CREATE TABLE IF NOT EXISTS lcm_memory_events (
- event_id INTEGER PRIMARY KEY AUTOINCREMENT, scope_key TEXT NOT NULL,
- op TEXT NOT NULL CHECK(op IN ('create_entity','add_alias','retire_alias','change_kind','merge','split','add_note','supersede_note','forget','override_key','undo','host_file_revision','restore_alias','set_entity_status')),
- payload_json TEXT NOT NULL, actor TEXT NOT NULL, created_at REAL NOT NULL,
- target_event_id INTEGER CHECK(target_event_id IS NULL OR op='undo'));
-CREATE TABLE IF NOT EXISTS lcm_memory_host_file_revisions (
- revision_id TEXT PRIMARY KEY CHECK(length(revision_id)=36 AND substr(revision_id,1,4)='rev_' AND substr(revision_id,5) NOT GLOB '*[^0-9a-f]*'),
- scope_key TEXT NOT NULL, path TEXT NOT NULL, revision_sha TEXT NOT NULL, content_hash TEXT NOT NULL,
- captured_at REAL NOT NULL, profile_key TEXT NOT NULL);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_lcm_entity_platform_id ON lcm_entity_aliases(scope_key,alias_norm)
- WHERE alias_kind='platform_id' AND retired_at IS NULL;
-CREATE UNIQUE INDEX IF NOT EXISTS idx_lcm_entity_key_active ON lcm_entity_keys(scope_key,subject_key,ifnull(owner_entity_id,'')) WHERE retired_at IS NULL;
-CREATE UNIQUE INDEX IF NOT EXISTS idx_lcm_memory_host_file_rev_content ON lcm_memory_host_file_revisions(profile_key,path,content_hash);
-CREATE TRIGGER IF NOT EXISTS lcm_memory_events_no_update BEFORE UPDATE ON lcm_memory_events
- BEGIN SELECT RAISE(ABORT, 'lcm_memory_events is append-only'); END;
-CREATE TRIGGER IF NOT EXISTS lcm_memory_events_no_delete BEFORE DELETE ON lcm_memory_events
- BEGIN SELECT RAISE(ABORT, 'lcm_memory_events is append-only'); END;
-"""
-    statements, statement = {}, ""
-    for line in sql.splitlines(keepends=True):
-        statement += line
-        if sqlite3.complete_statement(statement):
-            name = re.search(r"(?:TABLE|INDEX|TRIGGER) IF NOT EXISTS (\w+)", statement)[1]
-            statements[name] = statement.strip()
-            statement = ""
-    return statements
-
-
-@lru_cache(maxsize=1)
-def _expected_entity_schema_contract():
-    with closing(sqlite3.connect(":memory:")) as scratch:
-        for sql in _entity_schema_statements().values():
-            scratch.execute(sql)
-        return {name: (kind, _normalize_trigger_sql(sql)) for kind, name, sql in scratch.execute(
-            "SELECT type,name,sql FROM sqlite_master WHERE sql IS NOT NULL AND name!='sqlite_sequence'")}
-
-
-_ENTITY_TABLE_COLUMNS = {name: frozenset(re.findall(r"(?:^|[,\n])\s*(\w+) (?:TEXT|INTEGER|REAL)", sql))
-                         for name, sql in _entity_schema_statements().items() if sql.startswith("CREATE TABLE")}
-_ENTITY_INDEX_SHAPES = {name: sql for name, sql in _entity_schema_statements().items() if " INDEX " in sql}
-_ENTITY_TRIGGER_FRAGMENTS = {name: ("lcm_memory_events is append-only",) for name, sql in
-                             _entity_schema_statements().items() if sql.startswith("CREATE TRIGGER")}
-
-
-def ensure_entity_tables(conn: sqlite3.Connection) -> None:
-    statements = _entity_schema_statements()
-
-    def pending():
-        present = {row[0] for row in conn.execute("SELECT name FROM sqlite_master")}
-        return [name for name in statements if name not in present]
-
-    if not pending():
-        return
-    conn.execute("BEGIN IMMEDIATE")
-    try:
-        for name in pending():
-            conn.execute(statements[name])
-        conn.commit()
-    except BaseException:
-        conn.rollback()
-        raise
-
-
-def verify_entity_schema(conn: sqlite3.Connection) -> list[str]:
-    expected = _expected_entity_schema_contract()
-    actual = {name: (kind, _normalize_trigger_sql(sql)) for kind, name, sql in conn.execute(
-        "SELECT type,name,sql FROM sqlite_master WHERE name LIKE 'lcm_entit%' OR name LIKE 'lcm_memory_%' "
-        "OR name LIKE 'idx_lcm_entit%' OR name LIKE 'idx_lcm_memory_%'")}
-    return sorted([f"unexpected-{actual[name][0]}:{name}" for name in actual.keys() - expected.keys()]
-                  + [f"{expected[name][0]}:{name}" for name in expected.keys() - actual.keys()]
-                  + [f"malformed {expected[name][0]}:{name}" for name in expected.keys() & actual.keys()
-                     if expected[name] != actual[name]])

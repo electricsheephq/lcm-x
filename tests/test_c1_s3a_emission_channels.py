@@ -29,7 +29,7 @@ def engine(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Any]:
     with build(
         tmp_path, window=200_000, fresh_tail_count=2, leaf_chunk_tokens=1_000,
         fresh_tail_pressure_yield_enabled=False, embeddings_enabled=False,
-        temporal_rollups_enabled=False, proactive_recall_enabled=False,
+        temporal_rollups_enabled=False,
         large_output_externalization_enabled=True,
         large_output_active_replay_stubbing_enabled=True,
     ) as instance:

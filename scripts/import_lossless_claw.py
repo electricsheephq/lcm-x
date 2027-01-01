@@ -10,6 +10,8 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import logging
+import math
 import sqlite3
 import sys
 import time
@@ -225,11 +227,28 @@ def _jsonl_file_session_fallback(path: Path) -> str:
     return f"{stem}-{digest}"
 
 
+# Leave a 1-day margin inside [0001-01-01, 9999-12-31] UTC so far-offset local zones never overflow.
+_MIN_UNIX_SECONDS = -62_135_596_800.0 + 86_400.0
+_MAX_UNIX_SECONDS = 253_402_300_800.0 - 86_400.0
+
+
 def _parse_timestamp(value: Any, fallback: float) -> float:
-    if value is None:
+    if value is None or isinstance(value, bool):
         return fallback
     if isinstance(value, (int, float)):
-        return float(value)
+        try:
+            numeric = float(value)
+        except OverflowError:
+            logging.getLogger(__name__).warning("Ignoring out-of-range numeric timestamp: %r", value)
+            return fallback
+        if not math.isfinite(numeric):
+            return fallback
+        if numeric < _MIN_UNIX_SECONDS or numeric >= _MAX_UNIX_SECONDS:
+            numeric /= 1000.0
+        if numeric < _MIN_UNIX_SECONDS or numeric >= _MAX_UNIX_SECONDS:
+            logging.getLogger(__name__).warning("Ignoring out-of-range numeric timestamp: %r", value)
+            return fallback
+        return numeric
     text = str(value).strip()
     if not text:
         return fallback

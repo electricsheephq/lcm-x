@@ -240,20 +240,73 @@ def test_t6_image_row_does_not_end_the_protected_tail(price):
 # -- T7: price helper -------------------------------------------------------------------
 
 
-def _stub_host(monkeypatch, fn):
-    stub = types.ModuleType("agent.image_token_cost")
-    stub.current_image_token_cost = fn
-    monkeypatch.setitem(sys.modules, "agent.image_token_cost", stub)
+PRICE_HOMES = ("agent.compaction.context_accounting", "agent.image_token_cost")  # from Hermes v1.1.2 on, and before
+
+
+def _only_home(monkeypatch, home, fn=None):
+    """A Hermes that keeps its price function ``fn`` in ``home`` and lacks the other module."""
+    monkeypatch.setattr(tokens_mod, "_missing_price_homes", set())
+    for name in PRICE_HOMES:
+        stub = types.ModuleType(name) if name == home else None
+        if stub:
+            stub.current_image_token_cost = fn
+        monkeypatch.setitem(sys.modules, name, stub)
 
 
 def test_t7_price_helper_host_module_absent(monkeypatch):
-    monkeypatch.setitem(sys.modules, "agent.image_token_cost", None)
+    _only_home(monkeypatch, None)
     assert tokens_mod.image_token_cost() == 1500
 
 
-def test_t7_price_helper_uses_host_value(monkeypatch):
-    _stub_host(monkeypatch, lambda: 1070)
+@pytest.mark.parametrize("home", PRICE_HOMES)
+def test_t7_price_helper_uses_host_value(monkeypatch, home):
+    price = [1070]
+    _only_home(monkeypatch, home, lambda: price[0])
     assert tokens_mod.image_token_cost() == 1070
+    price[0] = 2140  # the host learns a price while it runs
+    assert tokens_mod.image_token_cost() == 2140
+
+
+def test_t7_the_newer_home_wins(monkeypatch):
+    _only_home(monkeypatch, PRICE_HOMES[0], lambda: 1070)
+    older = types.ModuleType(PRICE_HOMES[1])
+    older.current_image_token_cost = lambda: pytest.fail("the older module only forwards")
+    monkeypatch.setitem(sys.modules, PRICE_HOMES[1], older)
+    assert tokens_mod.image_token_cost() == 1070
+
+
+def test_t7_a_newer_module_without_the_function_leaves_the_older_one(monkeypatch):
+    _only_home(monkeypatch, PRICE_HOMES[1], lambda: 1070)
+    monkeypatch.setitem(sys.modules, PRICE_HOMES[0], types.ModuleType(PRICE_HOMES[0]))
+    assert tokens_mod.image_token_cost() == 1070
+
+
+@pytest.mark.parametrize("home", [None, PRICE_HOMES[1]], ids=["no-host", "older-host"])
+def test_t7_a_missing_home_is_searched_for_once(monkeypatch, home):
+    """A failed import walks the whole path, and every message with a picture asks for the price."""
+    class Finder:
+        asked = []
+
+        def find_spec(self, name, path=None, target=None):
+            if name in PRICE_HOMES:
+                self.asked.append(name)
+                raise ModuleNotFoundError(name)
+
+    _only_home(monkeypatch, home, lambda: 1070)
+    for name in PRICE_HOMES:
+        if name != home:
+            monkeypatch.delitem(sys.modules, name)
+    for package in ("agent", "agent.compaction"):  # there in every Hermes that has the module
+        monkeypatch.setitem(sys.modules, package, types.ModuleType(package))
+        sys.modules[package].__path__ = []
+    monkeypatch.setattr(sys, "meta_path", [Finder(), *sys.meta_path])
+    want = 1070 if home else 1500
+    assert [tokens_mod.image_token_cost() for _ in range(3)] == [want] * 3
+    assert Finder.asked == [name for name in PRICE_HOMES if name != home]
+    late = types.ModuleType(PRICE_HOMES[0])  # the host itself loads it later
+    late.current_image_token_cost = lambda: 2140
+    monkeypatch.setitem(sys.modules, PRICE_HOMES[0], late)
+    assert tokens_mod.image_token_cost() == 2140
 
 
 def _raise():
@@ -262,7 +315,7 @@ def _raise():
 
 @pytest.mark.parametrize("fn", [lambda: 0, lambda: -5, _raise], ids=["zero", "negative", "raises"])
 def test_t7_price_helper_falls_back_to_default(monkeypatch, fn):
-    _stub_host(monkeypatch, fn)
+    _only_home(monkeypatch, PRICE_HOMES[0], fn)
     assert tokens_mod.image_token_cost() == 1500
 
 
@@ -270,10 +323,14 @@ def test_t7_price_helper_falls_back_to_default(monkeypatch, fn):
 
 
 def test_t8_real_host_price_is_used():
-    try:
-        host = importlib.import_module("agent.image_token_cost")
-    except Exception:
-        pytest.skip("host agent.image_token_cost is not importable")
+    for home in PRICE_HOMES:
+        try:
+            host = importlib.import_module(home)
+            break
+        except Exception:
+            continue
+    else:
+        pytest.skip("no host price function is importable")
     text_part = {"type": "text", "text": "a screenshot from the real host"}
     msg = {"role": "tool", "tool_call_id": "call-8", "content": [text_part, _image_url_part(_image_data_url(100_000))]}
 

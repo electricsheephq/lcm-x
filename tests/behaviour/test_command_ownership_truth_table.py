@@ -31,7 +31,7 @@ COMMANDS = [
     ("doctor repair level3 apply", False), ("doctor repair schema-stamp", False),
     ("doctor repair schema-stamp apply", False), ("doctor source apply", False),
     ("backup", False), ("rotate apply", False), ("rollups rebuild day", False),
-    ("assertions rebuild --apply", False), ("embed warmup", False),
+    ("embed warmup", False),
     ("embed backfill", False), ("embed backfill --apply", False),
     ("preset apply balanced --dry-run", False), ("future-command", False),
     ("status extra", False), (" HELP ", True), ("PRESET SHOW balanced", True),
@@ -83,7 +83,7 @@ def test_command_ownership(raw, read, context, monkeypatch):
         "_doctor_retention_text _doctor_repair_text _doctor_repair_apply_text "
         "_doctor_repair_level3_text _doctor_repair_level3_apply_text "
         "_doctor_repair_schema_stamp_text _doctor_repair_schema_stamp_apply_text "
-        "_backup_text _rotate_text _rotate_apply_text _rollups_text _assertions_text "
+        "_backup_text _rotate_text _rotate_apply_text _rollups_text "
         "_preset_text _embedding_warmup_text _embedding_backfill_text"
     )
     for name in renderers.split():

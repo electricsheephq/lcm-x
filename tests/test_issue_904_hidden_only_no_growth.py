@@ -1,7 +1,7 @@
 """#904: publish hidden leaves without growing the host view or spending its turn budget."""
 
 from copy import deepcopy
-from tests.old_form import old_form
+from tests.old_form import old_form, without_spans
 import hashlib
 import json
 import logging
@@ -32,7 +32,7 @@ def engine(tmp_path, monkeypatch):
         database_path=str(tmp_path / "lcm.db"), context_threshold=0.001,
         fresh_tail_count=8, fresh_tail_max_tokens=0,
         leaf_chunk_tokens=1000, dynamic_leaf_chunk_max=1000,
-        dynamic_leaf_chunk_enabled=False, threshold_full_sweep_enabled=False,
+        threshold_full_sweep_enabled=False,
         incremental_max_depth=0, l3_truncate_tokens=50,
         fresh_tail_pressure_yield_enabled=False, embeddings_enabled=False,
         temporal_rollups_enabled=False, empty_lifecycle_gc_enabled=False,
@@ -61,6 +61,37 @@ def _hidden_view(instance):
 
 def _compress(instance, host):
     return instance.compress(host, current_tokens=count_messages_tokens(host))
+
+
+def test_short_visible_reply_gets_a_span_for_the_large_hidden_question(engine):
+    instance, _ = engine
+    history = _history(5)
+    history[1]["content"] = "Yes."
+    instance._ingest_messages(history)
+    out = _compress(instance, history[1:])
+    node, = instance._dag.get_session_nodes(instance._session_id)
+    assert node.source_ids == [1, 2]
+    assert "\n#1-2, " in node.summary
+    assert out and out[-2:] == history[-2:]
+
+
+def test_a_retry_with_fewer_messages_gets_no_span_for_the_ones_it_left(engine, monkeypatch):
+    instance, _ = engine
+    history = _history(6)
+    history[0]["content"], history[1]["content"] = "Yes.", "Ok."
+    instance._ingest_messages(history)
+    chosen = []
+
+    def retried(chunk, **kwargs):  # The model refused the long piece, then took its first two messages.
+        chosen.append(count_messages_tokens(chunk))
+        part = chunk[:2]
+        return part, count_messages_tokens(part), "Yes. Ok.", 1, 1
+
+    monkeypatch.setattr(instance, "_summarize_leaf_chunk_with_rescue", retried)
+    _compress(instance, history)
+    node = instance._dag.get_session_nodes(instance._session_id)[0]
+    assert chosen[0] > 300 and node.source_ids == [1, 2]
+    assert node.summary == "Yes. Ok."
 
 
 def test_hidden_only_returns_identical_list_and_holds_attempts(engine, caplog):
@@ -211,7 +242,7 @@ def test_host_consuming_pass_is_byte_identical_to_922_base(engine):
     assert count_messages_tokens(result) < count_messages_tokens(host)
     assert instance._store_complete_frontier() > 0
     assert instance._no_progress_hold is None
-    encoded = json.dumps(old_form(result), sort_keys=True, separators=(",", ":")).encode()
+    encoded = json.dumps(old_form(without_spans(result)), sort_keys=True, separators=(",", ":")).encode()
     # Captured on #922's exact base, 72044e2c, before implementing D2.
     assert hashlib.sha256(encoded).hexdigest() == "340d690302034752325b5f9f4579d96ffc8d39e31853c28e213ce29fb32bf489"
 
@@ -331,10 +362,11 @@ def test_3081_e_zero_streak_before_and_after_normal_compaction(engine):
         "context_threshold", "context_threshold_source", "context_threshold_autoraised", "threshold_tokens",
         "last_prompt_tokens", "last_input_tokens", "last_output_tokens", "last_cache_read_tokens",
         "last_cache_write_tokens", "last_reasoning_tokens", "cache_metrics_available", "cache_read_ratio",
-        "store", "dag", "config", "proactive_recall", "config_sources", "config_source_warnings",
+        "store", "dag", "config", "config_sources", "config_source_warnings",
         "ignored_config_yaml_lcm_keys", "session_filters", "source_lineage", "ingest_protection",
         "preset_suggestion", "ingest_reconciliation", "runtime_identity", "token_counter",
         "identity_migration", "lifecycle", "lifecycle_fragmentation", "summary_route", "embeddings",
+        "overflow_recovery_failed", "overflow_recovery_failed_at",
     }
     for status in (before, after):
         assert set(status) == base_keys | {"hidden_only_streak"}

@@ -63,15 +63,11 @@ def test_cpu_limited_readiness_remedies(default_engine, monkeypatch, model, avai
         assert "configured but not runnable" in guidance["operator_action"]
 
 
-@pytest.mark.parametrize("override", ["", " ", "voyage", " fastembed "])
 @pytest.mark.parametrize("cpus", [1, 8])
 @pytest.mark.parametrize("consented", [False, True])
-def test_prefix_budget_matches_off_unless_semantic_active(default_engine, monkeypatch, override, cpus, consented):
+def test_prefix_budget_matches_off_unless_semantic_active(default_engine, monkeypatch, cpus, consented):
     engine = default_engine
     config = engine._config
-    config.proactive_recall_enabled = True
-    config.proactive_recall_budget_tokens = 500
-    config.proactive_recall_provider = override
     config.embeddings_enabled_explicit = consented
     config._embeddings_enabled_supplied = consented
     monkeypatch.setattr(tools, "effective_cpus", lambda: cpus)
@@ -88,9 +84,8 @@ def test_prefix_budget_matches_off_unless_semantic_active(default_engine, monkey
     assert off == 2000
     config.embeddings_enabled = True
     active = budget()
-    eligible = (override.strip() != "voyage" or consented) and (consented or cpus > 2 or override.strip())
-    assert active == off - (500 if eligible else 0)
-    if cpus <= 2 and not override.strip():
+    assert active == off
+    if cpus <= 2:
         # Assert the assembled bytes as well as the selected numerical budget.
         engine.on_session_start("synthetic-r4", context_length=2000)
         tail = [{"role": "user", "content": "current question"}]

@@ -38,8 +38,8 @@ def test_release_candidate_identity_surfaces_are_synchronized():
     ).read_text(encoding="utf-8")
 
     assert f"version: {IDENTITY_VERSION}" in manifest
-    assert f"hermes-lcm-x v{IDENTITY_VERSION} (16 tools)" in readme
-    assert f"hermes-lcm-x v{IDENTITY_VERSION} (16 tools)" in operator_guide
+    assert f"hermes-lcm-x v{IDENTITY_VERSION} (13 tools)" in readme
+    assert f"hermes-lcm-x v{IDENTITY_VERSION} (13 tools)" in operator_guide
     header = next((line for line in changelog.splitlines()
                    if line.startswith(f"## v{IDENTITY_VERSION} (")), "")
     assert header
@@ -84,19 +84,6 @@ def test_upgrade_guide_requires_sqlite_safe_backup_semantics():
     assert "stop Hermes and every other process that can write the database" in operator_guide
     assert "`lcm.db-wal` and `lcm.db-shm`" in operator_guide
     assert "one quiescent snapshot" in operator_guide
-
-
-def test_preanswer_guide_discloses_inherited_embedding_provider_behavior():
-    operator_guide = " ".join(
-        (REPO_ROOT / "docs" / "operator-guide.md")
-        .read_text(encoding="utf-8")
-        .split()
-    )
-
-    assert "may call `lcm_recall`" in operator_guide
-    assert "may send the current question to that provider" in operator_guide
-    assert "Disabling the selective compiler does not prevent" in operator_guide
-    assert "Pre-answer evidence alone remains provider-free." not in operator_guide
 
 
 def test_release_candidate_notes_cover_only_the_merged_release_scope():

@@ -73,6 +73,7 @@ body:
     attributes:
       label: Diagnostics
       description: >-
+        Say whether you or your agent saw an error or a warning, and quote it; write 'none' if there was nothing.
         Read-only `/lcm status` and `/lcm doctor`, or the `lcm_status` and `lcm_doctor` tools with default arguments
         (in Hermes' terminal or desktop app; do not run repair or apply modes to reproduce). Add short log excerpts,
         for example from `hermes logs --since 1h -n 2000 | grep -i lcm`, only the relevant LCM-X or Hermes config, and

@@ -9,6 +9,8 @@ from dataclasses import FrozenInstanceError, replace
 
 import pytest
 
+from tests.date_settings import PLAIN_SUMMARIES
+
 from hermes_lcm import compaction, escalation, leaf_prep, tokens
 from hermes_lcm import engine as lcm_engine
 from hermes_lcm.config import LCMConfig
@@ -38,6 +40,7 @@ def make_engine(tmp_path, prep):
 
     def make(**settings):
         config = LCMConfig(**{
+            **PLAIN_SUMMARIES,
             "database_path": str(tmp_path / f"store-{len(engines)}.db"),
             "background_leaf_prep_enabled": True,
             "background_merge_prep_enabled": True,
@@ -62,7 +65,7 @@ def make_engine(tmp_path, prep):
 
     yield make
 
-    assert prep.wait_idle(10)
+    assert prep.wait_idle(60)
     for engine in engines:
         engine.shutdown()
 
@@ -92,7 +95,7 @@ def worker(prep, monkeypatch):
         job = jobs.pop()
         if start:
             assert enqueue(job)
-            assert prep.wait_idle(10)
+            assert prep.wait_idle(60)
         return job
 
     return run
@@ -111,9 +114,9 @@ def model(monkeypatch):
     return calls
 
 
-def _sweep(engine, target=2500):
+def _sweep(engine, target=2500, topic=FOCUS):
     return engine._run_threshold_sweep_condensation(
-        target_tokens=target, pass_budget=5, deadline=float("inf"), focus_topic=FOCUS,
+        target_tokens=target, pass_budget=5, deadline=float("inf"), focus_topic=topic,
     )
 
 
@@ -176,17 +179,16 @@ def test_extracted_summary_arguments(make_engine, monkeypatch, worker):
 
     monkeypatch.setattr(lcm_engine, "summarize_with_escalation", summarize)
     monkeypatch.setattr(escalation, "summarize_with_escalation", summarize)
-    monkeypatch.setattr(engine, "_derive_auto_focus_topic", lambda _: "topic")
     expected = dict(
         text="one\n\n---\n\ntwo", source_tokens=3000, token_budget=1200, depth=2,
         model="primary", fallback_models=["fallback"], reasoning_effort="low",
         l2_budget_ratio=0.25, l3_truncate_tokens=42, focus_topic="topic",
-        custom_instructions="Keep facts.", prompt_version=2, verbatim_small_source=True,
+        custom_instructions="Keep facts.", prompt_version=2, verbatim_small_source=True, parts=2,
     )
     assert lcm_engine._condensation_summary_args(nodes, engine._config, "topic") == expected
     worker(engine)
     background, = calls
-    assert {key: background[key] for key in expected} == expected
+    assert {key: background[key] for key in expected} == dict(expected, focus_topic="")
     assert background.keys() - expected.keys() == {"circuit_breaker", "spend_guard", "provenance", "timeout",
                                                     "route_key_prefix"}
     assert background["circuit_breaker"] is engine._summary_circuit_breaker
@@ -205,7 +207,6 @@ def test_two_planned_groups_match_pass_and_publish(make_engine, worker, model, p
     candidate, baseline = make_engine(), make_engine(background_merge_prep_enabled=False)
     for engine in (candidate, baseline):
         _add_nodes(engine)
-        monkeypatch.setattr(engine, "_derive_auto_focus_topic", lambda _: FOCUS)
     selected = []
     select = baseline._select_threshold_sweep_condensation_group
 
@@ -224,9 +225,9 @@ def test_two_planned_groups_match_pass_and_publish(make_engine, worker, model, p
     assert vars(job.merge_plan[0][0]).keys() == {"node_id", "depth", "summary", "token_count"}
     assert [(call[0], call[-1]) for call in model] == [("merge", "lcm-leaf-prep")] * 2
     assert lcm_engine.count_tokens(MERGE_SUMMARY) == 1000
-    assert _sweep(baseline) == (2, "summary_prefix_target_reached")
+    assert _sweep(baseline, topic=None) == (2, "summary_prefix_target_reached")
     assert list(map(_ids, job.merge_plan)) == selected
-    assert _sweep(candidate) == (2, "summary_prefix_target_reached")
+    assert _sweep(candidate, topic=None) == (2, "summary_prefix_target_reached")
     assert len(model) == 4  # two worker calls plus the two baseline foreground calls
     assert [call[1:-1] for call in model[:2]] == [call[1:-1] for call in model[2:]]
     assert prep.status()["cached_merges"] == 0
@@ -375,11 +376,11 @@ def test_merge_gates_after_leaf_step(make_engine, prep, worker, model, monkeypat
 
             monkeypatch.setattr(escalation, "summary_route_available", unavailable)
         elif gate == "foreground-guard":
-            monkeypatch.setattr(job.foreground_guard, "remaining", lambda: leaf_prep._MIN_FOREGROUND_SLOTS - 1)
+            job.foreground_guard._calls = [leaf_prep.time.monotonic()] * (job.foreground_guard.max_calls - 1)
         elif gate == "background-guard":
             guard = prep._guard(job)
             assert guard.remaining() > guard.max_calls // 2
-            monkeypatch.setattr(guard, "allows", lambda: False)
+            guard._calls = [leaf_prep.time.monotonic()] * guard.max_calls
         elif gate == "call-slot":
             assert prep._call_slot.acquire(blocking=False)
         elif gate == "generation":
@@ -446,7 +447,7 @@ def test_leaves_first_and_shared_limit(make_engine, worker, prep, model, caplog,
 
 @pytest.mark.parametrize(("turns", "leaves", "merges"), [(0, 0, 4), (40, 3, 1)])
 def test_merge_keeps_half_of_eight_call_window(make_engine, worker, prep, model, turns, leaves, merges):
-    engine = make_engine(summary_prefix_target_tokens=1)
+    engine = make_engine(summary_prefix_target_tokens=1, background_leaf_prep_max_calls=8)
     _add_nodes(engine, 10)
     history = _view(turns) if turns else []
     if history:
@@ -540,7 +541,7 @@ def test_cached_group_is_kept_when_later_siblings_fill_cache(make_engine, worker
     assert list(prep._merges[job.key]) == list(map(_ids, job.merge_plan))
 
 
-@pytest.mark.parametrize("movement", ["frontier", "generation"])
+@pytest.mark.parametrize("movement", ["session", "generation"])
 def test_moved_during_call_is_not_cached(make_engine, worker, prep, model, monkeypatch, movement):
     engine = make_engine()
     _add_nodes(engine)
@@ -552,7 +553,7 @@ def test_moved_during_call_is_not_cached(make_engine, worker, prep, model, monke
             prep.discard(path)
         else:
             with sqlite3.connect(path) as conn:
-                conn.execute("UPDATE lcm_lifecycle_state SET current_frontier_store_id = 42 WHERE conversation_id = 'conv'")
+                conn.execute("UPDATE lcm_lifecycle_state SET current_session_id = 'T' WHERE conversation_id = 'conv'")
         return invoke(*args, **kwargs)
 
     monkeypatch.setattr(escalation, "_invoke_summary_llm", move)
@@ -624,7 +625,7 @@ def test_off_scripted_call_log(make_engine, worker, model, caplog):
     assert [call[0] for call in model] == ["leaf", "leaf"]
     assert len(lines) == len(model)
     signature = hashlib.sha256(repr((model, lines)).encode()).hexdigest()
-    assert signature == "376a61909e1856c89d2fc87027b967477c16a6ebf9d76e100369eb84da486162"
+    assert signature == "2d3af0e8db8bd89ab1284f66ce56b3412b5819f8c3142b53bed182fbb7a2ba79"
 
 
 def test_unchanged_enqueue_uses_no_selections_with_2000_nodes(make_engine, worker, monkeypatch):

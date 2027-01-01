@@ -10,14 +10,11 @@ from .message_analysis import _tool_call_id
 
 def default_prefix_budget(
     *, ceiling: int, overhead: int, leading_tokens: int, tail_tokens: int,
-    repaired_tail_tokens: int, recall_budget_tokens: int | None,
-    proactive_recall_enabled: bool, embeddings_enabled: bool, survival_fit: bool,
+    repaired_tail_tokens: int, survival_fit: bool,
 ) -> int:
-    """Reserve the measured tail/recall; the quarter floor requires later fitting."""
+    """Reserve the measured tail; the quarter floor requires later fitting."""
     return max(
-        ceiling - overhead - leading_tokens - max(tail_tokens, repaired_tail_tokens)
-        - (max(0, int(recall_budget_tokens or 0))
-           if proactive_recall_enabled and embeddings_enabled else 0),
+        ceiling - overhead - leading_tokens - max(tail_tokens, repaired_tail_tokens),
         ceiling // 4 if survival_fit else 0,
     )
 

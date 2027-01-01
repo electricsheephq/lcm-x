@@ -108,7 +108,7 @@ def _key(message):
     return (message.get("role"), message.get("content"))
 
 
-def _run(tmp_path, monkeypatch, caplog, shape, repair="emulated", mode="dynamic"):
+def _run(tmp_path, monkeypatch, caplog, shape, repair="emulated", mode="bounded-leaf"):
     monkeypatch.setattr(lcm_engine_module, "summarize_with_escalation", _stub_summarizer())
     config = LCMConfig(
         database_path=str(tmp_path / "lcm.db"),
@@ -117,9 +117,7 @@ def _run(tmp_path, monkeypatch, caplog, shape, repair="emulated", mode="dynamic"
         large_output_externalization_enabled=True,
         large_output_externalization_path=str(tmp_path / "externalized"),
     )
-    if mode == "dynamic":
-        config.dynamic_leaf_chunk_enabled = True
-        config.dynamic_leaf_chunk_max = 400
+    config.dynamic_leaf_chunk_max = 400
     engine = LCMEngine(config=config, hermes_home=str(tmp_path / "home"))
     engine.on_session_start(SID, platform="acp", context_length=200_000)
     if mode == "threshold-sweep":
@@ -191,7 +189,7 @@ def _run(tmp_path, monkeypatch, caplog, shape, repair="emulated", mode="dynamic"
 
 
 @pytest.mark.parametrize("repair", REPAIR_PARAMS)
-@pytest.mark.parametrize("mode", ["dynamic", "threshold-sweep"])
+@pytest.mark.parametrize("mode", ["bounded-leaf", "threshold-sweep"])
 @pytest.mark.parametrize("shape", ["between", "after-assistant", "control"])
 def test_leaf_chunk_never_splits_a_parallel_tool_group(tmp_path, monkeypatch, caplog, shape, mode, repair):
     out = _run(tmp_path, monkeypatch, caplog, shape, repair=repair, mode=mode)

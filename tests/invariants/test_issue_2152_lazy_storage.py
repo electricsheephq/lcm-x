@@ -15,7 +15,6 @@ from types import ModuleType, SimpleNamespace
 import pytest
 
 from hermes_lcm import engine as engine_module, engine_registry
-from hermes_lcm.config import LCMConfig
 from hermes_lcm.engine import LCMEngine
 
 
@@ -164,29 +163,6 @@ def test_diagnostics_before_session_open_on_demand(preflight, entry):
     assert preflight.binds == [str(preflight.home / "lcm.db")]
     from hermes_lcm.inactive_record import inactive_record_notice
     assert inactive_record_notice(str(preflight.home))
-
-
-@pytest.mark.parametrize("attribute", ["_assertions", "_entities", "_query_views", "_adaptive_retrieval", "_assertion_extractor"])
-def test_optional_helper_first_access_opens_once(preflight, attribute):
-    engine, _ = preflight.register()
-    assert preflight.binds == []
-    getattr(engine, attribute)
-    assert preflight.binds == [str(preflight.home / "lcm.db")]
-
-
-def test_constructor_with_optional_stores_is_lazy(tmp_path, preflight):
-    engine = LCMEngine(config=LCMConfig(
-        assertions_enabled=True, entities_enabled=True, query_views_enabled=True,
-        adaptive_retrieval_enabled=True, assertion_extraction_enabled=True,
-    ), hermes_home=str(tmp_path / "optional"))
-    try:
-        assert preflight.connects == []
-        assert engine._assertion_extractor is not None
-        assert engine._entities is not None
-        assert engine._adaptive_retrieval is not None
-        assert len(preflight.binds) == 1
-    finally:
-        engine.shutdown()
 
 
 @pytest.mark.parametrize("slot", ["inactive", "abandoned"])
@@ -365,4 +341,3 @@ def test_shutdown_after_failed_rebind_with_pending_tail_never_reopens(preflight,
     assert old_store._conn is None  # the old profile's store was still closed
     unflushed = [r for r in caplog.records if "unflushed=1" in r.getMessage()]
     assert bool(unflushed) is append_fails
-

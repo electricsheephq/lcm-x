@@ -14,7 +14,9 @@ import pytest
 
 from hermes_lcm import compaction, engine as engine_module, leaf_prep, tokens
 from hermes_lcm.escalation import ForegroundBudget, ForegroundEstimates, SweepBudgetExhausted
+from hermes_lcm.summary_stamps import without_span
 from hermes_lcm.tokens import count_messages_tokens, count_tokens
+from tests.old_form import without_spans
 from tests.test_787_slice1_background_leaf_prep import _engine, _view
 from tests.test_787_slice1_background_leaf_prep import _isolated as _isolated
 from tests.test_issue_605_foreground_budget import _depth_0_nodes
@@ -46,7 +48,6 @@ BASE_GRID = {
     0: [(1, 1134), (1, 148), (1, 254)],
     -1: [(1, 1134), (1, 148), (1, 254)],
 }
-BASE_HER_ORDER = "PLLM"
 BASE_INTERRUPTED_SNAPSHOT = "05e2e45464634f633070c66f37a8f065a71d5b67b020add0588fe9a3ac02d340"
 
 
@@ -125,7 +126,7 @@ def scripted(tmp_path, monkeypatch, clock, caplog):
                 background_merge_prep_enabled=switches[1], condensation_fanin=2,
                 survival_fit=False, embeddings_enabled=False, summary_prefix_target_tokens=CAP,
                 foreground_soft_seconds=soft, foreground_hard_seconds=hard, leaf_chunk_tokens=1200,
-                depth_target_ratio=0.70 if her or depth_target else 0, proactive_recall_enabled=False,
+                depth_target_ratio=0.70 if her or depth_target else 0,
             )
             engines.append(engine)
             return engine
@@ -184,6 +185,14 @@ def scripted(tmp_path, monkeypatch, clock, caplog):
             output = engine.compress(view, current_tokens=engine.threshold_tokens + 9_000)
             status = engine.get_status()["threshold_full_sweep"]
             logs = list(caplog.messages)
+            if preserve_off_clock:
+                # The archived log digest includes prompt sizes and the raw backlog after each sweep.
+                sizes = f"{count_messages_tokens(view)}→{count_messages_tokens(output)} tokens"
+                plain_view, plain_output = without_spans(view), without_spans(output)
+                old_sizes = f"{count_messages_tokens(plain_view)}→{count_messages_tokens(plain_output)} tokens"
+                backlog = f"backlog_tokens={engine._raw_backlog_tokens(output)} "
+                old_backlog = f"backlog_tokens={engine._raw_backlog_tokens(plain_output)} "
+                logs = [line.replace(sizes, old_sizes).replace(backlog, old_backlog) for line in logs]
             history.append({
                 "before": before, "after": engine._summary_frontier_tokens(),
                 "leaves": engine._dag.get_session_depth_stats("S").get(0, {}).get("count", 0) - previous_leaves,
@@ -227,14 +236,27 @@ def _summary(history):
     return [(row["order"], row["leaves"], row["after"]) for row in history]
 
 
+def _plain_nodes(row):
+    # Keep the original synthetic counts on seeded nodes. Only undo the cost of a new range.
+    extra = {n["node_id"]: n["token_count"] - count_tokens(without_span(n["summary"]))
+             for n in row["nodes"] if without_span(n["summary"]) != n["summary"]}
+    for node in row["nodes"]:
+        if node["node_id"] in extra:
+            assert node["token_count"] == count_tokens(node["summary"])
+    return [dict(n, summary=without_span(n["summary"]), token_count=n["token_count"] - extra.get(n["node_id"], 0),
+                 source_token_count=n["source_token_count"] - (
+                     sum(extra.get(i, 0) for i in n["source_ids"]) if n["source_type"] == "nodes" else 0))
+            for n in row["nodes"]]
+
+
 def _published_and_returned(history):
     return hashlib.sha256(json.dumps(
-        [(row["nodes"], row["output"]) for row in history], sort_keys=True,
+        [(_plain_nodes(row), without_spans(row["output"])) for row in history], sort_keys=True,
     ).encode()).hexdigest()
 
 
 def _returned_digest(row, *, normalize_node_ids=False):
-    output = row["output"]
+    output = without_spans(row["output"])
     if normalize_node_ids:
         # Moving the cached merge before the leaf changes their allocation order in the DAG.
         header = re.compile(r"^(\[[^\n\]]+ Summary \(d\d+, node )\d+(\)\])$", re.M)
@@ -268,7 +290,9 @@ def _promotion_interrupted(scripted, monkeypatch):
 
 def _off_snapshot(history):
     return hashlib.sha256(json.dumps(
-        [(row["order"], row["nodes"], row["logs"]) for row in history], sort_keys=True,
+        [(row["order"], _plain_nodes(row),
+          [line for line in row["logs"] if not line.startswith("LCM compaction work: ")])
+         for row in history], sort_keys=True,
     ).encode()).hexdigest()
 
 
@@ -316,8 +340,10 @@ def test_her_under_cap_before_promotion(scripted, monkeypatch):
     monkeypatch.setattr(engine_module.LCMEngine, "_run_threshold_sweep_condensation", run)
     row, = scripted(turns=(4,), prep=1, her=True)
     assert row["depth_target"] and row["before"] < CAP < before_cached_merges[0]
-    assert row["order"] == BASE_HER_ORDER
-    assert row["order"].startswith("PL") and "M" in row["order"]
+    # The observed prompt is still above the trigger after one leaf. Finish the ordinary pass before merging.
+    assert row["order"] == "PLLM"
+    assert (row["leaves"], row["merges"], row["total"]) == (3, 1, 4)
+    assert row["output"][-2:] == _view(4)[-2:]
 
 
 @pytest.fixture
@@ -347,7 +373,7 @@ def admissions(scripted, monkeypatch):
 def test_under_cap_prepared_merge_preserves_first_leaf(scripted, admissions):
     row, = scripted(**SOFT_PUSH)
     assert row["before"] < CAP < row["after"]
-    assert (row["leaves"], count_messages_tokens(row["output"])) == (3, 1576)
+    assert (row["leaves"], count_messages_tokens(without_spans(row["output"]))) == (3, 1576)
     assert row["order"] in {"PPLC", "PPCL"}
     assert admissions[0] == ("", 0, "")
     stop, = [line for line in row["logs"] if line.startswith("LCM compaction stop:")]
@@ -365,16 +391,20 @@ def test_under_cap_prepared_merge_preserves_first_leaf(scripted, admissions):
 ])
 def test_under_cap_prepared_merge_controls(scripted, admissions, overrides, tokens_returned, returned_digest):
     row, = scripted(**(SOFT_PUSH | overrides))
-    assert (row["leaves"], count_messages_tokens(row["output"])) == (3, tokens_returned)
+    assert (row["leaves"], count_messages_tokens(without_spans(row["output"]))) == (3, tokens_returned)
     assert _returned_digest(row, normalize_node_ids=True) == returned_digest
 
 
 def test_under_cap_prepared_merge_with_default_budgets_and_depth_target(scripted, admissions):
     row, = scripted(**(SOFT_PUSH | dict(hard=0, depth_target=True)))
     assert row["depth_target"]
-    assert (row["leaves"], count_messages_tokens(row["output"])) == (3, 1306)
+    assert row["before"] < CAP < row["after"]
+    # The cached merge leaves room for the first leaf. Depth cannot buy another 70s call past the 60s target.
+    assert row["order"] in {"PPLC", "PPCL"}
+    assert row["reason"] == "soft_target_reached"
+    assert (row["leaves"], count_messages_tokens(without_spans(row["output"]))) == (3, 1576)
     assert _returned_digest(row, normalize_node_ids=True) == (
-        "115448baf4360d1bddabcabdd65ff7c8980c0793ae7d4d48334ec577b002d17f"
+        "3895d4f45d4d91910a804685f83890711f812f94039efcffe2af8c57912765fd"
     )
 
 
@@ -387,7 +417,7 @@ def test_over_cap_prepared_merge_keeps_repair_reserve_and_leaf_admission(scripte
         ("condensation", 0, ""),
         ("condensation", 0, "soft_target_reached"),  # Next leaf, after the first has spent 20 s.
     ]
-    assert (row["order"], row["leaves"], count_messages_tokens(row["output"])) == ("CL", 1, 3354)
+    assert (row["order"], row["leaves"], count_messages_tokens(without_spans(row["output"]))) == ("CL", 1, 3354)
     assert _returned_digest(row) == "dae676f1bff3ec45da79ba04c5c178e13ccb29b85c516925a6b94636b63a1677"
 
 
@@ -397,7 +427,7 @@ def test_under_cap_prepared_merge_restores_progress_before_after_leaf_merges(scr
     assert row["order"] == "PPC" and row["leaves"] == 2
     assert row["reason"] == "soft_target_reached"
     assert admissions == [("condensation", 0, "soft_target_reached")]
-    assert count_messages_tokens(row["output"]) == 1441
+    assert count_messages_tokens(without_spans(row["output"])) == 1441
     assert _returned_digest(row) == "493224fc05c5f6c0ae1f886b8f3c0bcf8e853e04784ea11c9cfb82ad57d12e04"
 
 

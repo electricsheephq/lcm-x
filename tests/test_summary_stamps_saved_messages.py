@@ -13,11 +13,11 @@ from hermes_lcm import engine as engine_module
 from hermes_lcm import escalation, externalize, leaf_prep, store_complete, summary_input_clip, tokens
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.summary_input_clip import externalized_preview
-from hermes_lcm.summary_stamps import quote_summary_label_lines, stamped_leaf_cost
+from hermes_lcm.summary_stamps import quote_summary_label_lines, stamped_leaf_cost, without_span
 from tests.invariants import test_issue_1555_repeated_text as repeated_text
 from tests.invariants import test_issue_3548_summary_text_order as summary_text_order
 from tests.test_issue_1162_retained_escape import lines  # noqa: F401 (pytest fixture)
-from tests.test_787_slice1_background_leaf_prep import PAD, _engine, _frontier, _turn_end
+from tests.test_787_slice1_background_leaf_prep import PAD, _engine, _frontier, _turn_end, _use_up_the_calls
 from tests.test_issue_1409_background_previews import (
     IMAGE_BYTES,
     _large,
@@ -101,7 +101,7 @@ def test_c_stamped_saved_preview_promotes(worker, monkeypatch):
     engine.compress(view, current_tokens=engine.threshold_tokens + 1)
     assert prepared and len(prompts) == calls and state.counters["promoted"]
     nodes = engine._dag.get_session_nodes("S")
-    assert any(node.source_ids == list(prepared[0].covered_store_ids) and node.summary.startswith("Covers:")
+    assert any(node.source_ids == list(prepared[0].covered_store_ids) and node.summary == prepared[0].summary
                for node in nodes)
 
 
@@ -142,15 +142,16 @@ def test_e_held_guard_and_cached_sizing(worker, monkeypatch):
     assert len(first) == len(set(first)) == 2 and not prompts
     _turn_end(engine, view[:12], tokens_now=46_000)
     assert reads == first and not prompts
-    with monkeypatch.context() as held:
-        held.setattr(escalation.SummarySpendGuard, "allows", lambda _: False)
-        _turn_end(engine, view, tokens_now=46_000)
-        assert state.counters["held_by_spend_guard"] == 1
-        assert reads == first and not prompts
+    _use_up_the_calls(engine)
+    _turn_end(engine, view, tokens_now=46_000)
+    assert state.counters["held_by_spend_guard"] == 1
+    assert reads == first and not prompts
 
 
-def test_held_stamped_worker_counts_warm_media_and_labels(worker, monkeypatch):
+@pytest.mark.parametrize("version, held", [(1, 1), (4, 0)])
+def test_held_stamped_worker_counts_warm_media_and_labels(worker, monkeypatch, version, held):
     engine, state = worker
+    engine._config.summary_prompt_version = version
     view, prompts = _worker_case(monkeypatch, {})
     view[1:1] = _dated_picture_rows("user", [True, True])
     view = view[:12]
@@ -171,14 +172,17 @@ def test_held_stamped_worker_counts_warm_media_and_labels(worker, monkeypatch):
     engine._config.leaf_chunk_tokens = stored_sizes[-1] + sum(state._saved_sizes.values()) + 1
     assert 0 < engine._config.leaf_chunk_tokens < 20_000
     reads.clear()
-    monkeypatch.setattr(escalation.SummarySpendGuard, "allows", lambda _: False)
+    _use_up_the_calls(engine)
     _turn_end(engine, view, tokens_now=46_000)
-    assert state.counters["held_by_spend_guard"] == 1
+    # Only the opt-in writer charges labels before deciding that a full piece is ready.
+    assert state.counters["held_by_spend_guard"] == held
     assert not reads and not prompts
 
 
-def test_f_merge_pair_next_to_saved_picture_is_not_split(worker, monkeypatch):
+@pytest.mark.parametrize("version", [1, 4])
+def test_f_merge_pair_next_to_saved_picture_is_not_split(worker, monkeypatch, version):
     engine, _ = worker
+    engine._config.summary_prompt_version = version
     view, prompts = _worker_case(monkeypatch, {})
     caption = _dated_picture_rows("user", [True])[0]
     base = {"role": "user", "content": PAD * 2}
@@ -191,7 +195,9 @@ def test_f_merge_pair_next_to_saved_picture_is_not_split(worker, monkeypatch):
     chunks = [leaf.covered_store_ids for leaf in _ready(engine)]
     assert chunks[0] == (picture_id,)
     assert any({base_id, merged_id} <= set(chunk) for chunk in chunks)
-    assert any(re.search(rf"#{base_id}[^\n]*#{merged_id}[^\n]*USER", prompt) for _, prompt in prompts)
+    paired, = [prompt for _, prompt in prompts if "Appended fixture." in prompt]
+    assert re.search(rf"#{base_id}[^\n]*#{merged_id}[^\n]*USER", paired)
+    assert merged["content"] in paired
 
 
 @pytest.mark.parametrize("issue", [3548, 1555])
@@ -254,14 +260,12 @@ def test_g_published_stamps_use_rematched_sources(tmp_path, monkeypatch, lines, 
         assert rematches
         checked = 0
         for node in engine._dag.get_session_nodes("S"):
-            coverage, _, marker = node.summary.partition("\n")
+            marker = without_span(node.summary)
             if node.depth != 0 or node.summary not in rematched_summaries or marker not in prompts:
                 continue
             labels = re.findall(r"^\[([^\]\n]+)\]:", prompts[marker], re.MULTILINE)
             labelled = {int(source) for label in labels for source in re.findall(r"#(\d+)", label)}
             assert labelled and labelled <= set(node.source_ids)
-            assert coverage.startswith("Covers: ")
-            assert coverage.endswith(f"(#{min(node.source_ids)} to #{max(node.source_ids)}).")
             checked += 1
         assert checked
     finally:
@@ -384,4 +388,6 @@ def test_larger_first_try_saved_preview_code_budget(tmp_path, monkeypatch, mode)
         assert sent.count(f" · {code}]: ") == len(rows)
         print(f"{mode}: budget={budget} sent={count(sent)} coded_no_preview={count(coded_base)}")
         assert count(sent) <= budget
-        assert ("[preview:" in sent) == (mode == "roomy")
+        # When it is tight, the one preview is shortened to the room (#4000): its start and its end stay.
+        assert "[preview: Saved opening." in sent and "Saved closing.]" in sent
+        assert (" … " in sent) == (mode == "tight")

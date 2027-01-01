@@ -40,6 +40,7 @@ def test_fixture_load_after_previous_test_scan(tmp_path, loader):
             if phase == "start":
                 previous_path = tmp_path
                 _v0292_store(tmp_path)
+                monkeypatch.setattr(db, "INTEGRITY_SCAN_QUIET_SECONDS", 0)
                 monkeypatch.setattr(db, "_run_background_integrity_scan", held_scan)
                 with closing(sqlite3.connect(tmp_path / "hermes/lcm.db")) as conn:
                     assert db._dispatch_background_integrity_scan(conn, _spec())

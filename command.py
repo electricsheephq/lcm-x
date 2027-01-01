@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from contextlib import closing, nullcontext, suppress
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from enum import Enum
@@ -14,6 +15,8 @@ import logging
 import math
 import re
 import sqlite3
+import shutil
+import threading
 import time
 from typing import Any
 import uuid
@@ -23,8 +26,9 @@ from .ingest_policy import embedding_prefix_suffix, split_prefix_revision
 from .config import (
     effective_embedding_model, embedding_provider_id, hermes_auxiliary_compression_max_concurrency, lcm_env_get,
 )
-from .command_auth import CommandInvocation, Decision, authorize
+from .command_auth import CommandInvocation, Decision, NO_PROFILE_DATABASE, OPEN_PROFILE, authorize
 from .store_owner import StoreOwnerRefused
+from . import externalize, prep_file
 from .doctor_dedupe import _doctor_dedupe_mark_text as _doctor_dedupe_mark_text
 from .doctor_dedupe import _doctor_dedupe_text as _doctor_dedupe_text
 from .command_doctor import (
@@ -37,13 +41,14 @@ from .command_status import (
     _embedding_maintenance_status_lines as _embedding_maintenance_status_lines,
 )
 from .db_bootstrap import (
-    _create_stem_fts,
+    _create_stem_fts, get_existing_table_names,
     check_external_content_fts_integrity,
     external_content_fts_needs_repair,
     inspect_lcm_schema_health as inspect_lcm_schema_health,
     join_background_integrity_scans,
     dispatch_background_stem_backfill,
     stem_index_status as stem_index_status,
+    trigram_supported, drop_trigrams, _failed_trigrams,
     load_integrity_failed as load_integrity_failed,
     remediate_interim_schema_stamp,
     repair_external_content_fts,
@@ -85,16 +90,14 @@ from .presets import (
 )
 from .maintenance import backup_database, externalized_payload_inventory, rotate_backup_database
 from .level3_repair import repair_level3_fragments, scan_level3_fragments
-from .assertion_rebuild import rebuild_assertions
-from .assertion_store import AssertionSchemaUnavailableError, AssertionStore
 from . import rollup_builder
-from .rollup_periods import SET_ZONE_SOURCES, engine_calendar, host_zone, resolve_first_level, stored_rollup_zone
-from .rollup_store import RollupStore
+from .rollup_periods import SET_ZONE_SOURCES, engine_calendar, host_zone, resolve_first_level, stored_day_move, stored_rollup_zone, SET_MOVE
+from .rollup_store import DAY_MOVE_PAUSE, RollupStore
 from .sqlite_util import _sqlite_savepoint
 from .sidecar_ingest import SIDECAR_SESSION_PREFIX
 from .session_patterns import build_session_match_keys, matches_session_pattern
-from .store import build_message_fts_spec, build_message_stem_fts_spec, delete_chunk_inflight, delete_host_uid_bindings, delete_ingest_ledger_rows, delete_message_copy_marks, delete_message_relations, delete_session_lineage, \
-    run_session_purges, RecordsFormatError
+from .store import build_message_fts_spec, build_message_stem_fts_spec, build_message_trigram_fts_spec, delete_chunk_inflight, delete_host_uid_bindings, delete_ingest_ledger_rows, delete_message_copy_marks, delete_message_relations, delete_session_lineage, \
+    delete_message_rows, run_session_purges, session_deletion, session_purges_committed, RecordsFormatError
 from .store import ensure_event_time_index
 from .survival_fit import SURVIVAL_FIT_COUNTER_KEY as SURVIVAL_FIT_COUNTER_KEY, survival_counter_store_key as survival_counter_store_key
 from .host_uid import host_uid_doctor_lines as host_uid_doctor_lines
@@ -561,7 +564,6 @@ def _help_text(error: str | None = None) -> str:
         "- /lcm rollups: show temporal-rollup status for the current session",
         "- /lcm rollups rebuild <day|week|month|all> [date] [apply]: synchronously rebuild a bounded UTC target set; a "
         "period can take minutes, sometimes much longer",
-        "- /lcm assertions rebuild [--apply] [--limit N]: preview or run one bounded exact-row assertion batch",
         "- /lcm preset show [name]: inspect shipped preset metadata and benchmark provenance",
         "- /lcm preset suggest: preview the best shipped preset for the current engine state",
         "- /lcm preset apply <name> --dry-run: preview env-var changes without mutating live config",
@@ -621,6 +623,7 @@ def _scan_clean_candidates(engine) -> dict[str, Any]:
 
     return {
         "error": None,
+        "sessions": {row[0] for row in rows},
         "candidates": candidates,
         "ignored_count": ignored_count,
         "stateless_count": stateless_count,
@@ -990,14 +993,16 @@ def _doctor_repair_apply_text(engine) -> str:
             "note: repair apply aborted before any FTS tables were repaired",
         ])
 
-    # Join any in-flight background integrity scan first: otherwise a scan still
+    # Stop this store's background integrity scans first: otherwise a scan still
     # mid-flight can error out (or re-check) after the repair commits and re-write
     # a fresh fts_integrity_failed marker, reproducing F1's stuck false-positive
     # via a race (F3).
-    join_background_integrity_scans()
+    # A running stem worker has already read its reset flag. Join before taking the lock its next job may need.
+    join_background_integrity_scans(stop=True, only=engine._store.connection)
 
     store = engine._store
     conn = store.connection
+    optional = [build_message_stem_fts_spec(), *([build_message_trigram_fts_spec()] if trigram_supported() else [])]
     try:
         # #2345: the store write lock keeps a concurrent foreground ingest on this
         # shared connection out of these transactions. The FTS helpers own their
@@ -1006,10 +1011,17 @@ def _doctor_repair_apply_text(engine) -> str:
             messages_result = repair_external_content_fts(conn, build_message_fts_spec())
             nodes_result = repair_external_content_fts(conn, build_nodes_fts_spec())
             with store.atomic(immediate=True):
-                _create_stem_fts(conn, build_message_stem_fts_spec())
-                conn.executemany("INSERT OR REPLACE INTO metadata(key, value) VALUES(?, ?)",
-                                 [("fts_stem_state", "backfilling"), ("fts_stem_reset", "1")])
-        dispatch_background_stem_backfill(conn, build_message_stem_fts_spec())
+                for spec in optional:
+                    if spec.partial:
+                        drop_trigrams(conn)
+                    _create_stem_fts(conn, spec)
+                    conn.execute("INSERT OR REPLACE INTO metadata VALUES(?, 'backfilling')", (spec.state_key + "_state",))
+                    if not spec.partial:
+                        conn.execute("INSERT OR REPLACE INTO metadata VALUES('fts_stem_reset','1')")
+            dispatch_background_stem_backfill(conn, optional[0])
+            if trigram_supported():
+                _failed_trigrams.discard(store.db_identity)
+                store._setup_trigrams()  # Restore this writer's TEMP triggers and queue the new index.
     except sqlite3.Error as exc:
         return "\n".join([
             "LCM doctor repair apply",
@@ -1083,7 +1095,7 @@ def _doctor_repair_level3_text(engine) -> str:
 
 def _doctor_repair_level3_apply_text(engine) -> str:
     """Report in-place repair outcomes, totals, and a second scan."""
-    join_background_integrity_scans()
+    join_background_integrity_scans(stop=True, only=engine._store.connection)
     result = repair_level3_fragments(engine)
     lines = ["LCM doctor repair level3 apply", f"status: {result['status']}"]
     if result["reason"]:
@@ -1167,7 +1179,9 @@ def _schema_stamp_drop_lines(plan: dict[str, Any], *, applied: bool) -> list[str
 
 
 def _doctor_repair_schema_stamp_text(engine) -> str:
-    db_path = Path(engine._store.db_path)
+    from .retrieval_core import _store_resolved_db_path
+
+    db_path = _store_resolved_db_path(engine._store)
     lines = ["LCM doctor repair schema-stamp"]
     if not db_path.exists():
         return "\n".join([
@@ -1200,7 +1214,9 @@ def _doctor_repair_schema_stamp_text(engine) -> str:
 
 
 def _doctor_repair_schema_stamp_apply_text(engine) -> str:
-    db_path = Path(engine._store.db_path)
+    from .retrieval_core import _store_resolved_db_path
+
+    db_path = _store_resolved_db_path(engine._store)
     lines = ["LCM doctor repair schema-stamp apply"]
     if not db_path.exists():
         return "\n".join([
@@ -1392,11 +1408,16 @@ def _doctor_clean_text(engine) -> str:
     candidates = scan["candidates"]
     lines = [
         "LCM doctor clean",
+        "Run clean apply only while the agent is quiet. Rebuilding search can pause writes for more than two seconds.",
         f"status: {'candidates-found' if candidates else 'ok'}",
         f"candidate_sessions: {len(candidates)}",
         f"ignored_pattern_matches: {scan['ignored_count']}",
         f"stateless_pattern_matches: {scan['stateless_count']}",
     ]
+    try:
+        lines.append(_clean_files(engine, scan)[2])
+    except (OSError, ValueError) as exc:
+        lines.append(f"Could not count saved files: {exc}")
     if scan["protected_count"]:
         lines.append(f"protected_sessions_skipped: {scan['protected_count']}")
 
@@ -1540,7 +1561,176 @@ def _doctor_retention_archive_text(engine) -> str:
     return "\n".join(lines)
 
 
-def _delete_clean_candidates_atomically(engine, session_ids: set[str]) -> dict[str, int]:
+def _shared_summaries(conn, scope):
+    # Propagate both sets of owners up the tree before deleting even the first leaf.
+    conn.execute("CREATE TEMP TABLE IF NOT EXISTS clean_shared(id INTEGER PRIMARY KEY)")
+    conn.execute("DELETE FROM clean_shared")
+    if "source_ids" in {r[1] for r in conn.execute("PRAGMA table_info(summary_nodes)")}:
+        conn.execute(f"""INSERT INTO clean_shared WITH RECURSIVE
+            edges(parent,kind,child) AS MATERIALIZED (
+                SELECT node_id,source_type,j.value FROM summary_nodes,json_each(source_ids) j),
+            owners(id,removed) AS (
+                SELECT node_id,session_id IN (SELECT session_id FROM {scope}) FROM summary_nodes
+                UNION SELECT parent,session_id IN (SELECT session_id FROM {scope})
+                    FROM edges JOIN messages ON store_id=child WHERE kind='messages'
+                UNION SELECT parent,removed FROM edges JOIN owners ON child=owners.id WHERE kind='nodes')
+            SELECT id FROM owners GROUP BY id HAVING min(removed)<>max(removed)""")
+    return conn.execute("SELECT count(*) FROM clean_shared").fetchone()[0]
+
+
+def _file_owner(path):
+    if externalize.is_generated_payload_ref_name(path.name) and not path.is_symlink() and path.is_file():
+        with suppress(OSError, ValueError), path.open("rb") as stream:
+            _, fields, content, _ = externalize._read_externalized_payload_metadata_prefix_from_handle(
+                stream, max_read_bytes=externalize._EXTERNALIZED_SEARCH_HEADER_BYTES)
+            if content and fields.get("kind"):
+                return fields.get("session_id")
+
+
+def _clean_files(engine, scan):
+    directory = externalize.get_large_output_storage_dir(
+        engine._config, getattr(engine, "_hermes_home", ""), create=False)
+    files = {}
+    count = size = 0
+    for path in directory.glob("*.json"):
+        owner = _file_owner(path)
+        if owner in scan["sessions"]:
+            files[path.name] = owner
+        elif owner:
+            size += path.stat().st_size
+            count += 1
+    return directory, files, (f"No chat in this database owns {count} file(s), {size} bytes in {directory}. "
+                              "They stay in place because another database may use them.")
+
+
+def _file_forms(name):
+    # A call id may contain quotes or backslashes. Arguments are JSON inside the tool_calls JSON.
+    forms = {name}
+    for _ in range(2):
+        forms |= {json.dumps(n, ensure_ascii=a)[1:-1] for n in forms for a in (False, True)}
+    return forms
+
+
+def _still_named(conn, table, fields, scan, after=0):
+    where = " OR ".join(f"instr({field},'.json')" for field in fields)
+    for row in conn.execute(f"SELECT {','.join(fields)} FROM {table} WHERE rowid>? AND ({where})", (after,)):
+        for text in row:
+            if text:
+                scan(text)
+
+
+def _finish_clean(engine, directory, backup, files):
+    # After commit, check the header again in case a rotation changed the owner before a retry.
+    store, folder = engine._store, Path(str(backup) + ".files")
+    moved = kept = 0
+    failed = {}
+    # The generated suffix survives JSON quoting. Check the full name only for a matching suffix.
+    by_suffix = {}
+    if isinstance(files, dict):
+        for name in files:
+            by_suffix.setdefault(name.rsplit("_", 1)[-1], []).append((name, tuple(_file_forms(name))))
+    found = set()
+
+    def scan(text):
+        for match in re.finditer(r"_([0-9a-f]+\.json)", text):
+            for name, forms in by_suffix.get(match[1], ()):
+                if text.endswith(forms, 0, match.end()):
+                    found.add(name)
+
+    if by_suffix:
+        # A separate reader leaves ingest free to append. Catch up after BEGIN IMMEDIATE.
+        with closing(sqlite3.connect(Path(store.db_path).resolve().as_uri() + "?mode=ro", uri=True)) as reader:
+            reader.execute("BEGIN")
+            high = reader.execute("SELECT coalesce(max(store_id),0) FROM messages").fetchone()[0]
+            _still_named(reader, "messages", ("content", "tool_calls"), scan)
+    with store.atomic(immediate=True):
+        conn = store.connection
+        if not folder.is_dir() or not isinstance(files, dict):
+            conn.execute("DELETE FROM metadata WHERE key='clean_files_pending'")
+            return f"Backup folder {folder} or ownership details missing. Dropped pending moves. Files left in place."
+        if by_suffix:
+            _still_named(conn, "messages", ("content", "tool_calls"), scan, high)
+            # Repairs and dated summaries can change existing rows, as can prepared files.
+            _still_named(conn, "summary_nodes", ("summary", "expand_hint"), scan)
+            if get_existing_table_names(conn, ["lcm_rollups"]):
+                _still_named(conn, "lcm_rollups", ("summary",), scan)
+            for path in prep_file.folder(store.db_path).glob("*.json"):
+                if prep_file._OUR_NAMES.fullmatch(path.name):
+                    scan(path.read_text(encoding="utf-8", errors="surrogatepass"))
+            # _clean_names left only the links needed by surviving chats, including on retry.
+            parents = {row[0] for row in conn.execute("SELECT json_extract(value,'$') FROM metadata "
+                       "WHERE key GLOB 'rotation_predecessor_session:*' AND json_valid(value)")}
+        for name, owner in files.items():
+            path = directory / name
+            current = _file_owner(path) if path.name == name else None
+            if not current or hashlib.sha256(current.encode()).hexdigest() != owner:
+                continue
+            if current in parents or name in found:
+                kept += 1
+                continue
+            try:
+                shutil.move(str(path), str(folder / name))
+                moved += 1
+            except OSError:
+                failed[name] = owner
+        if failed:
+            store.connection.execute("UPDATE metadata SET value=? WHERE key='clean_files_pending'",
+                                     (json.dumps([backup.name, failed]),))
+        else:
+            store.connection.execute("DELETE FROM metadata WHERE key='clean_files_pending'")
+    with store._write_lock:
+        conn.execute("VACUUM")
+        session_purges_committed(conn, doctor=True)
+    return (f"Moved {moved} files to {folder}. Kept {kept} shared files. "
+            f"{len(failed)} could not be moved and stayed in place.")
+
+
+def _clean_names(conn, sessions, conversations):
+    # Match the entire key. Session ids can themselves contain colons, wildcards or another session id.
+    prefixes = ("compacted_active_replay_snapshot_digests", "session_end_replay_snapshot_digests",
+                "native_recovery_replay_snapshot_digests", "compaction_commit_proof", "host_occurrence_snapshot",
+                "ignored_active_replay_placeholder_hashes", "ignored_active_replay_placeholder_hash_counts",
+                "ignored_active_replay_placeholder_hash_ordinals", "ignored_dependent_reply_hashes",
+                "retained_user_anchor", "retained_escape", "folded_tail_lineage", "identity_anchor_carry",
+                "session_began", "session_route_names", "compaction_no_progress:v1", "reowned_session_rows",
+                "r3a_event_refresh",
+                "stuck_window_candidate", "stuck_window_reset")
+    conn.executemany(f"DELETE FROM metadata WHERE key IN (SELECT ? || session_id FROM ({sessions}))",
+                     [(prefix + ":",) for prefix in prefixes])
+    conn.execute(f"""DELETE FROM metadata WHERE key IN (SELECT 'compaction_telemetry:' || conversation_id
+        FROM {conversations} WHERE conversation_id NOT IN (SELECT conversation_id FROM lcm_lifecycle_state))""")
+    # A surviving child may reach an older file through a chain of compression rotations.
+    conn.execute(f"""WITH RECURSIVE links(child,parent) AS (
+        SELECT substr(key,length('rotation_predecessor_session:')+1),json_extract(value,'$')
+        FROM metadata WHERE key GLOB 'rotation_predecessor_session:*' AND json_valid(value)),
+        needed(id) AS (SELECT parent FROM links WHERE child NOT IN ({sessions})
+                       UNION SELECT parent FROM links JOIN needed ON child=id)
+        DELETE FROM metadata WHERE key IN (SELECT 'rotation_predecessor_session:' || session_id
+        FROM ({sessions}) WHERE session_id NOT IN (SELECT id FROM needed WHERE id IS NOT NULL))""")
+    if get_existing_table_names(conn, ["lcm_rollup_invalidations"]):
+        # The delete trigger itself enqueues one last invalidation for each removed node.
+        conn.execute(f"DELETE FROM lcm_rollup_invalidations WHERE scope IN ({sessions}) "
+                     "AND scope NOT IN (SELECT session_id FROM summary_nodes)")
+    roots = ("SELECT substr(lineage_key,18) FROM host_uid_bindings" if get_existing_table_names(
+        conn, ["host_uid_bindings"]) else "SELECT NULL WHERE 0")
+    conn.execute(f"DELETE FROM metadata WHERE key IN (SELECT 'host_uid:origin:' || session_id FROM ({sessions}) "
+                 f"WHERE session_id NOT IN ({roots}))")
+    if get_existing_table_names(conn, ["lineage_marks"]):
+        # A rotated session can still need the root's high-water mark to distinguish rollback from replay.
+        for prefix in ("session_lineage:", "adopted_from:provisional:", "emission_recovered:provisional:"):
+            conn.execute(f"DELETE FROM ledger_meta WHERE key IN (SELECT ? || session_id FROM ({sessions}))", (prefix,))
+        conn.execute(f"""DELETE FROM ledger_meta WHERE key GLOB 'emission_recovered:????????????????:*'
+            AND substr(key,20,16) NOT GLOB '*[^0-9a-f]*' AND substr(key,37) IN ({sessions})""")
+        conn.execute(f"""DELETE FROM lineage_marks WHERE (substr(lineage,1,12)='provisional:'
+            OR (substr(lineage,17,1)=':' AND substr(lineage,1,16) NOT GLOB '*[^0-9a-f]*'))
+            AND substr(lineage,instr(lineage,':')+1) IN ({sessions})
+            AND substr(lineage,instr(lineage,':')+1) NOT IN ({roots})
+            AND lineage NOT IN (SELECT value FROM ledger_meta)
+            AND lineage NOT IN (SELECT lineage FROM occurrence_bindings)
+            AND lineage NOT IN (SELECT lineage FROM ledger_emissions)""")
+
+
+def _delete_clean_candidates_atomically(engine, session_ids: set[str], *, cleanup=None) -> dict[str, int]:
     """Delete cleanup candidates in one SQLite transaction.
 
     All LCM tables live in the same SQLite database, but the store, DAG, and
@@ -1554,10 +1744,9 @@ def _delete_clean_candidates_atomically(engine, session_ids: set[str]) -> dict[s
     # cron tick has rebound the engine, _session_id is the row the engine is
     # actively writing to via lifecycle hooks; deleting it during cleanup
     # would race with that ingest.
-    protected_session_ids = {getattr(engine, "_session_id", "")}
-    protected_session_ids = {str(s) for s in protected_session_ids if s}
-    session_ids = {str(s) for s in session_ids if s and str(s) not in protected_session_ids}
-    if not session_ids:
+    protected = str(getattr(engine, "_session_id", "") or "")
+    session_ids = {str(s) for s in session_ids if s and str(s) != protected}
+    if not session_ids and cleanup is None:
         return {
             "messages_deleted": 0,
             "nodes_deleted": 0,
@@ -1568,124 +1757,66 @@ def _delete_clean_candidates_atomically(engine, session_ids: set[str]) -> dict[s
     # #2345: own the transaction under the store write lock, so a concurrent
     # foreground ingest on this shared connection commits first instead of
     # being rolled back by a failed BEGIN here.
-    with store._write_lock, store.atomic(immediate=True):
+    with session_deletion(store):
         SummaryDAG.stage_delete_session_scope(conn, session_ids)
         scope_table = SummaryDAG.DELETE_SESSION_SCOPE_TABLE
-        # Capture the store_ids about to be deleted so their raw-history chunks
-        # can be archived in this same transaction (chunks map to messages by
-        # store_id; a deleted message's chunks must drop from ranking).
-        deleted_store_ids = [
-            int(row[0])
-            for row in conn.execute(
-                f"SELECT store_id FROM messages WHERE EXISTS ("
-                f"SELECT 1 FROM {scope_table} AS scope "
-                "WHERE scope.session_id = messages.session_id)"
-            ).fetchall()
-        ]
-        delete_ingest_ledger_rows(conn, (
-            f"SELECT store_id FROM messages WHERE EXISTS ("
-            f"SELECT 1 FROM {scope_table} AS scope "
-            "WHERE scope.session_id = messages.session_id)"
-        ))
-        delete_message_relations(conn, (
-            f"SELECT store_id FROM messages WHERE EXISTS ("
-            f"SELECT 1 FROM {scope_table} AS scope "
-            "WHERE scope.session_id = messages.session_id)"
-        ))
-        delete_host_uid_bindings(conn, (
-            f"SELECT store_id FROM messages WHERE EXISTS ("
-            f"SELECT 1 FROM {scope_table} AS scope "
-            "WHERE scope.session_id = messages.session_id)"
-        ))
-        delete_message_copy_marks(conn, (
-            f"SELECT store_id FROM messages WHERE EXISTS ("
-            f"SELECT 1 FROM {scope_table} AS scope "
-            "WHERE scope.session_id = messages.session_id)"
-        ))
-        delete_chunk_inflight(conn, (
-            f"SELECT store_id FROM messages WHERE EXISTS (SELECT 1 FROM {scope_table} AS scope "
-            "WHERE scope.session_id = messages.session_id)"
-        ))
-        delete_session_lineage(conn, f"SELECT session_id FROM {scope_table}")
-        run_session_purges(conn, f"SELECT session_id FROM {scope_table}")
-        msg_cur = conn.execute(
-            f"DELETE FROM messages WHERE EXISTS ("
-            f"SELECT 1 FROM {scope_table} AS scope "
-            "WHERE scope.session_id = messages.session_id)"
-        )
-        archive_chunks = getattr(engine, "_archive_chunks_for_messages", None)
-        if callable(archive_chunks) and deleted_store_ids:
-            archive_chunks(deleted_store_ids, connection=conn)
+        shared = _shared_summaries(conn, scope_table)
+        sessions = f"SELECT session_id FROM {scope_table}"
+        messages = f"SELECT store_id FROM messages WHERE session_id IN ({sessions})"
+        delete_ingest_ledger_rows(conn, messages)
+        delete_message_relations(conn, messages)
+        delete_host_uid_bindings(conn, messages)
+        delete_message_copy_marks(conn, messages)
+        delete_chunk_inflight(conn, messages)
+        delete_session_lineage(conn, sessions)
+        run_session_purges(conn, sessions, doctor=bool(cleanup))
+        msg_cur = delete_message_rows(conn, f"session_id IN ({sessions})")
         nodes_deleted = 0
         purge = getattr(engine, "_purge_embeddings_for_nodes", None)
         while True:
-            deleted_ids = SummaryDAG.delete_node_batch(
-                conn,
-                (),
-                staged_scope=True,
-            )
+            deleted_ids = SummaryDAG.delete_node_batch(conn, (), staged_scope=True)
             if not deleted_ids:
                 break
             nodes_deleted += len(deleted_ids)
             if callable(purge):
                 purge(deleted_ids, connection=conn)
 
+        # Telemetry belongs to the conversation. Either end can still belong to a surviving session.
         lifecycle_scope = "temp_lcm_delete_lifecycle_scope"
-        conn.execute(
-            f"CREATE TEMP TABLE IF NOT EXISTS {lifecycle_scope}("
-            "conversation_id TEXT PRIMARY KEY) WITHOUT ROWID"
-        )
+        conn.execute(f"CREATE TEMP TABLE IF NOT EXISTS {lifecycle_scope}"
+                     "(conversation_id TEXT PRIMARY KEY) WITHOUT ROWID")
         conn.execute(f"DELETE FROM {lifecycle_scope}")
-        conn.execute(
-            f"INSERT OR IGNORE INTO {lifecycle_scope}(conversation_id) "
-            f"SELECT state.conversation_id FROM {scope_table} AS scope "
-            "JOIN lcm_lifecycle_state AS state "
-            "INDEXED BY idx_lcm_lifecycle_current_session "
-            "ON state.current_session_id = scope.session_id"
-        )
-        conn.execute(
-            f"INSERT OR IGNORE INTO {lifecycle_scope}(conversation_id) "
-            f"SELECT state.conversation_id FROM {scope_table} AS scope "
-            "JOIN lcm_lifecycle_state AS state "
-            "INDEXED BY idx_lcm_lifecycle_last_finalized_session "
-            "ON state.last_finalized_session_id = scope.session_id"
-        )
-
-        protected = next(iter(protected_session_ids), "")
-        deletable_where = f"""
-            scoped.conversation_id = state.conversation_id
-            AND (state.current_session_id IS NULL OR state.current_session_id = ''
-                 OR EXISTS (SELECT 1 FROM {scope_table} AS current_scope
-                            WHERE current_scope.session_id = state.current_session_id))
-            AND (state.last_finalized_session_id IS NULL
-                 OR state.last_finalized_session_id = ''
-                 OR EXISTS (SELECT 1 FROM {scope_table} AS finalized_scope
-                            WHERE finalized_scope.session_id = state.last_finalized_session_id))
-            AND (? = '' OR COALESCE(state.current_session_id, '') != ?)
-            AND (? = '' OR COALESCE(state.last_finalized_session_id, '') != ?)
-        """
-        scoped_count = int(
-            conn.execute(f"SELECT COUNT(*) FROM {lifecycle_scope}").fetchone()[0]
-        )
-        lifecycle_deleted = 0
-        while True:
-            rows = conn.execute(
-                f"SELECT state.conversation_id FROM lcm_lifecycle_state AS state "
-                f"JOIN {lifecycle_scope} AS scoped ON {deletable_where} "
-                "ORDER BY state.conversation_id LIMIT 256",
-                (protected, protected, protected, protected),
-            ).fetchall()
-            if not rows:
-                break
-            conversation_ids = [str(row[0]) for row in rows]
-            placeholders = ",".join("?" for _ in conversation_ids)
-            cur = conn.execute(
-                f"DELETE FROM lcm_lifecycle_state "
-                f"WHERE conversation_id IN ({placeholders})",
-                conversation_ids,
-            )
-            lifecycle_deleted += cur.rowcount if cur.rowcount is not None else 0
+        for column in ("current_session", "last_finalized_session"):
+            conn.execute(f"INSERT OR IGNORE INTO {lifecycle_scope} SELECT conversation_id FROM lcm_lifecycle_state "
+                         f"INDEXED BY idx_lcm_lifecycle_{column} WHERE {column}_id IN ({sessions})")
+        scoped_count = conn.execute(f"SELECT count(*) FROM {lifecycle_scope}").fetchone()[0]
+        lifecycle_deleted = conn.execute(f"""DELETE FROM lcm_lifecycle_state WHERE conversation_id IN {lifecycle_scope}
+            AND (coalesce(current_session_id,'')='' OR current_session_id IN ({sessions}))
+            AND (coalesce(last_finalized_session_id,'')='' OR last_finalized_session_id IN ({sessions}))""").rowcount
         lifecycle_skipped = scoped_count - lifecycle_deleted
+        if cleanup:
+            from .leaf_prep import forget
+            from .vector_store import VectorStore
+            _clean_names(conn, sessions, lifecycle_scope)
+            forget(store.db_path, conn)
+            if get_existing_table_names(conn, ["lcm_embedding_meta"]):
+                rows = conn.execute("SELECT DISTINCT embedded_id FROM lcm_embedding_meta "
+                                    "WHERE embedded_id NOT IN (SELECT node_id FROM summary_nodes)").fetchall()
+                for start in range(0, len(rows), 256):
+                    VectorStore.purge_embedding_batch_on_connection(conn, [r[0] for r in rows[start:start + 256]])
+            indexes = ("messages_fts", "messages_fts_stem", "nodes_fts", "messages_fts_tri")
+            for table in get_existing_table_names(conn, indexes):
+                conn.execute(f"INSERT INTO {table}({table}) VALUES('rebuild')")
+            if getattr(store, "_trigram_usable", False):
+                conn.execute("DELETE FROM tri_changes")
+            cleanup["shared"] = shared
+            # A failed move must not put a deleted contact id back in metadata.
+            cleanup["files"] = {n: hashlib.sha256(sid.encode()).hexdigest()
+                                for n, sid in cleanup["files"].items() if sid in session_ids}
+            conn.execute("INSERT INTO metadata VALUES('clean_files_pending',?)",
+                         (json.dumps([cleanup["backup_path"].name, cleanup["files"]]),))
+    if not cleanup:
+        session_purges_committed(conn)
 
     return {
         "messages_deleted": msg_cur.rowcount if msg_cur.rowcount is not None else 0,
@@ -1716,15 +1847,24 @@ def _doctor_clean_apply_text(engine) -> str:
 
     candidates = [item for item in scan["candidates"]
                   if not item["session_id"].startswith(SIDECAR_SESSION_PREFIX)]
-    if not candidates:
-        return "\n".join([
-            "LCM doctor clean apply",
-            "status: ok",
-            "candidate_sessions: 0",
-            "result: no safe cleanup candidates detected",
-            "note: nothing was deleted",
-        ])
-
+    store, conn, resumed = engine._store, engine._store.connection, ""
+    try:
+        size = conn.execute("SELECT page_count * page_size FROM pragma_page_count,pragma_page_size").fetchone()[0]
+        if shutil.disk_usage(store.db_path).free < 3 * size:
+            return "LCM doctor clean apply\nstatus: error\nNeed free space for three database copies. Nothing changed."
+        logging.getLogger(__name__).warning("Keep the agent quiet. Cleanup can pause writes for over two seconds.")
+        directory, files, report = _clean_files(engine, scan)
+        pending = conn.execute("SELECT value FROM metadata WHERE key='clean_files_pending'").fetchone()
+        if pending:
+            name, names = json.loads(pending[0])
+            resumed = _finish_clean(engine, directory, engine.backup_dir() / Path(name).name, names)
+            if conn.execute("SELECT 1 FROM metadata WHERE key='clean_files_pending'").fetchone():
+                return "LCM doctor clean apply\nstatus: error\n" + resumed
+            directory, files, report = _clean_files(engine, scan)
+            for ref in names:
+                files.pop(ref, None)
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        return f"LCM doctor clean apply\nstatus: error\n{exc}"
     backup = backup_database(engine)
     if not backup["ok"]:
         return "\n".join([
@@ -1737,8 +1877,10 @@ def _doctor_clean_apply_text(engine) -> str:
 
     session_ids = {item["session_id"] for item in candidates}
     try:
-        deleted = _delete_clean_candidates_atomically(engine, session_ids)
-    except (sqlite3.Error, RecordsFormatError) as exc:
+        Path(str(backup["backup_path"]) + ".files").mkdir(mode=0o700)
+        backup["files"] = files
+        deleted = _delete_clean_candidates_atomically(engine, session_ids, cleanup=backup)
+    except (sqlite3.Error, RecordsFormatError, OSError, ValueError) as exc:
         return "\n".join([
             "LCM doctor clean apply",
             "status: error",
@@ -1749,6 +1891,10 @@ def _doctor_clean_apply_text(engine) -> str:
             "note: cleanup apply rolled back; restore from the backup if you need to inspect pre-apply state",
         ])
 
+    try:
+        result = _finish_clean(engine, directory, backup["backup_path"], backup["files"])
+    except (sqlite3.Error, OSError) as exc:
+        return f"Cleanup committed. Run clean apply again to finish. Backup: {backup['backup_path']}. {exc}"
     return "\n".join([
         "LCM doctor clean apply",
         "status: ok",
@@ -1760,14 +1906,20 @@ def _doctor_clean_apply_text(engine) -> str:
         f"nodes_deleted: {deleted['nodes_deleted']}",
         f"lifecycle_rows_deleted: {deleted['lifecycle_deleted']}",
         f"lifecycle_rows_skipped: {deleted['lifecycle_skipped']}",
-        "note: backup created before cleanup apply",
+        f"Deleted {deleted['messages_deleted']} messages and {deleted['nodes_deleted']} summaries and their vectors.",
+        f"{resumed} {result}",
+        report,
+        f"Kept {backup['shared']} shared summaries. Hermes keeps its own history.",
+        "The backup still contains chat data. Remove it, its .files folder and any .records copy to discard it.",
     ])
 
 
 def _doctor_clean_lifecycle_text(engine) -> str:
     count = engine._lifecycle.row_count()
     # #753: rows bound by any live engine in this process are protected, as in apply.
-    protected = {str(getattr(engine, "_session_id", "") or "")} | live_bound_session_ids()
+    protected = {str(getattr(engine, "_session_id", "") or "")} | live_bound_session_ids(
+        registry=getattr(engine, "_manager_registry", None),
+    )
     protected = {s for s in protected if s}
 
     conn = engine._lifecycle.connection
@@ -1843,7 +1995,9 @@ def _doctor_clean_lifecycle_apply_text(engine) -> str:
 
     before = engine._lifecycle.row_count()
     # #753: never delete a row another live engine in this process still has bound.
-    protected = {str(getattr(engine, "_session_id", "") or "")} | live_bound_session_ids()
+    protected = {str(getattr(engine, "_session_id", "") or "")} | live_bound_session_ids(
+        registry=getattr(engine, "_manager_registry", None),
+    )
     protected = {s for s in protected if s}
 
     try:
@@ -2067,13 +2221,35 @@ def _preset_text(tokens: list[str], engine) -> str:
     return _help_text("`/lcm preset` supports `show`, `suggest`, and `apply`.")
 
 
+def _day_move_text(engine, calendar) -> str:
+    """How far a store has come that moves to its own days by itself; empty for every other store."""
+    with suppress(Exception), engine._dag._db_lock:
+        conn = engine._dag.connection
+        moved = stored_day_move(conn)
+        if moved is None or not calendar.enabled:
+            return ""
+        if not (moved := moved.removesuffix(SET_MOVE)):
+            return "; moving there with the next background pass"
+        since = datetime.fromisoformat(moved)
+        if (stored_rollup_zone(conn) or "UTC") != calendar.name:
+            since = min(since, datetime.now(timezone.utc))
+            return ("; an older LCM-X or another setting beside this one moved the texts to other days, they come back "
+                    f"after {since + DAY_MOVE_PAUSE:%Y-%m-%d %H:%M} UTC. Restart every Hermes process of this profile")
+        ready, days = conn.execute(
+            "SELECT COUNT(CASE WHEN status='ready' THEN 1 END), COUNT(*) FROM lcm_rollups "
+            "WHERE period_kind='day' AND scope=? AND period_start<? AND COALESCE(source_fingerprint, '') NOT GLOB 'waits:*'",
+            (engine.current_session_id, calendar.day(since).isoformat())).fetchone()
+        return f"; moving there: {ready} of {days} days ready, older ones when you ask for them" if ready < days else ""
+    return ""
+
+
 def _own_days_line(engine) -> str:
     calendar, (zone, source) = engine_calendar(engine), host_zone(engine._config)
     noted = calendar.noted
     if calendar.unknown:
         return f"note: {calendar.unknown} No rollup is built here."
     if noted and (noted != "UTC" or source in SET_ZONE_SOURCES):
-        return f"days: {noted} (from {source if zone == noted else 'an earlier start of Hermes'})"
+        return f"days: {noted} (from {source if zone == noted else 'an earlier start of Hermes'})" + _day_move_text(engine, calendar)
     return "note: Days are UTC days. To use your own: set " + (
         "`timezone` in Hermes' config.yaml (for example Asia/Bangkok) and restart Hermes" if noted else
         "LCM_LOCAL_DAYS=true and LCM_SUMMARY_TIME_ZONE (for example Asia/Bangkok) in the profile's .env and restart Hermes")
@@ -2090,6 +2266,7 @@ def _rollups_status_text(engine) -> str:
         f"enabled: {_fmt_bool(status['enabled'])}",
         f"scope: {status['scope'] or '(unbound)'}",
     ]
+    own_days = _own_days_line(engine) if status["enabled"] and getattr(engine._config, "local_days", False) is None else ""
     if "days_built_from" in status:
         lines.append(f"days_built_from: {status['days_built_from']}")
     if "time_zone" in status:
@@ -2098,10 +2275,11 @@ def _rollups_status_text(engine) -> str:
         lines.append(
             f"note: these rollups are days of {status['time_zone']}; the configured zone is "
             f"{status['time_zone_configured']}"
-            + ("" if "automatic_builds" in status or engine_calendar(engine).unknown else "; the next maintenance pass rebuilds them")
+            + ("" if "automatic_builds" in status or engine_calendar(engine).unknown or "they come back after" in own_days
+               else "; the next maintenance pass rebuilds them")
         )
-    if status["enabled"] and getattr(engine._config, "local_days", False) is None:
-        lines.append(_own_days_line(engine))
+    if own_days:
+        lines.append(own_days)
     if "automatic_builds" in status:
         lines.append(f"automatic_builds: {status['automatic_builds']}")
     if "automatic_builds" in status and not engine_calendar(engine).unknown:  # There even a rebuild writes nothing.
@@ -2378,135 +2556,6 @@ def _rollups_text(tokens: list[str], engine) -> str:
     return _bounded_rollups_text(result)
 
 
-def _parse_assertion_rebuild_args(tokens: list[str]) -> tuple[bool, int] | str:
-    apply = False
-    limit = 100
-    saw_limit = False
-    index = 0
-    while index < len(tokens):
-        token = tokens[index].lower()
-        if token in {"apply", "--apply"}:
-            if apply:
-                return "assertion rebuild apply mode was specified more than once"
-            apply = True
-            index += 1
-            continue
-        if token == "--limit":
-            if saw_limit or index + 1 >= len(tokens):
-                return "`--limit` requires one integer value and may appear once"
-            value = tokens[index + 1]
-            index += 2
-        elif token.startswith("--limit="):
-            if saw_limit:
-                return "`--limit` may appear once"
-            value = token.split("=", 1)[1]
-            index += 1
-        else:
-            return f"unsupported assertion rebuild argument: {tokens[index]}"
-        saw_limit = True
-        try:
-            limit = int(value)
-        except ValueError:
-            return "assertion rebuild limit must be an integer"
-        if not 1 <= limit <= 500:
-            return "assertion rebuild limit must be between 1 and 500"
-    return apply, limit
-
-
-def _assertions_rebuild_text(tokens: list[str], engine) -> str:
-    if not bool(getattr(engine._config, "assertions_enabled", False)):
-        return "\n".join([
-            "LCM assertion rebuild",
-            "status: disabled",
-            "error: V4 assertions are disabled",
-            "note: set LCM_ASSERTIONS_ENABLED=true and restart Hermes before planning a rebuild",
-        ])
-    parsed = _parse_assertion_rebuild_args(tokens)
-    if isinstance(parsed, str):
-        return _help_text(parsed)
-    apply, limit = parsed
-
-    assertions = getattr(engine, "_assertions", None)
-    if assertions is None:
-        return "\n".join([
-            "LCM assertion rebuild",
-            "status: unavailable",
-            "error: the enabled assertion store is not bound",
-        ])
-    extractor = getattr(engine, "_assertion_extractor", None)
-    if apply and not callable(extractor):
-        return "\n".join([
-            "LCM assertion rebuild",
-            "status: refused",
-            "mode: apply",
-            "error: no structured assertion extractor is configured",
-            "note: no provider call or database write was attempted",
-        ])
-
-    reader: AssertionStore | None = None
-    try:
-        target = assertions
-        if not apply:
-            reader = AssertionStore(engine._store.db_path, read_only=True)
-            target = reader
-        result = rebuild_assertions(
-            target,
-            apply=apply,
-            extractor=extractor if apply else None,
-            limit=limit,
-        )
-    except AssertionSchemaUnavailableError as exc:
-        return "\n".join([
-            "LCM assertion rebuild",
-            "status: unavailable",
-            f"error: {exc}",
-        ])
-    except Exception as exc:  # pragma: no cover - defensive operator surface
-        return "\n".join([
-            "LCM assertion rebuild",
-            "status: error",
-            f"error: {type(exc).__name__}: {exc}",
-        ])
-    finally:
-        if reader is not None:
-            reader.close()
-
-    status = "complete" if result.failed_count == 0 and result.stale_or_missing_count == 0 else "partial"
-    lines = [
-        "LCM assertion rebuild",
-        f"status: {status}",
-        f"mode: {result.mode}",
-        f"extraction_version: {result.extraction_version}",
-        f"limit: {limit}",
-        f"pending: {result.pending_count}",
-        f"selected: {result.selected_count}",
-        f"processed: {result.processed_count}",
-        f"already_current: {result.already_current_count}",
-        f"stale_or_missing: {result.stale_or_missing_count}",
-        f"failed: {result.failed_count}",
-        f"assertions_written: {result.assertions_written}",
-        f"relations_written: {result.relations_written}",
-        f"remaining: {result.remaining_count}",
-        f"plan_digest: {result.plan_digest}",
-        f"receipt_digest: {result.receipt_digest}",
-    ]
-    for failure in result.failures[:5]:
-        lines.append(f"failure[{failure.source_store_id}]: {failure.error}")
-    if len(result.failures) > 5:
-        lines.append(f"failures_omitted: {len(result.failures) - 5}")
-    if not apply:
-        lines.append("note: read-only dry-run; extractor was not invoked")
-    return "\n".join(lines)
-
-
-def _assertions_text(tokens: list[str], engine) -> str:
-    if tokens and tokens[0].lower() == "rebuild":
-        return _assertions_rebuild_text(tokens[1:], engine)
-    return _help_text(
-        "`/lcm assertions` requires `rebuild [--apply] [--limit N]`"
-    )
-
-
 def _resolve_storage_dtype(config, override: str | None = None) -> str:
     """Resolve the vector storage dtype: an explicit --dtype flag, else config.
 
@@ -2710,7 +2759,11 @@ def _embedding_register_profiles(config, db_path, *, allow_download: bool) -> st
 def _embedding_warmup_text(engine) -> str:
     """Warm and dimension-lock both summary and chunk vector profiles."""
     try:
-        result = _embedding_register_profiles(engine._config, engine._store.db_path, allow_download=True)
+        from .retrieval_core import _store_resolved_db_path
+
+        result = _embedding_register_profiles(
+            engine._config, _store_resolved_db_path(engine._store), allow_download=True,
+        )
         if isinstance(result, dict):
             from .embedding_maintenance import note_local_model_present
 
@@ -3844,8 +3897,11 @@ def _embedding_backfill_summary_text(
     engine, *, apply: bool, limit: int, retry_uncertain: bool,
     include_next_hint: bool = True, expected_dtype: str | None = None,
 ) -> str:
+    from .retrieval_core import _store_resolved_db_path
+
+    resolved_db = _store_resolved_db_path(engine._store)
     result = _embedding_backfill_summary_run(
-        engine._config, engine._store.db_path, apply=apply, limit=limit,
+        engine._config, resolved_db, apply=apply, limit=limit,
         retry_uncertain=retry_uncertain, include_next_hint=include_next_hint,
         expected_dtype=expected_dtype,
     )
@@ -3853,7 +3909,7 @@ def _embedding_backfill_summary_text(
         return result
     if apply and not result["error"] and (result["embedded"] or result["status"] == "complete"):
         # Operator progress supersedes an older automatic-pass failure in /lcm doctor (#1959).
-        clear_incremental_embedding_failures(engine._store.db_path)
+        clear_incremental_embedding_failures(resolved_db)
     return _embedding_backfill_report(**result)
 
 
@@ -3899,6 +3955,8 @@ def _record_embedding_catchup(db_path, task: str, identity: str, remaining: int 
                 if task == "chunk":
                     record["scan_max_store_id"] = state.get("max_store_id")
                     record["pending_at_scan"] = state.get("pending_at_scan")
+                    # Oldest and newest message of the finished part: recall uses it while the rest is missing.
+                    record["indexed_from"], record["indexed_through"] = state.get("bounds") or (None, None)
                 value = json.dumps(record)
                 conn.execute(
                     "INSERT INTO metadata(key, value) SELECT ?, CASE WHEN ? IS NOT NULL AND "
@@ -4959,6 +5017,19 @@ def _chunk_coverage(conn, identity_hash, low):
     return None
 
 
+def _proven_chunk_range(conn, identity_hash) -> tuple[int, int] | None:
+    """Oldest and newest message of the finished part, as the last pass noted them.
+
+    ``None`` too once their proof is gone: a deleted vector deletes the proof, not the note.
+    """
+    row = conn.execute(
+        "SELECT json_extract(value, '$.indexed_from'), json_extract(value, '$.indexed_through') FROM metadata "
+        "WHERE key = ? AND EXISTS (SELECT 1 FROM metadata WHERE key = ?)",
+        (f"embedding_catchup:chunk:{identity_hash}", f"chunk_policy_revision_through:{identity_hash}"),
+    ).fetchone()
+    return (int(row[0]), int(row[1])) if row and row[0] is not None and row[1] is not None else None
+
+
 def _chunk_coverage_value(conn, identity_hash, low, through, policy):
     previous = _chunk_coverage(conn, identity_hash, low)
     if previous and previous[2] == policy:
@@ -5560,6 +5631,9 @@ def _chunk_backfill_remaining(
                 include_boundaries=include_boundaries, include_partials=False, chunk_cache=chunk_cache,
                 gap_scan_state=gap_scan_state,
             )
+            # Only a range proven to have no gap under this policy; the "full" policy has no such proof.
+            coverage = _chunk_coverage(check_conn, identity_hash, 0)
+            scan_state["bounds"] = coverage[:2] if coverage and coverage[2] == normalize_content_policy(policy) else None
             if incremental and gap_scan_state.get("unproven"):
                 remaining = max(remaining, 1)
             # Even held/uncertain chunks leave their recorded message incomplete.
@@ -5647,8 +5721,10 @@ def _chunk_backfill_text(
     confirm_raw_text: bool = False, include_next_hint: bool = True,
     expected_dtype: str | None = None,
 ) -> str:
+    from .retrieval_core import _store_resolved_db_path
+
     result = _chunk_backfill_run(
-        engine._config, engine._store.db_path, apply=apply, limit=limit,
+        engine._config, _store_resolved_db_path(engine._store), apply=apply, limit=limit,
         retry_uncertain=retry_uncertain, policy=policy,
         confirm_raw_text=confirm_raw_text, include_next_hint=include_next_hint,
         expected_dtype=expected_dtype,
@@ -6643,11 +6719,83 @@ def _embedding_backfill_status(
     return "partial"
 
 
+def _cold_database_path(home: Path) -> Path:
+    from types import MappingProxyType
+
+    env = config_choices.lcm_env()
+    key = "LCM_DATABASE_PATH"
+    if isinstance(env, MappingProxyType):
+        if env.get("HERMES_HOME") != str(home):
+            from agent import secret_scope
+
+            env = secret_scope.build_profile_secret_scope(home)
+    elif env.get(key):
+        # Without routing, even the second engine inherits the launcher's override.
+        raise ValueError("unscoped database override")
+    raw = env.get(key)
+    if not raw:
+        return home / "lcm.db"
+    if not Path(raw).is_absolute() or "${" in raw:
+        raise ValueError("ambiguous profile path")
+    return Path(raw)
+
+
+def _cold_profile_read(invocation, engine, cold_scope):
+    """Read only the facts available before the session's engine exists (#2125)."""
+    from types import SimpleNamespace
+    from .diagnostics import damaged_store_answer
+    from .readonly_store import SchemaRefusedError, StoreOfflineError, read_profile_counts
+    from .store_owner import opener_profile
+
+    refused = Decision.PROFILE_MISMATCH.value
+    try:
+        from hermes_cli.profiles import get_profile_dir
+
+        profile = invocation.session_profile
+        if not cold_scope() or Path(profile).name != profile or profile in (".", ".."):
+            return refused
+        home = Path(get_profile_dir(profile)).resolve(strict=True)
+        if not home.is_dir() or opener_profile(str(home)) != profile:
+            return refused
+        candidate = _cold_database_path(home)
+        path = candidate.resolve()
+        if path != candidate or len(str(path).splitlines()) != 1:
+            return refused
+        try:
+            info = path.stat()
+        except FileNotFoundError:
+            return NO_PROFILE_DATABASE
+        if not path.is_file() or info.st_nlink != 1 or path == Path(engine._db_path).resolve():
+            return refused
+    except Exception:
+        # Host profile lookup can fail. Do not expose paths or .env diagnostics in a chat.
+        return refused
+
+    doctor = bool(invocation.command and invocation.command[0].lower() == "doctor")
+    try:
+        counts = read_profile_counts(path, home, profile, None if doctor else invocation.context_session_id)
+    except sqlite3.DatabaseError as exc:
+        return damaged_store_answer(SimpleNamespace(_db_path=path), exc) or OPEN_PROFILE
+    except (OSError, StoreOfflineError, SchemaRefusedError, ValueError):
+        return OPEN_PROFILE
+    if counts is None:
+        return refused
+    version, messages, nodes = counts
+    if doctor:
+        # Full doctor probes FTS with INSERT, even on a successful check.
+        answer = ("LCM doctor\nstatus: partial (schema checked, live settings and integrity checks unavailable)"
+                  f"\nschema_version: {version}\nmessages_total: {messages}\nsummary_nodes_total: {nodes}")
+    else:
+        answer = (f"LCM status\nstore_messages: {messages}\ndag_nodes: {nodes}"
+                  "\nnote: Live settings, context size and compaction counts are unavailable until this chat starts.")
+    return f"{answer}\nstore: {path}" if cold_scope() else refused
+
+
 def handle_lcm_command(
     raw_args: str | None, engine, *,
     session_engine_resolved: bool = True, session_context_present: bool = False,
     session_profile: str = "", engine_profile: str = "", context_session_id: str = "",
-    context_conversation_id: str = "",
+    context_conversation_id: str = "", cold_scope=None,
 ) -> str:
     tokens = [part.strip() for part in (raw_args or "").strip().split() if part.strip()]
     invocation = CommandInvocation(
@@ -6657,6 +6805,7 @@ def handle_lcm_command(
         session_profile=session_profile, engine_profile=engine_profile,
         context_session_id=context_session_id,
         context_conversation_id=context_conversation_id,
+        cold_profile_available=callable(cold_scope),
     )
     decision = authorize(invocation)
     if decision is Decision.READ_BINDINGS:
@@ -6668,33 +6817,63 @@ def handle_lcm_command(
         decision = authorize(invocation)
     if decision is Decision.CHECK_RESIDENT:
         invocation = dataclasses.replace(
-            invocation, resident_engine_present=has_resident_lcm_engine(),
+            invocation,
+            resident_engine_present=has_resident_lcm_engine(),
         )
         decision = authorize(invocation)
     if decision in (Decision.PROFILE_MISMATCH, Decision.OWNERSHIP_UNPROVEN):
         return decision.value
+    if decision is Decision.ALLOW_COLD_PROFILE_READ:
+        return _cold_profile_read(invocation, engine, cold_scope)
     if tokens and tuple(part.lower() for part in tokens[:3]) == ("doctor", "repair", "stuck-window"):
         if ((session_context_present and not session_engine_resolved)
                 or (context_session_id and context_session_id != engine._session_id)
                 or (context_conversation_id and context_conversation_id != engine._conversation_id)):
             return Decision.OWNERSHIP_UNPROVEN.value
+    def _is_store_owner_refused(exc: BaseException) -> bool:
+        return (
+            isinstance(exc, StoreOwnerRefused)
+            or bool(getattr(exc, "_lcm_store_owner_refused", False))
+            or any(cls.__name__ == "StoreOwnerRefused" for cls in type(exc).__mro__)
+        )
+
     if tuple(part.lower() for part in tokens) == ("doctor", "repair", "stuck-window", "apply"):
         binding = engine._compaction_refusal_binding()
-        result = engine._run_stably(
-            lambda active: route(tokens[0], tokens[1:], active, globals()),
-            validate=lambda active: (active._compaction_refusal_binding() == binding
-                                     and (not context_session_id or context_session_id == active._session_id)
-                                     and (not context_conversation_id or context_conversation_id == active._conversation_id)),
-        )
-        return result.value if result.used else Decision.OWNERSHIP_UNPROVEN.value
+
+        def _validate_stuck(active):
+            return (
+                active._compaction_refusal_binding() == binding
+                and (not context_session_id or context_session_id == active._session_id)
+                and (not context_conversation_id or context_conversation_id == active._conversation_id)
+            )
+
+        try:
+            if getattr(engine, "_stable_use_owner_thread", None) == threading.get_ident():
+                if not _validate_stuck(engine):
+                    return Decision.OWNERSHIP_UNPROVEN.value
+                return route(tokens[0], tokens[1:], engine, globals())
+            result = engine._run_stably(
+                lambda active: route(tokens[0], tokens[1:], active, globals()),
+                validate=_validate_stuck,
+            )
+            return result.value if result.used else Decision.OWNERSHIP_UNPROVEN.value
+        except Exception as exc:
+            if _is_store_owner_refused(exc):
+                return str(exc)
+            raise
+    lease_method = getattr(type(engine), "_storage_lease", None)
+    lease = lease_method(engine) if callable(lease_method) else nullcontext()
     try:
-        if not session_engine_resolved:
-            result = handle_lcm_command(raw_args, engine)
-            if decision is Decision.ALLOW_WITH_STORE and tuple(part.lower() for part in tokens) != ("map", "json"):
-                return result + f"\nstore: {engine._store.db_path}"
-            return result
-        if not tokens:
-            return _status_text(engine)
-        return route(tokens[0], tokens[1:], engine, globals())
-    except StoreOwnerRefused as exc:
-        return str(exc)
+        with lease:
+            if not session_engine_resolved:
+                result = handle_lcm_command(raw_args, engine)
+                if decision is Decision.ALLOW_WITH_STORE and tuple(part.lower() for part in tokens) != ("map", "json"):
+                    return result + f"\nstore: {engine._store.db_path}"
+                return result
+            if not tokens:
+                return _status_text(engine)
+            return route(tokens[0], tokens[1:], engine, globals())
+    except Exception as exc:
+        if _is_store_owner_refused(exc):
+            return str(exc)
+        raise

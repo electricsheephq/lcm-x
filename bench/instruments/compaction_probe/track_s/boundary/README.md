@@ -22,15 +22,14 @@ are overwritten on each run. `--seed` selects the deployment IDs.
 
 The cell guards against time-zone configuration fields that would require
 an arm S design decision. It exempts only `summary_time_zone`: alone it
-formats summary stamps, the coverage line and the date audit, and only
+formats summary stamps and the date audit, and only
 `LCM_LOCAL_DAYS` makes it set day boundaries. Arm S reads `lcm_recent` after
 the U reads, with `LCM_LOCAL_DAYS` on and the rollups rebuilt in the fixture's
 zone. Its replay cells are reported and not scored. Setting
-`LCM_SUMMARY_TIME_ZONE`, `LCM_SUMMARY_INPUT_STAMPS` or
-`LCM_SUMMARY_COVERAGE_LINE` can change a normal run. The JSON and Markdown
-reports record the three values passed to the engines.
+`LCM_SUMMARY_TIME_ZONE` or `LCM_SUMMARY_INPUT_STAMPS` can change a normal run.
+The reports also record the retired coverage flag. It no longer affects the summary.
 The tests compare an unset zone with `Asia/Tokyo` at defaults and with stamps
-and the coverage line enabled. Both check failures, pending cells, build
+off. Both check failures, pending cells, build
 identities and role counts, cell identities and reference limits and truncation.
 They also compare the verdict, which uses summary flags, and replay results,
 which include outcomes for the replay cells. The day windows come from the
@@ -39,15 +38,13 @@ tool's `served`, `reasons` and `coverage` fields, which show how a rollup or
 fallback served the answer. At defaults every arm's outcome is evidence too.
 Reference node IDs, per-arm summary lists and the listed summary diagnostics
 vary even between identical runs, including before the summary zone existed.
-With stamps and the coverage line enabled, a zone with an offset makes stored
-summaries a few characters longer. This changes how near-identical summaries
-rank in the capped reference lists and adds a merge in one synthetic store, so
-the tests omit individual arm outcomes in that comparison.
 
 The recent tool is also run with rollups off. The report records whether a
 ready rollup or fallback served each answer, along with any reported fallback
 reason. If the result includes textless raw handles, the cell reads the
-referenced rows for scoring. A raw day with rows and no usable evidence is
+referenced rows for scoring. A message whose words stand in `messages` counts
+as returned by its store ID, also when it is shortened. A line of tool calls
+doesn't count, because it shows no output. A raw day with rows and no usable evidence is
 `unusable`.
 
 `boundary.json` contains all arm outcomes, event IDs, summary lineage and

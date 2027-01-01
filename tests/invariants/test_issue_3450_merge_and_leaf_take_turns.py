@@ -10,7 +10,6 @@ from types import SimpleNamespace
 
 import pytest
 
-import hermes_lcm.engine as engine_module
 import hermes_lcm.escalation as escalation
 import hermes_lcm.survival_fit as survival_fit
 import hermes_lcm.tokens as tokens
@@ -534,22 +533,3 @@ def test_the_first_leaf_keeps_the_longer_time_of_the_depth_catch_up(chat):
         c.write(3)
         calls = c.compact(tokens=c.engine.threshold_tokens + 3000)
         assert calls[-1][:2] == ("leaf", "ok"), calls
-
-
-def test_no_leaf_without_its_extraction_after_a_merge(chat, clock, monkeypatch):
-    """Extraction reads the messages before they leave the prompt. After a merge there is no time for both inside the
-    soft target, so with extraction on the pass ends there, as before."""
-    c = chat(43.0, extraction_enabled=True)
-    _grow_past_target(c)
-    read = []
-
-    def extract(**call):
-        clock.offset += 10
-        read.append(call["serialized_messages"])
-
-    monkeypatch.setattr(engine_module, "extract_before_compaction", extract)
-    for _ in range(8):
-        c.write(3)
-        already = len(read)
-        calls = _kinds(c.compact())
-        assert calls.count("leaf") == len(read) - already, calls

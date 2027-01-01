@@ -1,7 +1,7 @@
 # Schema changes
 The versioned [store contract](../store-contract.md) records the consumer surface and its changelog; update it when that surface changes.
 
-The store's DDL lives in nine modules today (`store.py`, `db_bootstrap.py`, `dag.py`, `vector_store.py`, `query_view_store.py`,
+The store's DDL lives in eight modules today (`store.py`, `db_bootstrap.py`, `dag.py`, `vector_store.py`,
 `scope_storage.py`, `trajectory_store.py`, `teams/catalog.py`, `command.py`), with more than 25 `ALTER TABLE` statements between them.
 The Claude Code capture ledger's DDL lives in `claude_code_store.py` (rule 1's exception).
 One migration (the `conversation_id` columns) exists twice. These rules stop the spread while the schema is consolidated.

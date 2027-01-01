@@ -7,12 +7,6 @@ from hermes_lcm import config
 
 def test_reference_scalar_specs_match_constructor_defaults():
     defaults = config.LCMConfig()
-    assert defaults.entities_enabled is False
-    assert defaults.recall_adjacent_reply is False
-    assert any(s.name == "recall_adjacent_reply" and s.env_key == "LCM_RECALL_ADJACENT_REPLY"
-               and s.py_type is bool for s in config.ENV_FIELD_SPECS)
-    assert any(s.name == "entities_enabled" and s.env_key == "LCM_ENTITIES_ENABLED"
-               for s in config.ENV_FIELD_SPECS)
     assert len({spec.env_key for spec in config.ENV_FIELD_SPECS}) == len(config.ENV_FIELD_SPECS)
     for spec in config.ENV_FIELD_SPECS:
         value = getattr(defaults, spec.name)
@@ -47,32 +41,13 @@ def test_reference_diagnostic_ranges():
 
 def test_reference_diagnostic_choices():
     assert {name: row[0] for name, row in config._ENV_CHOICES.items()} == {
-        "recall_delivery_unit": ("hits", "session"),
-        "recall_delivery_order": ("score", "time"),
-        "recall_hide_copies": ("off", "all"),
         "embedding_provider": (
             "voyage", "voyageai", "ollama", "fastembed", "fast-embed",
             "openai-compatible", "openai", "siliconflow",
         ),
-        "preanswer_evidence_mode": ("off", "legacy_selective", "requirements_v1"),
         "embedding_storage_dtype": ("float32", "int8"),
         "survival_fit_notice": ("chat", "log"),
     }
-
-
-@pytest.mark.parametrize("key,removal", (
-    ("LCM_DEFERRED_MAINTENANCE_ENABLED", "v0.36.0"),
-))
-def test_reference_deprecation_warning_bytes(monkeypatch, key, removal):
-    for name in tuple(config.os.environ):
-        if name.startswith("LCM_"):
-            monkeypatch.delenv(name)
-    monkeypatch.setattr(config, "_load_hermes_config_yaml", lambda: {})
-    monkeypatch.setenv(key, "true")
-    assert config.LCMConfig.from_env().config_source_warnings == [
-        f"deprecated: {key} is set; this experiment is removed in {removal} (#1246). "
-        "Until then it behaves as before."
-    ]
 
 
 @pytest.fixture
@@ -93,14 +68,15 @@ def test_generator_uses_metadata_and_constructor_defaults(monkeypatch, reference
     from types import SimpleNamespace
 
     specs = (
-        SimpleNamespace(name="limit", env_key="LCM_LIMIT", py_type=float),
-        SimpleNamespace(name="mode", env_key="LCM_MODE", py_type=str),
-        SimpleNamespace(name="privacy", env_key="LCM_PRIVACY", py_type=bool),
-        SimpleNamespace(name="enabled", env_key="LCM_ENABLED", py_type=bool),
+        config._EnvFieldSpec("limit", "LCM_LIMIT", float),
+        config._EnvFieldSpec("mode", "LCM_MODE", str),
+        config._EnvFieldSpec("privacy", "LCM_PRIVACY", bool),
+        config._EnvFieldSpec("enabled", "LCM_ENABLED", bool),
+        config._EnvFieldSpec("old", "LCM_OLD", int, removed="v0.36.0"),
     )
     monkeypatch.setattr(reference, "ENV_FIELD_SPECS", specs)
     monkeypatch.setattr(reference, "LCMConfig", lambda: SimpleNamespace(
-        limit=0.5, mode="", privacy=None, enabled=False,
+        limit=0.5, mode="", privacy=None, enabled=False, old=0,
     ))
     monkeypatch.setattr(reference, "_ENV_RANGES", {"limit": (0, 1, False)})
     monkeypatch.setattr(reference, "_ENV_CHOICES", {"mode": (("a", "b"), str.lower, "fallback")})
@@ -110,6 +86,7 @@ def test_generator_uses_metadata_and_constructor_defaults(monkeypatch, reference
         '| `LCM_MODE` | `str` | `""` | `"a"`, `"b"` | — |',
         "| `LCM_PRIVACY` | `bool` | `null` | — | — |",
         "| `LCM_ENABLED` | `bool` | `false` | — | Deprecated v1; removed v2 |",
+        "| `LCM_OLD` | `int` | `0` | — | Removed v0.36.0; ignored |",
     ]
 
 
@@ -152,20 +129,6 @@ def test_generator_replaces_only_marked_bytes_and_is_idempotent(reference, monke
 def test_generator_refuses_missing_duplicate_or_reversed_markers(reference, document):
     with pytest.raises(ValueError):
         reference.update_reference(document.format(start=reference.START, end=reference.END))
-
-
-@pytest.fixture
-def choice_plugin():
-    import importlib.util
-    from pathlib import Path
-
-    spec = importlib.util.spec_from_file_location(
-        "hermes_lcm", Path(__file__).resolve().parents[1] / "__init__.py",
-    )
-    module = importlib.util.module_from_spec(spec)
-    module.__package__ = "hermes_lcm"
-    spec.loader.exec_module(module)
-    return module
 
 
 def _provider_choice_row(monkeypatch, spelling):
@@ -254,7 +217,6 @@ def test_choice_constants_feed_reference():
     assert config._ENV_CHOICES["embedding_provider"][0] == tuple(
         spelling for spellings in config.EMBEDDING_PROVIDER_SPELLINGS.values() for spelling in spellings
     )
-    assert config._ENV_CHOICES["preanswer_evidence_mode"][0] == config.PREANSWER_EVIDENCE_MODES
     assert config._ENV_CHOICES["embedding_storage_dtype"][0] == config.EMBEDDING_STORAGE_DTYPES
 
 
@@ -270,18 +232,6 @@ def test_provider_consumers_follow_choice_constant(monkeypatch, provider):
     expected["offline"]["provider"] = spelling
     expected["health_check"]["detail"]["provider"] = spelling
     assert actual == expected
-
-
-def test_preanswer_consumer_follows_choice_constant(monkeypatch, choice_plugin):
-    from types import SimpleNamespace
-
-    monkeypatch.setattr(config, "PREANSWER_EVIDENCE_MODES", config.PREANSWER_EVIDENCE_MODES + ("new-mode",))
-    assert choice_plugin._effective_preanswer_mode(SimpleNamespace(
-        preanswer_evidence_enabled=True, preanswer_evidence_mode=" NEW-MODE ",
-    )) == "new-mode"
-    assert choice_plugin._effective_preanswer_mode(SimpleNamespace(
-        preanswer_evidence_enabled=True, preanswer_evidence_mode="requirements_v1",
-    )) == "requirements_v1"
 
 
 def test_dtype_consumers_follow_choice_constant(monkeypatch):
@@ -323,73 +273,3 @@ def test_doctor_context_threshold_reproduction(monkeypatch, tmp_path, threshold)
             if isinstance(check["detail"], (str, list))
             and "context_threshold" in json.dumps(check["detail"]).lower()
         ], sort_keys=True))
-
-
-@pytest.mark.parametrize("raw,expected,warning", [
-    ("5", 5, False), ("0", 0, False), ("-1", 0, True), ("x", 0, True),
-    ("true", 0, True), ("1.5", 0, True), ("99", 25, False),
-])
-def test_snippet_window_env(monkeypatch, raw, expected, warning):
-    monkeypatch.setenv("LCM_RECALL_SNIPPET_WINDOW_HITS", raw)
-    cfg = config.LCMConfig.from_env()
-    assert cfg.recall_snippet_window_hits == expected
-    assert bool([w for w in cfg.config_source_warnings if "recall_snippet_window_hits" in w]) == warning
-
-
-@pytest.mark.parametrize("raw,expected,warning", [
-    (5, 5, False), (0, 0, False), (99, 25, False), (-1, 0, True),
-    (True, 0, True), (False, 0, True), (1.5, 0, True), ("5", 0, True), ("x", 0, True),
-])
-def test_snippet_window_yaml(monkeypatch, tmp_path, raw, expected, warning):
-    import json
-
-    (tmp_path / "config.yaml").write_text("lcm:\n  recall_snippet_window_hits: " + json.dumps(raw) + "\n")
-    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-    cfg = config.LCMConfig.from_env()
-    assert cfg.recall_snippet_window_hits == expected
-    assert "recall_snippet_window_hits" not in cfg.ignored_config_yaml_lcm_keys
-    assert bool([w for w in cfg.config_source_warnings if "recall_snippet_window_hits" in w]) == warning
-    monkeypatch.setenv("LCM_RECALL_SNIPPET_WINDOW_HITS", "2")
-    assert config.LCMConfig.from_env().recall_snippet_window_hits == 2
-
-
-def test_snippet_window_default_and_spec():
-    assert config.LCMConfig().recall_snippet_window_hits == 0
-    assert config.LCMConfig.from_env().recall_snippet_window_hits == 0
-    assert any(s.name == "recall_snippet_window_hits" and s.env_key == "LCM_RECALL_SNIPPET_WINDOW_HITS"
-               and s.py_type is int for s in config.ENV_FIELD_SPECS)
-
-
-@pytest.mark.parametrize("raw,expected,warning", [
-    ("5", 5, False), ("0", 0, False), ("-1", 0, True), ("x", 0, True),
-    ("true", 0, True), ("1.5", 0, True), ("99", 25, False),
-])
-def test_extra_entries_env(monkeypatch, raw, expected, warning):
-    monkeypatch.setenv("LCM_RECALL_EXTRA_ENTRIES", raw)
-    cfg = config.LCMConfig.from_env()
-    assert cfg.recall_extra_entries == expected
-    assert bool([w for w in cfg.config_source_warnings if "recall_extra_entries" in w]) == warning
-
-
-@pytest.mark.parametrize("raw,expected,warning", [
-    (5, 5, False), (0, 0, False), (99, 25, False), (-1, 0, True),
-    (True, 0, True), (False, 0, True), (1.5, 0, True), ("5", 0, True), ("x", 0, True),
-])
-def test_extra_entries_yaml(monkeypatch, tmp_path, raw, expected, warning):
-    import json
-
-    (tmp_path / "config.yaml").write_text("lcm:\n  recall_extra_entries: " + json.dumps(raw) + "\n")
-    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-    cfg = config.LCMConfig.from_env()
-    assert cfg.recall_extra_entries == expected
-    assert "recall_extra_entries" not in cfg.ignored_config_yaml_lcm_keys
-    assert bool([w for w in cfg.config_source_warnings if "recall_extra_entries" in w]) == warning
-    monkeypatch.setenv("LCM_RECALL_EXTRA_ENTRIES", "2")
-    assert config.LCMConfig.from_env().recall_extra_entries == 2
-
-
-def test_extra_entries_default_and_spec():
-    assert config.LCMConfig().recall_extra_entries == 0
-    assert config.LCMConfig.from_env().recall_extra_entries == 0
-    assert any(s.name == "recall_extra_entries" and s.env_key == "LCM_RECALL_EXTRA_ENTRIES"
-               and s.py_type is int for s in config.ENV_FIELD_SPECS)

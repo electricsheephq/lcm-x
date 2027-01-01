@@ -45,7 +45,8 @@ from tests.behaviour.reconcile_trace_harness import (  # noqa: E402
     Canonical, LiteralPattern, NOTE, Scenario as ReplayScenario, encoded, fingerprint,
     first_difference as first_difference, install_clock as install_replay_clock, rows, seed_proof,
 )
-from tests.harness import ScriptedSummarizer, engine_context, pin_char_counter  # noqa: E402
+from tests.harness.engine import trace_engine_context as engine_context  # noqa: E402
+from tests.harness import ScriptedSummarizer, pin_char_counter  # noqa: E402
 from tests.phase0_hygiene import product_env_keys  # noqa: E402
 
 engine_module: Any = importlib.import_module("hermes_lcm.engine")
@@ -874,7 +875,7 @@ def observe(case: Scenario, root: Path, *, payloads: list[str] | None = None) ->
         original_connect = sqlite3.connect
 
         def connect(*args: Any, **kwargs: Any) -> sqlite3.Connection:
-            kwargs.setdefault("factory", TraceConnection)
+            kwargs["factory"] = TraceConnection  # in place of the product's own class
             conn = cast(sqlite3.Connection, original_connect(*args, **kwargs))
             # Pin SQLite's generated migration/default clocks too. No host
             # occurrence stamp or stored message timestamp is rewritten.

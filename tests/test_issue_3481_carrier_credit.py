@@ -61,7 +61,6 @@ def make_engine(tmp_path, provider):
             window=window,
             depth_target_ratio=depth / window,
             background_leaf_prep_enabled=background_leaf_prep_enabled,
-            proactive_recall_enabled=False,
             survival_fit=False,
             embeddings_enabled=False,
             summary_prefix_target_tokens=50_000,

@@ -54,7 +54,7 @@ def test_policy_context_version_and_ceiling(monkeypatch, version, depth):
     assert (MERGE_CONTRACT in calls[0][0]) is (version == 4 and depth > 0)
     if version == 4:
         assert all(escalation._MERGE_PAIR_RULES not in prompt for prompt, _ in calls)
-        assert ("date unknown" in calls[0][0]) is (depth == 0)
+        assert "date unknown" in calls[0][0]
         assert "decisions in effect" not in calls[0][0]
         assert ("how things stood at the end" in calls[0][0]) is (depth == 1)
 
@@ -64,30 +64,27 @@ def test_policy_context_uses_one_clock_and_the_configured_zone(monkeypatch):
     config = LCMConfig(summary_input_stamps=True, summary_coverage_line=True, summary_time_zone="Asia/Tokyo")
     leaf = summary_stamps.summary_policy_context(config, merge=False)
     merge = summary_stamps.summary_policy_context(config, merge=True)
-    assert leaf.splitlines()[0] == merge.splitlines()[0] == CONTEXT
+    assert leaf.splitlines()[0] == CONTEXT
     assert leaf == (
         CONTEXT + "\nEach message below starts with [time · #id · ROLE]. Times are in that time zone. "
-        "A time marked ~ is when the message was saved; the message was written at or before it. "
+        "A time marked ~ is an estimate from the save time or an earlier message. "
         "When you write such a time, keep the ~ in front of it. "
         "Take times only from these brackets and from dates written in the content. Never invent a date."
     )
-    assert merge == (
-        CONTEXT + '\nA source summary may begin with a line "Covers: ..." written by the system. '
-        "Do not copy those lines; the system writes one for your summary."
-    )
+    assert merge == ""
     config.summary_coverage_line = False
-    assert summary_stamps.summary_policy_context(config, merge=True) == CONTEXT
+    assert summary_stamps.summary_policy_context(config, merge=True) == ""
     config.summary_input_stamps = False
     assert summary_stamps.summary_policy_context(config, merge=True) == ""
 
 
-@pytest.mark.parametrize(("raw", "version"), [("4", 4), ("6", 1)])
+@pytest.mark.parametrize(("raw", "version"), [("4", 4), ("6", 4)])
 def test_config_accepts_4(monkeypatch, raw, version):
     monkeypatch.setenv("LCM_SUMMARY_PROMPT_VERSION", raw)
     config = LCMConfig.from_env()
     assert config.summary_prompt_version == version
     assert any(w.startswith("unsupported env LCM_SUMMARY_PROMPT_VERSION=")
-               for w in config.config_source_warnings) is (version == 1)
+               for w in config.config_source_warnings) is (raw == "6")
 
 
 def test_invalid_hand_built_zone_falls_back_to_utc_once(monkeypatch, caplog):
@@ -95,7 +92,7 @@ def test_invalid_hand_built_zone_falls_back_to_utc_once(monkeypatch, caplog):
     monkeypatch.setattr(summary_stamps, "_summary_now", lambda: datetime(2026, 12, 8, 14, 40, tzinfo=timezone.utc))
     config = SimpleNamespace(summary_input_stamps=True, summary_time_zone="Invalid/Zone")
     assert summary_stamps.summary_zone(config.summary_time_zone) is timezone.utc
-    assert summary_stamps.summary_policy_context(config, merge=True) == "Now: 2026-12-08 14:40 (UTC, UTC+00:00)."
+    assert summary_stamps.summary_policy_context(config, merge=False).startswith("Now: 2026-12-08 14:40 (UTC, UTC+00:00).")
     assert [r.message for r in caplog.records if "summary annotation fallback" in r.message] == [
         "LCM summary annotation fallback (time zone): ZoneInfoNotFoundError",
     ]
@@ -103,7 +100,7 @@ def test_invalid_hand_built_zone_falls_back_to_utc_once(monkeypatch, caplog):
 
 @pytest.mark.parametrize("version", [1, 2, 3, 4, 5])
 def test_off_preserves_builder_and_serializer_call_shapes(tmp_path, monkeypatch, version):
-    instance = _engine(tmp_path, summary_prompt_version=version)
+    instance = _engine(tmp_path, summary_prompt_version=version, summary_input_stamps=False)
     messages = [{"role": "user", "content": "text"}]
     serialize = Mock(return_value=(TEXT, False))
     summarize = Mock(wraps=escalation.summarize_with_escalation)
@@ -379,7 +376,8 @@ def test_main_prompts_and_route_fingerprint_are_unchanged(version, prompt_hash, 
         prompts.append(escalation._build_l1_prompt(TEXT, 80, depth, FOCUS, CUSTOM, version))
         prompts.append(escalation._build_l2_prompt(TEXT, 40, FOCUS, CUSTOM, version, depth=depth))
     assert sha256("\0".join(prompts).encode()).hexdigest() == prompt_hash
-    assert leaf_prep.route_fingerprint(LCMConfig(summary_prompt_version=version)) == route_hash
+    assert leaf_prep.route_fingerprint(LCMConfig(
+        summary_prompt_version=version, summary_input_stamps=False, summary_coverage_line=False)) == route_hash
 
 
 @pytest.mark.parametrize("version", [1, 2, 3, 4, 5])
@@ -422,7 +420,7 @@ def test_rollup_prompt_contract(monkeypatch, version):
 
 
 @pytest.mark.parametrize("coverage_on", [False, True])
-def test_rollup_strips_only_exact_leading_coverage_line(coverage_on):
+def test_retired_switch_keeps_rollup_text(coverage_on):
     copied = "Covers: time unknown (#1 to #2)."
     body = f"Rollup body.\n{copied}\nCovers: free prose."
     reply = f"{copied}\r\n{body}"
@@ -431,7 +429,7 @@ def test_rollup_strips_only_exact_leading_coverage_line(coverage_on):
         TEXT, target_tokens=80, max_tokens=120, config=config, summarizer=Mock(return_value=(reply, 1)),
         circuit_breaker=None, spend_guard=None,
     )
-    expected = body if coverage_on else reply
+    expected = reply
     assert result == (expected, rollup_builder.count_tokens(expected))
 
 

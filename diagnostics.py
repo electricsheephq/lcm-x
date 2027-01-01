@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 from contextlib import closing
+from datetime import datetime, timezone
 import logging
+import math
+import time
 from sqlite3 import connect
 from pathlib import Path
 from typing import Any
@@ -16,9 +19,46 @@ from .db_bootstrap import SQLITE_WAL_RESET_ACTION, sqlite_wal_reset_warning
 logger = logging.getLogger(__name__)
 
 
+OVERFLOW_RECOVERY_REASON = (
+    "the prompt was too large, and the emergency shortening was not enough. Nothing stored is lost."
+)
+OVERFLOW_RECOVERY_ACTION = (
+    "Send a shorter message or start a fresh chat with /new. "
+    "If it happens again, raise LCM_MAX_ASSEMBLY_TOKENS or lower LCM_RESERVE_TOKENS_FLOOR."
+)
+
+
 DOCTOR_ACTION_SAFE_IGNORE = "safe/ignore"
 DOCTOR_ACTION_INSPECT = "inspect"
 DOCTOR_ACTION_BACKUP_FIRST_CLEANUP = "backup-first cleanup"
+
+
+def compaction_stalled(streak: dict | None) -> bool:
+    return bool(streak and streak.get("passes", 0) >= 3)
+
+
+def compaction_progress_lines(streak: dict | None, hold: dict | None):
+    if compaction_stalled(streak):
+        yield (f"compaction_progress: warn — compaction stalled for {streak['passes']} passes without a summary. "
+               "A busy or limited summary model passes by itself. If it stays, start a fresh chat with /new.")
+        # The reason can contain store IDs or error text. Only the full commands show this line.
+        yield f"zero_leaf_streak last reason: {streak.get('last_reason') or 'unknown'}"
+    if hold:
+        until = time.strftime("%H:%M:%S UTC", time.gmtime(hold["until"]))
+        # These three end with the turn; the clock is only their upper bound.
+        early = hold["reason"] in ("host_rejected_progress", "objective_only", "hidden_only")
+        yield f"no_progress_hold: {hold['reason']} until {'the turn ends, at the latest ' if early else ''}{until}"
+
+
+def format_utc_iso_timestamp(timestamp: Any) -> str | None:
+    """Format a finite Unix timestamp as UTC ISO-8601 seconds, or pass through non-empty text."""
+    if timestamp is None or isinstance(timestamp, bool):
+        return None
+    if isinstance(timestamp, str):
+        return timestamp or None
+    if isinstance(timestamp, (int, float)) and math.isfinite(timestamp):
+        return datetime.fromtimestamp(float(timestamp), tz=timezone.utc).isoformat(timespec="seconds")
+    return None
 
 
 def hidden_rows_left_estimate(rows: int | None) -> str:
@@ -92,8 +132,10 @@ def damaged_store_answer(engine: Any, exc: BaseException) -> str | None:
 def fresh_sqlite_check(engine: Any, pragma: str) -> tuple[bool, str]:
     """Avoid stale FTS state; label fallback results before giving restore advice."""
     try:
+        from .retrieval_core import _store_resolved_db_path
+
         timeout = engine._store.connection.execute("PRAGMA busy_timeout").fetchone()[0] / 1000
-        uri = Path(engine._store.db_path).resolve().as_uri() + "?mode=ro"
+        uri = _store_resolved_db_path(engine._store).as_uri() + "?mode=ro"
         with closing(connect(uri, uri=True, timeout=timeout)) as conn:
             row = conn.execute(f"PRAGMA {pragma}").fetchone()
         return bool(row and row[0] == "ok"), str(row[0]) if row else "no response"
@@ -256,7 +298,9 @@ def doctor_guidance_for_check(check: dict[str, Any]) -> dict[str, Any] | None:
         heartbeat_rows = 0
         suspicious_rows = 0
         if isinstance(detail, dict):
-            missing_refs = int(detail.get("externalized_payload_refs_missing", 0) or 0)
+            # A damaged file is as unreadable as a missing one: harmless rows beside it are no all-clear.
+            missing_refs = int(detail.get("externalized_payload_refs_missing", 0) or 0) + int(
+                detail.get("externalized_payload_damaged", 0) or 0)
             heartbeat_rows = len(detail.get("heartbeat_noise_rows") or [])
             suspicious_rows = sum(
                 len(detail.get(key) or [])
@@ -391,6 +435,11 @@ def doctor_guidance_for_check(check: dict[str, Any]) -> dict[str, Any] | None:
         command = "safe to ignore if compaction proceeds normally; inspect lcm_status only if pressure stays high or compaction loops"
         warning_only = True
         rationale = "context pressure is an operating state, not persisted-state corruption"
+    elif name == "overflow_recovery":
+        action = DOCTOR_ACTION_INSPECT
+        command = OVERFLOW_RECOVERY_ACTION
+        warning_only = True
+        rationale = OVERFLOW_RECOVERY_REASON
     elif name == "compaction_progress":
         command = ("inspect lcm_status zero_leaf_streak and the 'LCM compaction stop' lines: reason= names what stops "
                    "the leaf, and for a retained occurrence blocked= gives its store_id, role and kind; stored rows stay intact and "
@@ -418,7 +467,7 @@ def doctor_guidance_for_check(check: dict[str, Any]) -> dict[str, Any] | None:
                 " The remaining stored message count is unknown." if remaining is None
                 else f" There are {hidden_rows_left_estimate(remaining)} stored messages left."
             )
-            if detail.get("passes", 0) >= 3:
+            if compaction_stalled(detail):
                 command = f"{hidden_command}. Also {command}"
                 rationale = f"{hidden_rationale} Also, {rationale}"
             else:

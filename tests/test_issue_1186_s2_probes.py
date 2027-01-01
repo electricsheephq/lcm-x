@@ -56,10 +56,9 @@ def test_p3_copies_preserve_provenance(recall_engine, monkeypatch, explicit):
     recall_engine._config = config
     seen = []
     monkeypatch.setattr(tools, "resolve_provider", lambda c: seen.append(c) or object())
-    tools._resolve_recall_provider(recall_engine, provider_override="ollama")
     monkeypatch.setattr(tools, "default_chunk_model", lambda *a: "chunk-model")
     tools._resolve_recall_chunk_provider(recall_engine, SimpleNamespace(provider_id="ollama", model_id="summary"))
-    assert len(seen) == 2
+    assert len(seen) == 1
     assert all(c is not config and c.embeddings_enabled_explicit is explicit for c in seen)
     assert (config.embedding_provider, config.embedding_model) == ("fastembed", "BAAI/bge-small-en-v1.5")
 
@@ -99,12 +98,14 @@ def _assert_runtime_keys(recall_engine, monkeypatch):
     assert before[1] is not None
     config.embeddings_enabled_explicit = True
     assert keys() == before
-    # Provider cache keys are checked by calling both resolvers across the flag change.
+    # Provider cache keys are checked across the flag change.
+    config.embedding_provider = "ollama"
+    config.embedding_model = "fixture-model"
     resolved = []
     monkeypatch.setattr(tools, "resolve_provider", lambda c: resolved.append(c) or object())
-    first = tools._resolve_recall_provider(recall_engine, provider_override="ollama")
+    first = tools._resolve_recall_provider(recall_engine)
     config.embeddings_enabled_explicit = False
-    assert tools._resolve_recall_provider(recall_engine, provider_override="ollama") is first
+    assert tools._resolve_recall_provider(recall_engine) is first
     assert len(resolved) == 1
 
 

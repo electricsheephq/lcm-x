@@ -70,7 +70,7 @@ def test_verify_long_short_and_mixed_parts():
 @contextmanager
 def _open(home):
     engine = _engine(home, embeddings_enabled=False, temporal_rollups_enabled=False,
-                     dynamic_leaf_chunk_enabled=False, survival_fit=False)
+                     survival_fit=False)
     engine._hermes_home = engine._store._hermes_home = str(home)
     try:
         yield engine

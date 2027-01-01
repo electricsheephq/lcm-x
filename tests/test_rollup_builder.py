@@ -153,6 +153,18 @@ def test_build_day_uses_newest_source_day_and_mocked_summarizer(rollup_parts):
     assert calls[0][1]["l3_truncate_tokens"] == config.rollup_daily_max_tokens
 
 
+@pytest.mark.parametrize("build", [build_day, build_week, build_month])
+def test_rollup_copy_omits_source_numbers(rollup_parts, build):
+    store, dag, config = rollup_parts
+    config.rollup_daily_max_tokens = config.rollup_aggregate_max_tokens = 500
+    day = date(2026, 6, 1)  # Monday
+    node = _add_node(dag, "paint", day, "Green.\n#12-15, 2026-06-01\nExpand for details about: paint")
+    if build != build_day:
+        _ready(store, "day", day.isoformat(), "paint", summary="Green.", source_ids=[node], fingerprint="green")
+    row = build(store, dag, config, "paint", day, summarizer=lambda text, **kw: (text, 1))
+    assert row["summary"] == f"[Summary node {node}]\nGreen.\nExpand for details about: paint"
+
+
 def test_build_day_routes_configured_summary_reasoning_effort(rollup_parts):
     store, dag, config = rollup_parts
     scope = "session-reasoning"
@@ -322,7 +334,7 @@ def test_builder_failure_is_marked_failed_and_does_not_raise(rollup_parts):
 
 @pytest.mark.parametrize("coverage_on", [False, True])
 @pytest.mark.parametrize("remainder", ["", "\n \t\n", "\nRollup text."])
-def test_rollup_requires_text_after_stripping_coverage(rollup_parts, coverage_on, remainder):
+def test_rollup_keeps_the_returned_text(rollup_parts, coverage_on, remainder):
     store, dag, config = rollup_parts
     config.summary_coverage_line = coverage_on
     scope = "coverage-rollup"
@@ -330,12 +342,8 @@ def test_rollup_requires_text_after_stripping_coverage(rollup_parts, coverage_on
     _add_node(dag, scope, day, "source summary")
     output = "Covers: time unknown (#12 to #15)." + remainder
     result = build_day(store, dag, config, scope, day, summarizer=lambda _text, **_kwargs: (output, 1))
-    if coverage_on and not remainder.strip():
-        assert result is None
-        assert store.get_rollup("day", day.isoformat(), scope)["status"] == "failed"
-    else:
-        assert result["status"] == "ready"
-        assert result["summary"] == (remainder[1:] if coverage_on else output)
+    assert result["status"] == "ready"
+    assert result["summary"] == output
 
 
 def test_empty_builds_have_zero_store_side_effects(rollup_parts):
@@ -391,6 +399,29 @@ def test_week_defers_when_inflight_merge_adds_a_content_day(rollup_parts, rollup
     week = build_week(store, dag, config, scope, monday, summarizer=summarize)
     assert week["status"] == "ready"
     assert week["source_node_ids"] == parents
+
+
+def test_plain_pass_preserves_base_candidate_queries(tmp_path, monkeypatch, rollup_clock):
+    monkeypatch.setattr(builder_module, "monotonic", lambda: 0.0)
+    queries = []
+    with closing(SummaryDAG(tmp_path / "rollup.db")) as dag:
+        dag.connection.set_trace_callback(queries.append)
+        try:
+            assert run_rollup_maintenance(dag, LCMConfig(), "rollup-turns") == 0
+        finally:
+            dag.connection.set_trace_callback(None)
+
+    pending = ("'rollup-turns'", "'2026-07-17'", "'2026-07-17T11:00:00+00:00'", "64")
+    failed = (pending[0], "'2026-07-17T11:59:30+00:00'", *pending[1:])
+    assert [query.strip() for query in queries] == [
+        query.replace("?", "{}").format(*params).strip()
+        for query, params in (
+            (builder_module._PENDING_ROLLUPS_SQL, pending),
+            (builder_module._PENDING_AGGREGATES_SQL, pending),
+            (builder_module._FAILED_ROLLUPS_SQL, failed),
+            (builder_module._FAILED_AGGREGATES_SQL, failed),
+        )
+    ]
 
 
 def test_maintenance_builds_missing_day_spanned_by_merge(rollup_parts, monkeypatch, rollup_clock):
@@ -1446,7 +1477,8 @@ def test_in_memory_rollup_warning_occurs_once_per_bind(caplog):
         engine.shutdown()
 
 
-def test_rollup_scheduler_caps_seeds_across_calls(tmp_path, monkeypatch):
+@pytest.mark.parametrize("queue_full", [False, True], ids=["seed-overflow", "job-overflow"])
+def test_rollup_scheduler_carries_seed_overflow_in_newest_order(tmp_path, monkeypatch, queue_full):
     config = LCMConfig(
         database_path=str(tmp_path / "capped-seeds.db"),
         temporal_rollups_enabled=True, embeddings_enabled=False,
@@ -1462,18 +1494,23 @@ def test_rollup_scheduler_caps_seeds_across_calls(tmp_path, monkeypatch):
         assert release_blocker.wait(timeout=WAIT_SECONDS)
 
     def maintain(_dag, _config, _scope, *, seed, **_kwargs):
-        received.append(set(seed))
+        received.append(seed)
 
     monkeypatch.setattr(engine_module, "run_rollup_maintenance", maintain)
     starts = tuple(("day", (date(2026, 1, 1) + timedelta(days=n)).isoformat()) for n in range(100))
     try:
         assert scheduler.schedule(("seed-cap-test", "blocker"), blocker)
         assert blocker_started.wait(timeout=WAIT_SECONDS)
-        for offset in (0, 15, 30, 45, 60, 75):
+        if queue_full:
+            monkeypatch.setattr(scheduler, "_max_pending_jobs", 1)
+            assert scheduler.schedule(("seed-cap-test", "queued"), lambda: None)
+        engine._schedule_rollup_maintenance("seed-cap", seed=starts[:31])
+        for offset in (31, 46, 61, 76):
             engine._schedule_rollup_maintenance("seed-cap", seed=starts[offset:offset + 20])
         release_blocker.set()
         assert engine.drain_rollup_maintenance(timeout=WAIT_SECONDS)
-        assert received == [set(starts[:64])]
+        newest = tuple(reversed(starts[:96]))
+        assert received == [newest[:64], newest[64:]]
     finally:
         release_blocker.set()
         engine.shutdown()
@@ -1568,6 +1605,7 @@ def test_by_day_reader_skips_seeds_in_stateless_thread(tmp_path, monkeypatch, ro
         _add_node(engine._dag, scope, day, "closed day facts")
         monkeypatch.setattr(engine, "_schedule_rollup_maintenance", schedule)
         args = {"period": f"date:{day.isoformat()}"}
+        monkeypatch.setattr(recent, "monotonic", lambda: 0.0)  # On a slow machine the half second ends an answer early.
 
         engine._mark_thread_context_stateless("helper-session")
         stateless = recent.lcm_recent(args, engine=engine)

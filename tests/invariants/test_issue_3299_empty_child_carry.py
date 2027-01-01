@@ -213,8 +213,9 @@ def test_carry_across_second_rotation(tmp_path, monkeypatch, edit_grandchild):
             assert len(engine._load_compression_carry_ranges(with_anchor=False)) == 2
             assert {row["session_id"] for row in carried.values()} == {PARENT, CHILD}
             _edit(grandchild, -1, expected)
-            # The first four raw occurrences bind across the two ancestors.
-            cursor = 5
+            # The child copies after the first edit now bind too (#3304).
+            # Only the newly edited last row needs copying on this rotation.
+            cursor = len(grandchild) - 1
             prefix = {_bytes(message) for message in grandchild[:cursor]}
             kept = {sid for sid, row in carried.items() if _bytes(row) in prefix}
         _append(engine, grandchild, _turn(18)[:1])

@@ -11,14 +11,6 @@ import uuid
 
 
 class ResetStateMixin:
-    def _reset_turn_start_deferred_checks(self) -> None:
-        gate = getattr(self, "_compaction_gate", None)  # Absent on a half-built engine, which has no gate hits to race.
-        if gate is None:
-            self._turn_start_deferred_checks = 0
-            return
-        with gate:
-            self._turn_start_deferred_checks = 0
-
     def _reset_session_counters(self) -> None:
         """Reset session-scoped counters and token tracking.
 
@@ -40,6 +32,7 @@ class ResetStateMixin:
         self._context_probed = False
         self._context_probe_persistable = False
         self._last_overflow_recovery_failed = False
+        self._last_overflow_recovery_failed_at = None
         self._last_condensation_suppressed_reason = ""
         self._last_compression_status = "idle"
         self._last_compression_noop_reason = ""
@@ -65,9 +58,6 @@ class ResetStateMixin:
         source lifecycle after rebinding.
         """
         # Each boundary exit counts its own outcome (#2055); a reset only drops the handle.
-        self._turn_start_defer_mid_turn_id = None
-        self._end_turn_start_defer_episode()
-        self._reset_turn_start_deferred_checks()
         self._emission_handle = None
         self._session_owner_backoff = None
         self._reset_session_counters()

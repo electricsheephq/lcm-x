@@ -103,7 +103,9 @@ def _walk(tmp_path: Path, name: str, patch: str = "", *, cell: dict | None = Non
 
 
 def test_a_two_fits_in_a_row_leave_no_row_without_a_pointer(tmp_path):
-    today, n1 = _walk(tmp_path, "today", TODAY + USUAL), _walk(tmp_path, "n1", USUAL)
+    # Reproduce the original 91 missing pointers with its original unstamped chunk sizes.
+    cell = {**CELL, "settings": {"summary_input_stamps": False, "summary_prompt_version": 1}}
+    today, n1 = _walk(tmp_path, "today", TODAY + USUAL, cell=cell), _walk(tmp_path, "n1", USUAL, cell=cell)
     lost = {r["pass"]: r["loss"]["missing_count"] for r in today if r["loss"] and r["loss"]["missing_count"]}
     assert sum(lost.values()) == 91, lost  # the premise: today's notice names only the newest fit's range
     fits = [r["pass"] for r in n1 if r["loss"] and r["loss"]["survival_fit_notice"]]

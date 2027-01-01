@@ -1415,7 +1415,7 @@ def test_durable_commit_proof_keeps_the_v0240_wire_format(tmp_path, monkeypatch)
         assert isinstance(payload["emissions"], list) and payload["emissions"]
         assert _V0240_DURABLE_PROOF_KEYS <= set(payload)
         assert set(payload) - _V0240_DURABLE_PROOF_KEYS == {
-            "descriptor_version", "effective_sha256_v4", "emissions", "reset_epoch", "session_id"
+            "descriptor_version", "effective_sha256_v4", "emissions", "quoted_marks", "reset_epoch", "session_id"
         }
         read = engine._durable_commit_proof_payload()
         assert read["version"] == 4

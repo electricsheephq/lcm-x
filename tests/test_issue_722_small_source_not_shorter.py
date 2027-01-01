@@ -116,7 +116,8 @@ def test_leaf_stores_784_token_source_whole(engine, monkeypatch, caplog):
 
 
 def test_large_leaf_still_rejects(engine, monkeypatch, caplog):
-    engine._config.leaf_chunk_tokens = engine._config.dynamic_leaf_chunk_max = 2000
+    # Leave room for labels while keeping exactly 2,000 source tokens.
+    engine._config.leaf_chunk_tokens = engine._config.dynamic_leaf_chunk_max = 2128
     calls = provider(monkeypatch, LONG_RESULT)
     events = observe_breaker(monkeypatch, engine._summary_circuit_breaker)
     _, _, seen = compact_leaf(engine, monkeypatch, caplog, pad="abc " * 995)

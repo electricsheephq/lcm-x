@@ -226,7 +226,7 @@ def test_staged_stub_first_exit_only_without_a_written_note(make_engine, engine,
     outcomes = []
     for enabled in (False, True):
         instance = exit_engine(
-            make_engine, cover_notes_enabled=enabled, stub_first_exit_target_ratio=0.9,
+            make_engine, cover_notes_enabled=enabled,
             depth_target_ratio=0.0005, temporal_rollups_enabled=False,
             survival_fit=False, incremental_max_depth=0, l3_truncate_tokens=2, embeddings_enabled=False,
         )

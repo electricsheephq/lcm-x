@@ -374,13 +374,10 @@ def test_a_slow_build_outside_a_compaction_asks_for_no_other_pass(world, monkeyp
     assert status().count("ready") == len(world.calls) == 1
 
 
-@pytest.mark.parametrize("gate", ["a number of builds per turn", "one compression call at a time", "the reserve of the spend guard"])
+@pytest.mark.parametrize("gate", ["one compression call at a time", "the reserve of the spend guard"])
 def test_a_slow_build_after_a_compaction_asks_for_no_other_pass_past_a_gate(world, monkeypatch, tmp_path, gate):
     world.plan, status, options = [20], _closed_days(world, monkeypatch, 3), {}
-    if gate == "a number of builds per turn":
-        world.config.rollup_builds_per_turn = 1
-        rollup_builder._set_turn_allowance((str(world.path.resolve()), SCOPE), 3)
-    elif gate == "one compression call at a time":  # The setting changes while the first call runs.
+    if gate == "one compression call at a time":  # The setting changes while the first call runs.
         home = tmp_path / "home"
         home.mkdir()
         options["hermes_home"] = str(home)

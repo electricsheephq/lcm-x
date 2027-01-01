@@ -20,6 +20,24 @@ Errors log only their class and do not escape host finalization; no leaves are
 prepared here. A host failed-turn boundary appended after the callback is stored
 once by the next completed turn or a session-end flush supplied that final history.
 
+After plugin unload (`ctx.on_unload`), physical SQLite and pooled vector
+handles are released at rest while surviving per-agent clones keep their
+logical session, cursor, pending-tail, and compaction-refusal state intact.
+Late host calls reopen the existing database in place under a reference-counted
+storage lease, run the same ingest/compaction/tool paths as before unload, and
+release handles again once all concurrent leases exit. Across fresh-import
+reloads on the same `PluginManager`, hooks continue resolving surviving clones
+through a manager-scoped weak registry and revalidate the selected binding
+under the engine's lifecycle lock. The request middleware also recognizes
+these chats when deciding whether to suppress native compaction. When a
+chat survives in the same home, the replacement opens the existing store
+so read-only lookups work between turns. Disable releases that writer.
+
+When the last registration for a profile unloads, surviving clones can
+still ingest and use text recall. Queued embedding jobs may be discarded;
+messages stored while disabled can lack vectors. After re-enable, the next
+session start schedules catch-up for enabled embeddings and rollups.
+
 ## Interrupted delegated children
 
 A delegated child (sub-agent) is stored at its turn end, its session end, and
@@ -65,14 +83,21 @@ cannot use this path to replace the foreground or reset its ingest position.
 Initially ignored or stateless sessions can pass the same empty-reset proof;
 the target session filters are applied at the new bind.
 
-An empty, missing or `None` id is a detach request and raises
-`NotImplementedError` without changing the binding. Hosts with
-`agent/background_review.py::_detach_fork_compression` catch this refusal and
-keep review-fork compression disabled. Their warning
-`background-review compressor detachment failed; keeping compression DISABLED`
-and its traceback are expected fallback output, not an LCM-X crash. Returning
-normally would allow the host to re-enable compression on a fork still bound
-to its parent session.
+An empty, missing or `None` id is a detach request (#1675). Hermes sends it to
+the engine of a fork of its own: a background review, `/btw` or a plugin's side
+question. That engine is never the chat's; every agent has its own. It stays
+detached for good and is treated as a stateless session: it stores nothing more
+(one empty session row from its start stays), and Hermes' own compressor shortens
+the fork's list in memory. Hermes never shortens a plugin's side question, which
+is a single request. The fork goes on
+under the id of the chat it came from, so later session starts, ends, resets and
+binds on this engine are left out. The log has one INFO line,
+`LCM detached the engine of a Hermes fork`. An engine whose chat has
+begun a turn, or that was bound to a chat with stored rows, is no fork's: it
+refuses with `NotImplementedError` and goes on storing. Older versions of LCM-X refused the
+request: Hermes then logged `background-review compressor detachment failed;
+keeping compression DISABLED` with a traceback, and a fork that outgrew the
+model's window ended with an error.
 
 ## Compaction commits
 
@@ -118,7 +143,7 @@ if another corpus wrote rows.
 Status and doctor label unsent claimed rows and dispatches owned by a live lease as `in flight`.
 A dispatch with an expired or missing owner is `uncertain`, as is a recovered uncertain marker.
 
-`LCM_NATIVE_RECOVERY`: removed in v0.25.0; ignored if set. Native adoption proofs and replay-snapshot digests that older versions wrote are still read, so a host replay of an adopted native summary reconciles after a restart or rotation.
+The native recovery writer was retired in v0.25.0. Native adoption proofs and replay-snapshot digests that older versions wrote are still read, so a host replay of an adopted native summary reconciles after a restart or rotation.
 
 ## `/lcm rotate`
 

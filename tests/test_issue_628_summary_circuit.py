@@ -199,7 +199,7 @@ def test_t2_stamp_code_only_changes_error_logs(tmp_path, monkeypatch, caplog, st
         assert breaker.route_status([""])["last_error_class"] == error_class
         assert breaker.in_config_episode("") is (kind is SummaryOutcomeKind.CONFIG_ERROR)
         assert not breaker.allows("")
-        assert result == (str(source), 3)
+        assert result == (getattr(source, "plain", source), 3)  # The copy carries no labels.
         log_text = "unknown model · k=…" if stamps_on else "unknown model"
         assert f"LLM summarization failed: {log_text}" in caplog.messages
         assert all(code not in message for message in caplog.messages)

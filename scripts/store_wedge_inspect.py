@@ -488,12 +488,11 @@ def _view_probe(connection, rows, covered, frontier, session_id, config, snapsho
     raw = view[leading:max(leading, tail.start)]
     stamped = probe._config.summary_input_stamps
     # CompactionMixin._select_leaf_candidate returns before selection below the
-    # working threshold. Force/fit/sweep/deferred state is absent from V1 captures.
+    # working threshold. Force, fit and sweep state is absent from V1 captures.
     probe.context_length = config["context_window"]
     raw_tokens = 0 if stamped else tokens.count_messages_tokens(raw)
-    _require(stamped or not raw or (not probe._config.dynamic_leaf_chunk_enabled
-                                   and (config["pressure_yield_limit"] > 0
-                                        or raw_tokens >= probe._working_leaf_chunk_tokens(raw_tokens))),
+    _require(stamped or not raw or config["pressure_yield_limit"] > 0
+             or raw_tokens >= probe._working_leaf_chunk_tokens(),
              "leaf_admission_unassessed")
     # CompactionMixin._select_leaf_candidate stops before attribution when there
     # is no candidate_raw and no hidden backlog (StoreCompleteMixin._store_complete_backlog).

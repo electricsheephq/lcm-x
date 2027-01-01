@@ -496,10 +496,9 @@ def test_a_yield_keeps_the_backlog_placeholder_filter(engine, view, tmp_path, mo
 
 
 @pytest.mark.parametrize("sweep", [True, False], ids=["sweep-on", "sweep-off"])
-def test_a_yield_keeps_the_first_role_repair(engine, tmp_path, monkeypatch, host_dispatch, summary_calls, sweep):
-    # Astra 4: a list with no system anchor that starts with a long assistant row. The stub-first exit's assembly drops
-    # the leading assistant, which the gate's sanitizer accepted. The ordinary twin must take that exit (T1-674 review
-    # Nit: the earlier shape left before the stub-first trial), so the shape is #671's tool-heavy list over threshold.
+def test_a_yield_keeps_the_uncovered_first_answer(engine, tmp_path, monkeypatch, host_dispatch, summary_calls, sweep):
+    # #4009: both passes must reach the stub trial (#2924 T1-674), but neither can pay
+    # for the shorter list by dropping the first answer. The deadline rules out a leaf.
     from tests.test_issue_671_stub_first_exit import THRESHOLD, payload_of, tool_pair
     rows = [{"role": "assistant", "content": "an earlier answer " * 400}]
     for i in range(5):
@@ -511,13 +510,24 @@ def test_a_yield_keeps_the_first_role_repair(engine, tmp_path, monkeypatch, host
 
     def setup(eng):
         eng.threshold_tokens = THRESHOLD
+        monkeypatch.setattr(eng, "_stub_first_exit", Mock(wraps=eng._stub_first_exit))
 
-    def took_the_stub_first_exit(twin):
-        assert twin.get_status()["last_stub_first_exit"]
+    def took_free_exit(eng):
+        eng._stub_first_exit.assert_called_once()
+        assert eng.get_status()["last_stub_first_exit"]
 
     got = _same_as_ordinary(engine, tmp_path, rows, monkeypatch, summary_calls, setup=setup,
-                            tokens=count_messages_tokens(rows), check=took_the_stub_first_exit, **stubbing)
-    assert got[0]["role"] != "assistant"
+                            tokens=count_messages_tokens(rows), check=took_free_exit, **stubbing)
+    took_free_exit(engine)
+    assert not summary_calls
+    # Ingest can replace a large tool result with a reference. Check its actual payload.
+    for row, original in zip(got, rows, strict=True):
+        if row["role"] == "tool" and (ref := externalize_module.extract_externalized_ref(row["content"])):
+            payload = externalize_module.load_externalized_payload(
+                ref, config=engine._config, hermes_home=engine._hermes_home,
+            )
+            row = {**row, "content": payload["content"]}
+        assert row == original
 
 
 def test_a_slow_ingest_that_cleans_the_list_yields_its_cleaned_copy(engine, view, tmp_path, monkeypatch, host_dispatch,

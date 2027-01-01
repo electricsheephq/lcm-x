@@ -90,11 +90,9 @@ def build_env(lcm_env, *, home, provider_url, host_bin, port_file, lcm_tree):
             raise ValueError("scratch plugin link has a different target")
     local = ("", "none", "fastembed", "fast-embed", "local", "ollama")
     remote = str(lcm_env.get("LCM_EMBEDDING_PROVIDER") or "").strip().lower() not in local
-    remote_recall = str(lcm_env.get("LCM_PROACTIVE_RECALL_PROVIDER") or "").strip().lower() not in local
     passed = {k: str(v) for k, v in lcm_env.items() if k.startswith("LCM_") and k not in FORCED_LCM_PATHS and v is not None}
     # A name or value that could redirect a write, a model or an endpoint never reaches the gateway.
-    dropped = sorted(k for k, v in passed.items() if (remote and k.startswith("LCM_EMBEDDING"))
-                     or (remote_recall and k == "LCM_PROACTIVE_RECALL_PROVIDER") or "/" in v
+    dropped = sorted(k for k, v in passed.items() if (remote and k.startswith("LCM_EMBEDDING")) or "/" in v
                      or any(m in k for m in _REDIRECT_MARKERS))
     env = {k: v for k, v in passed.items() if k not in dropped}
     # The summariser is the provider's d5-summary; a dropped remote embedding provider never falls back to local ones.

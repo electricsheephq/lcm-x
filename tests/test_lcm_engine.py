@@ -277,8 +277,6 @@ class TestEngineABC:
             database_path=str(tmp_path / "lcm_preflight_deferred_noncritical.db"),
             fresh_tail_count=4,
             leaf_chunk_tokens=20,
-            deferred_maintenance_enabled=True,
-            critical_budget_pressure_ratio=0.90,
         )
         instance = LCMEngine(config=config)
         instance.on_session_start("test-session", platform="cli", context_length=10_000)
@@ -303,8 +301,8 @@ class TestEngineABC:
             assert instance._store.count_session_load_messages(instance.current_session_id) == len(messages)
             state = instance._lifecycle.get_by_conversation(instance._conversation_id)
             assert state is not None
-            assert state.debt_kind == "raw_backlog"
-            assert state.debt_size_estimate > 0
+            assert state.debt_kind is None
+            assert state.debt_size_estimate == 0
         finally:
             instance.shutdown()
 
@@ -313,8 +311,6 @@ class TestEngineABC:
             database_path=str(tmp_path / "lcm_preflight_required_siblings.db"),
             fresh_tail_count=2,
             leaf_chunk_tokens=20,
-            deferred_maintenance_enabled=True,
-            critical_budget_pressure_ratio=0.50,
         )
         instance = LCMEngine(config=config)
         instance.on_session_start("required-session", platform="cli", context_length=1_000)
@@ -329,52 +325,14 @@ class TestEngineABC:
             assert instance.should_compress_preflight(messages) is True
 
             instance.threshold_tokens = 100_000
-            instance.context_length = 50
+            instance._config.max_assembly_tokens = 50
             assert instance.should_compress_preflight(messages) is True
+            assert not instance._compaction_request.below_threshold_cleanup_only
 
-            monkeypatch.setattr(instance, "_ingest_messages", lambda _messages: _messages[:-1])
-            instance.context_length = 100_000
+            instance._config.max_assembly_tokens = 0
+            monkeypatch.setattr(instance, "_ingest_messages", lambda rows, **_host_view: rows[:-1])
             assert instance.should_compress_preflight(messages) is True
-        finally:
-            instance.shutdown()
-
-    def test_preflight_requests_compaction_for_deferred_maintenance_under_critical_pressure(self, tmp_path):
-        config = LCMConfig(
-            database_path=str(tmp_path / "lcm_preflight_deferred_critical.db"),
-            fresh_tail_count=4,
-            leaf_chunk_tokens=100,
-            deferred_maintenance_enabled=True,
-            critical_budget_pressure_ratio=0.50,
-        )
-        instance = LCMEngine(config=config)
-        instance._bind_lifecycle_state("test-session")
-        instance.context_length = 200
-        instance.threshold_tokens = 10_000
-        messages = [
-            {"role": "system", "content": "system"},
-            {"role": "user", "content": "tiny old backlog"},
-            {"role": "assistant", "content": "tiny old answer"},
-            {"role": "user", "content": "fresh " + "x" * 500},
-            {"role": "assistant", "content": "fresh " + "y" * 500},
-            {"role": "user", "content": "fresh " + "z" * 500},
-        ]
-        try:
-            rough = count_messages_tokens(messages)
-            assert rough < instance.threshold_tokens
-            assert instance._critical_budget_pressure_reached(
-                observed_tokens=rough,
-                messages=messages,
-            )
-            eligible, reason = instance._leaf_compaction_candidate_status(messages)
-            assert not eligible
-            assert "below leaf chunk threshold" in reason
-            instance._lifecycle.record_debt(
-                instance._conversation_id,
-                kind="raw_backlog",
-                size_estimate=instance._raw_backlog_tokens(messages),
-            )
-            assert instance._should_run_deferred_maintenance(messages, observed_tokens=rough)
-            assert instance.should_compress_preflight(messages)
+            assert instance._compaction_request.below_threshold_cleanup_only
         finally:
             instance.shutdown()
 

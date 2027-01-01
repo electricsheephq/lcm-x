@@ -5,6 +5,8 @@ import logging
 from pathlib import Path
 import sqlite3
 
+import pytest
+
 from hermes_lcm import command
 from hermes_lcm.aux_session import _DELEGATE_SOURCE
 from hermes_lcm.dag import SummaryNode
@@ -158,6 +160,7 @@ def test_slash_status_is_byte_identical_at_zero_and_shows_estimate_at_one(engine
     assert f"hidden_rows_left: at most 1,477 ({_EXPLANATION})" in command.handle_lcm_command("status", stable)
 
 
+@pytest.mark.usefixtures("no_native_compaction_setting")
 def test_slash_doctor_observes_at_three_and_tool_gives_advice(engine):
     instance, _ = engine
     host = _hidden_view(instance)

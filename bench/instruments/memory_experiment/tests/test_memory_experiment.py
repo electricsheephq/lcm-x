@@ -18,6 +18,7 @@ import pytest
 from bench.instruments.exact_rerun_rehearsal import read
 from bench.instruments.exact_rerun_rehearsal.safety import RehearsalError
 from bench.instruments.memory_experiment import asof, check, fixture, run
+from tests.legacy_facts import add_assertion_tables, add_entity_tables
 
 REPO = Path(__file__).resolve().parents[4]
 WORDS = list(fixture.MARKERS.values())
@@ -1258,8 +1259,8 @@ def test_store_shaped_like_a_real_one(main, tmp_path):
             ensure_message_copy_table(store.connection)
         mark_copies(store)
         for ensure in (db_bootstrap.ensure_temporal_rollup_tables, db_bootstrap.ensure_embedding_tables,
-                       db_bootstrap.ensure_chunk_tables, db_bootstrap.ensure_assertion_tables,
-                       db_bootstrap.ensure_entity_tables):
+                       db_bootstrap.ensure_chunk_tables, add_assertion_tables,
+                       add_entity_tables):
             ensure(store.connection)
         store.connection.commit()
     with closing(sqlite3.connect(db)) as conn:
@@ -1275,7 +1276,9 @@ def test_store_shaped_like_a_real_one(main, tmp_path):
     assert rows(built, "SELECT store_id FROM host_uid_bindings") == [(3,)]
     tables = {name for (name,) in rows(built, "SELECT name FROM sqlite_master WHERE type = 'table'")}
     assert not tables & (set(asof.DROP) - {"lcm_lifecycle_state"}) and not rows(built, "SELECT * FROM lcm_lifecycle_state")
-    assert set(rows(db, "SELECT step_name FROM lcm_migration_state")) <= set(
+    # The copy leaves out the index of character groups, which holds words of later messages, and its step with it.
+    assert "messages_fts_tri" not in tables
+    assert set(rows(db, "SELECT step_name FROM lcm_migration_state")) - {("fts_tri_v1",)} <= set(
         rows(built, "SELECT step_name FROM lcm_migration_state"))
     assert check.verify(tmp_path / "c", WORDS) == []
     assert call_all(built, tmp_path / "c" / asof.HOME, main.t_time, CALLS["handover"][:1])[0][1]["total_results"] > 0

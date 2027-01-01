@@ -15,7 +15,6 @@ from hermes_lcm.command import handle_lcm_command
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.dag import SummaryNode
 from hermes_lcm.readonly_store import ReadOnlyMessageStore, ReadOnlyVectorStore
-from hermes_lcm.retrieval_core import _bounded_copy_occurrences
 from tests.harness import engine_context, pin_char_counter, ScriptedSummarizer
 from hermes_lcm.vector_store import VectorStore
 
@@ -164,6 +163,7 @@ def test_recent_bytes(engine, monkeypatch, live, event_time_dates):
     monkeypatch.setattr(recent, "datetime", FrozenDateTime)
     monkeypatch.setattr(recent, "parse_recent_period", lambda period, **_: parse_period(period, now=NOW))
     monkeypatch.setattr(recent, "monotonic", lambda: 0.0)
+    monkeypatch.setattr(recent, "_recent_read_messages", lambda *_: None)  # As before the words of #3280.
     responses = [tools.lcm_recent({"period": period}, engine=engine) for period in PERIODS]
     assert all("error" not in json.loads(raw) for raw in responses), responses
     expected = {
@@ -172,15 +172,15 @@ def test_recent_bytes(engine, monkeypatch, live, event_time_dates):
     if event_time_dates and not live:
         for period, raw in zip(PERIODS, responses):
             payload = json.loads(raw)
-            assert payload["unknown_ranges"] == []
-            for entry in payload["empty_ranges"]:
+            assert payload.get("unknown_ranges", []) == []  # An empty day alone is answered without the lists.
+            for entry in payload.get("empty_ranges", []):
                 assert all(not entry["start"] <= day.date().isoformat() <= entry["end"] for day in (D1, D2, D3))
             sections = {section["period"]: section for section in payload["sections"]}
             for day in (D1, D2, D3):
                 day_period = f"date:{day.date()}"
                 if period == day_period or period.startswith(("week:", "month:")):
                     assert sections[day_period]["uncovered"]["store_ids"] == [ids[SESSION, day]]
-        expected = "8c4a679e58dede8eb40ec863ff4c2ae02b720951e417933fedd1ab18b6e26da3"
+        expected = "5f33adaae267e3ec088b1cf2f3c715b6a2e0cd06ce87ce7fa3ab34270aca3eb8"
     assert _digest(responses) == expected
 
 
@@ -229,41 +229,10 @@ def test_unbounded_sql_bytes(engine, monkeypatch):
             conn.set_trace_callback(None)
     selects = [statement for statement in trace if statement.lstrip().startswith(("SELECT", "WITH"))]
     assert len(selects) >= 5
-    # The head-copy port (#3324) adds one bounded copy probe, the first statement (the session-load count's copy check);
-    # every other statement is unchanged, except for one key: answers of LCM-X's own tools go last.
+    # No probe for stored summary heads in a store that never marked one. The statements are those from before, except
+    # for one key: answers of LCM-X's own tools go last.
     selects = [without_own_answer_key(statement) for statement in selects]
-    assert _digest(selects) == "76e65742760718dbfcf9e233d925e49b047ef02158f16d8e3c0dfe018545a9e9"
-
-
-@pytest.mark.parametrize("mode", ("adjacent", "session", "hint"))
-def test_recall_delivery_event_window(engine, monkeypatch, mode):
-    engine._config.recall_adjacent_reply = mode == "adjacent"
-    engine._config.recall_delivery_unit = "session" if mode == "session" else "hits"
-    engine._config.recall_session_hints = mode == "hint"
-    _append(engine, monkeypatch, SESSION, "earlier note", D2, D1)
-    seed = _append(engine, monkeypatch, SESSION, "kiln inspection", D5, D2)
-    neighbor = _append(engine, monkeypatch, SESSION, "completed inspection", D5, D2, role="assistant")
-    _append(engine, monkeypatch, SESSION, "later note", D5, D3)
-    raw = _date_tool(engine, "recall", _bounds(D2), detail="answer_ready")
-    assert _ids(raw, "recall") == ({seed} if mode == "hint" else {seed, neighbor})
-    if mode == "hint":
-        hit, = json.loads(raw)["hits"]
-        assert hit["session_hint"] == f"lcm_load_session(session_id={SESSION!r}, anchor_store_id={seed})"
-
-
-@pytest.mark.parametrize("mode", ("adjacent", "session", "hint"))
-def test_recall_delivery_uses_write_time_for_late_observation(engine, monkeypatch, mode):
-    engine._config.recall_adjacent_reply = mode == "adjacent"
-    engine._config.recall_delivery_unit = "session" if mode == "session" else "hits"
-    engine._config.recall_session_hints = mode == "hint"
-    late = D5 + timedelta(seconds=301)
-    seed = _append(engine, monkeypatch, SESSION, "kiln inspection", D5, late if mode == "hint" else D5)
-    reply = _append(engine, monkeypatch, SESSION, "completed inspection", D5, late, role="assistant")
-    raw = _date_tool(engine, "recall", _bounds(D5), detail="answer_ready")
-    assert _ids(raw, "recall") == ({seed} if mode == "hint" else {seed, reply})
-    if mode == "hint":
-        hit, = json.loads(raw)["hits"]
-        assert hit["session_hint"] == f"lcm_load_session(session_id={SESSION!r}, anchor_store_id={seed})"
+    assert _digest(selects) == "efe0121d66bffb4478c85603a68eaa79b1dce6b3505849afae763125b74589fd"
 
 
 @pytest.mark.parametrize("method", ("fts", "like"))
@@ -291,10 +260,6 @@ def test_copy_suppression_event_window(engine, monkeypatch, method):
     _append(engine, monkeypatch, SESSION, "kiln safety", D2, D2)
     assert message_copy.mark_copies(messages)["copies_marked"] == 1
     assert search_ids(D2, same_time=True) == {second, third, kept_in_window}
-    lo, hi = _bounds(D2).values()
-    assert _bounded_copy_occurrences(messages.connection, {first}, lo, hi, event_time_dates=True) == {
-        first: (2, third, D3.timestamp()),
-    }
 
 
 def _make_legacy(conn):
@@ -359,9 +324,8 @@ def test_legacy_readonly_bounded_fulltext_grep(engine, monkeypatch):
 def test_chunk_knn_event_window(engine, monkeypatch, legacy, binary):
     ids = _seed(engine, monkeypatch)
     current_ids = [ids[SESSION, day] for day in (D1, D2, D3)]
-    engine._config.embedding_binary_prescreen = binary
     with closing(VectorStore(engine._store.db_path, config=engine._config)) as vectors:
-        vectors.register_profile("mock-model", "mock", 2, task="chunk")
+        vectors.register_profile("mock-model", "mock", 2, task="chunk", revision="binprescreen" if binary else "")
         identity = vectors._identity_from_profile(vectors._current_chunk_profile())
         for store_id in current_ids:
             vectors.record_chunk_embedding(

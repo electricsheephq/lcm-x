@@ -363,6 +363,19 @@ def test_gateway_cleanup_keeps_head_in_carrier(rotation):
 
 
 @pytest.mark.parametrize("rotation", ["stamp"], indirect=True)
+def test_gateway_cleanup_keeps_real_answer_before_carrier(rotation):
+    engine, head, original, carrier = rotation
+    answer = {"role": "assistant", "content": "Earlier reply."}
+    view = [answer, carrier]
+    assembled = engine._assemble_context(
+        None, deepcopy(view), assembly_cap_override=count_messages_tokens(view), persist=False,
+    )
+    assert [row["role"] for row in assembled] == ["assistant", "user"]
+    assert assembled[0]["content"] == answer["content"]
+    assert _occurrences(assembled, head, original) == (1, 1)
+
+
+@pytest.mark.parametrize("rotation", ["stamp"], indirect=True)
 def test_projected_fold_keeps_lineage_after_merging_assistants(rotation, tmp_path, monkeypatch):
     engine, head, original, carrier = rotation
     monkeypatch.setattr(engine._config, "temporal_rollups_enabled", False)

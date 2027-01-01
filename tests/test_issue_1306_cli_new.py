@@ -20,6 +20,7 @@ from hermes_lcm.config import LCMConfig
 from hermes_lcm.dag import SummaryNode
 from hermes_lcm.engine import LCMEngine
 from hermes_lcm.engine_registry import resolve_active_lcm_engine
+from tests.real_host import retired_rotation
 
 
 @pytest.fixture
@@ -145,11 +146,14 @@ def test_finalized_foreground_rejects_unregistered_child_frame(engine):
 
 
 def reset_helpers():
-    """What newer Hermes (v0.23.6, v1.0.2, v1.1.0) imports inside its reset. The test Python has none of Hermes' packages, and
+    """What newer Hermes (v0.23.6, v1.0.2, v1.1.0, v1.1.2) imports inside its reset. The test Python has none of Hermes' packages, and
     Hermes only logs a failed import there: without these the engine would silently keep its old session."""
     return patch.dict(sys.modules, {
-        # v1.1.0: books advisor usage of a mixture-of-agents client; the test's agent has no client.
-        "agent.turn_usage": SimpleNamespace(flush_pending_moa_usage=lambda agent, *, session_id=None: False),
+        "agent.turn_usage": SimpleNamespace(
+            # v1.1.0: books advisor usage of a mixture-of-agents client; the test's agent has no client.
+            flush_pending_moa_usage=lambda agent, *, session_id=None: False,
+            # v1.1.2: the engine drops the wait for a reply to the compacted chat. ContextEngine has the method there.
+            discard_pending_compaction_verdict=lambda compressor: compressor.discard_pending_compaction_verdict()),
         "agent.prompt_cache_lifecycle": SimpleNamespace(
             session_totals_lock=lambda agent: contextlib.nullcontext(), reset_prompt_cache_session=lambda agent: None),
         "agent.conversation_compression": SimpleNamespace(
@@ -304,17 +308,19 @@ def real_reset(engine, target):
         host.reset_session_state()
 
 
-def test_real_background_review_keeps_compression_disabled(engine, caplog):
+def test_real_background_review_gets_its_compression(engine, caplog):
     detach = host_namespace("agent/background_review.py", {"_detach_fork_compression"})[
         "_detach_fork_compression"]
-    fork = SimpleNamespace(context_compressor=engine, compression_enabled=False)
+    # v1.1.2 makes every agent in place (agent_init.py) and only the older ones switch the fork here.
+    fork = SimpleNamespace(context_compressor=engine, compression_enabled=False,
+                           compression_in_place=retired_rotation(os.environ["LCM_REAL_HERMES_SRC"]))
     before = binding_snapshot(engine)
     with caplog.at_level(logging.WARNING):
         detach(fork)
-    assert fork.compression_enabled is False
+    assert fork.compression_enabled is True
     assert fork.compression_in_place is True
-    assert not getattr(fork, "_review_defer_compaction_before_first_response", False)
-    assert "background-review compressor detachment failed; keeping compression DISABLED" in caplog.text
+    assert fork._review_defer_compaction_before_first_response is True
+    assert not caplog.records
     assert binding_snapshot(engine) == before
 
 
@@ -444,7 +450,10 @@ def test_reset_with_nonempty_evidence_keeps_live_binding(engine, monkeypatch, ev
         engine.on_session_end("old", [])
         engine.on_session_start("old", platform="cli")
     else:
-        engine._lifecycle.record_maintenance_attempt("old")
+        engine._lifecycle.connection.execute(
+            "UPDATE lcm_lifecycle_state SET last_maintenance_attempt_at=1 WHERE conversation_id='old'"
+        )
+        engine._lifecycle.connection.commit()
     engine.on_session_reset()
     assert engine._store.get_session_count("old") == 0
     before = binding_snapshot(engine)

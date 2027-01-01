@@ -62,7 +62,7 @@ def test_a_principal_may_still_reset_its_OWN_session() -> None:
 
 
 @pytest.mark.parametrize(
-    "kind", ["backup", "assertions_rebuild", "embedding_backfill", "chunk_backfill"]
+    "kind", ["backup", "embedding_backfill", "chunk_backfill"]
 )
 def test_store_wide_kinds_stay_denied(kind: str) -> None:
     """Regression guard for #207 -- these were allowed for everyone."""

@@ -51,7 +51,9 @@ class _Summaries:
         depth = int(kwargs.get("depth", 0))
         self.calls.append((depth, int(kwargs["source_tokens"])))
         if self.level == 3:
-            return (kwargs["text"] if self.verbatim else LEVEL_3), 3  # verbatim: the source fits the l3 budget
+            # Verbatim: the source fits the l3 budget. A copy never carries the date labels of the model's input.
+            text = kwargs["text"]
+            return (getattr(text, "plain", text) if self.verbatim else LEVEL_3), 3
         return (self.leaf if depth == 0 else self.merged), self.level
 
 
@@ -266,7 +268,10 @@ T5_EXPECTED = {
 
 
 def _digest(result) -> str:
-    return hashlib.sha256(json.dumps([[m.get("role"), str(m.get("content"))] for m in result]).encode()).hexdigest()
+    # Each summary's line of message numbers and day (#3663) is the only addition since these were recorded.
+    def text(message):
+        return re.sub(r"\n#\d+-\d+(?:, ~?\d{4}-\d\d-\d\d(?:/~?[\d-]+)?)?(?=\n|\Z)", "", str(message.get("content")))
+    return hashlib.sha256(json.dumps([[m.get("role"), text(m)] for m in result]).encode()).hexdigest()
 
 
 @pytest.mark.parametrize("shape", ["partial", "drained"])
@@ -348,20 +353,15 @@ def test_t7_assembly_renders_the_newest_nodes_oldest_first(tmp_path, monkeypatch
 
 # -- T8: a summary budget keeps the newest parts of a depth --------------------------------------------------
 
-def test_t8_summary_budget_keeps_the_newest_parts(tmp_path, monkeypatch):
+def test_t8_summary_budget_keeps_the_newest_parts(tmp_path):
     engine = _engine(tmp_path, threshold_full_sweep_enabled=False)
     ids = _depth_0_nodes(engine, 10, token_count=60, text="group" + " summary words" * 40)
     tail = _turn("tail", 5000.0)
-    seen: list[set] = []
-    original = engine._build_proactive_recall_message
-    monkeypatch.setattr(engine, "_build_proactive_recall_message",
-                        lambda messages, role, active: seen.append(set(active)) or original(messages, role, active))
     try:
         tail_tokens = tokens.count_messages_tokens(tail)
         result = engine._assemble_context(None, tail, assembly_cap_override=tail_tokens + 450)
         rendered = [node_id for _depth, node_id in _rendered(result)]
         assert 0 < len(rendered) < len(ids)
         assert rendered == ids[-len(rendered):]  # the newest parts, in today's order
-        assert seen == [set(rendered)]  # the dedupe set is exactly the rendered nodes
     finally:
         engine.shutdown()

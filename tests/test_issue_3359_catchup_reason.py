@@ -365,34 +365,6 @@ def test_manual_only_catchup_keeps_the_reason(indexed_store):
     assert json.loads(_recall(indexed_store))["degraded_reason"] == REASON
 
 
-@pytest.mark.parametrize("use_override", [False, True], ids=["active-control", "inactive-override"])
-def test_chunk_catchup_reason_uses_current_profile(indexed_store, monkeypatch, use_override):
-    engine = indexed_store.engine
-    _backfill(indexed_store)
-    model = indexed_store.probe["model"]
-    override = FakeProvider("ollama", model)
-    configured = FakeProvider(indexed_store.probe["provider"], model)
-    revision = embedding_privacy_revision(engine._config)
-    with closing(VectorStore(engine._store.db_path, config=engine._config)) as store:
-        override_id = store.register_profile(model, override.provider_id, 2, revision=revision, task="chunk")
-        assert store.register_profile(model, configured.provider_id, 2, revision=revision,
-                                      task="chunk") == indexed_store.identity
-        assert command._chunk_current_profile(store.connection)["identity_hash"] == indexed_store.identity
-    override_store = SimpleNamespace(engine=engine, key=f"embedding_catchup:chunk:{override_id}")
-    _scan_record(override_store)
-    _scan_record(indexed_store)
-    _append_turn(engine, "current-turn")
-    monkeypatch.setattr(tools, "_resolve_recall_provider",
-                        lambda *a, provider_override, **k: override if provider_override else configured)
-
-    answer = json.loads(tools.lcm_recall(
-        {"query": "cobalt", "scope_bias": 0.0, "include": "verbatim"},
-        engine=engine, provider_override=override.provider_id if use_override else "",
-    ))
-    reasons = answer.get("degraded_reason", "").split("; ")
-    assert (REASON in reasons) == use_override, answer
-
-
 def test_older_chunk_profile_keeps_catchup_reason(indexed_store):
     engine = indexed_store.engine
     _backfill(indexed_store)

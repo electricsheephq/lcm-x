@@ -10,6 +10,7 @@ import pytest
 from hermes_lcm import engine, escalation, leaf_prep, summary_stamps
 from hermes_lcm.config import LCMConfig
 from tests.test_787_slice1_background_leaf_prep import _crossing_view, _engine, _turn_end
+from tests.test_prepared_merges_pass_side import _seed
 from tests.test_summary_coverage_line import _seed_merge
 from tests.test_summary_input_stamps import BASE_TEXT, EPOCH, MESSAGES
 from tests.test_summary_prompt_v4 import CONTEXT, CUSTOM, FOCUS, TEXT
@@ -69,6 +70,10 @@ def test_legacy_bytes(tmp_path, version):
                 TEXT, 80, depth, FOCUS, CUSTOM, version, policy_context=context,
             ))
         prompts.append(escalation._build_l2_prompt(TEXT, 40, FOCUS, CUSTOM, version, policy_context=context))
+    if version == 4:
+        # The only change to these pinned prompts is the missing-date rule on merges.
+        assert sum(escalation._MERGE_DATES in p for p in prompts) == 4
+        prompts = [p.replace(escalation._MERGE_DATES, "") for p in prompts]
     assert sha256("\0".join(prompts).encode()).hexdigest() == BASE_PROMPT_HASHES[version]
 
     kwargs = dict(config=LCMConfig(summary_prompt_version=version, summary_input_stamps=True),
@@ -89,20 +94,21 @@ def test_version_5_static_contracts_and_ceiling(monkeypatch, depth):
         prompt_version=5, policy_context=CONTEXT,
     ) == ("short", 2)
     legacy_l1 = escalation._build_l1_prompt(TEXT, 80, depth, FOCUS, CUSTOM, 4, policy_context=CONTEXT)
-    legacy_l2 = escalation._build_l2_prompt(TEXT, 40, FOCUS, CUSTOM, 4, policy_context=CONTEXT)
+    legacy_l2 = escalation._build_l2_prompt(TEXT, 40, FOCUS, CUSTOM, 4, depth=depth, policy_context=CONTEXT)
     additions = LEAF_LINES + END_LINE if depth == 0 else MERGE_LINE + "".join(LEAF_LINES.splitlines(keepends=True)[-2:])
     assert all(escalation._MERGE_PAIR_RULES not in call.args[0] for call in invoke.call_args_list)
-    assert invoke.call_args_list[0].args == (legacy_l1.replace("End with:", additions + "End with:", 1), 160)
-    assert invoke.call_args_list[1].args == (legacy_l2.replace("End with:", L2_LINE + "End with:", 1), 80)
+    before = escalation._MERGE_DATES if depth else "End with:"
+    assert invoke.call_args_list[0].args == (legacy_l1.replace(before, additions + before, 1), 160)
+    assert invoke.call_args_list[1].args == (legacy_l2.replace(before, L2_LINE + before, 1), 80)
 
 
-@pytest.mark.parametrize(("raw", "expected"), [("5", 5), ("9", 1)])
+@pytest.mark.parametrize(("raw", "expected"), [("5", 5), ("9", 4)])
 def test_config_accepts_5(monkeypatch, raw, expected):
     monkeypatch.setenv("LCM_SUMMARY_PROMPT_VERSION", raw)
     config = LCMConfig.from_env()
     assert config.summary_prompt_version == expected
     assert any(w.startswith("unsupported env LCM_SUMMARY_PROMPT_VERSION=")
-               for w in config.config_source_warnings) is (expected == 1)
+               for w in config.config_source_warnings) is (raw == "9")
 
 
 def _plant_sender(instance, store_id, platform="telegram"):
@@ -125,7 +131,7 @@ def _capture_leaf(tmp_path, monkeypatch, *, prepared, stamps, sender, failure=""
 
     monkeypatch.setattr(escalation, "_invoke_summary_llm", provider)
     instance = _engine(tmp_path, summary_prompt_version=5, summary_input_stamps=stamps,
-                       background_leaf_prep_enabled=prepared, leaf_chunk_tokens=2200, dynamic_leaf_chunk_enabled=False,
+                       background_leaf_prep_enabled=prepared, leaf_chunk_tokens=2200,
                        **({"summary_sender_platforms": "*"} if failure else {}))
     try:
         view = _crossing_view(instance)
@@ -215,7 +221,7 @@ def test_prepared_promotion_revalidates_origin(tmp_path, monkeypatch, initial_se
     case = tmp_path / f"initial-{initial_sender}-late-{late_sender}"
     case.mkdir()
     instance = _engine(case, summary_prompt_version=5, summary_input_stamps=True,
-                       leaf_chunk_tokens=3300, dynamic_leaf_chunk_enabled=False, embeddings_enabled=False)
+                       leaf_chunk_tokens=3300, embeddings_enabled=False)
     try:
         view = _crossing_view(instance)
         view[3]["content"] = "Latest user request. " + view[3]["content"]
@@ -252,11 +258,11 @@ def test_prepared_promotion_revalidates_origin(tmp_path, monkeypatch, initial_se
             assert prep.status()["rejected"]["origin_changed"] == len(chain)
             assert prep.counters["promoted"] == 0
             assert f"#{latest_id} · USER(SENDER RECORDED)]: Latest user request." in provider.call_args_list[0].args[0]
-            assert latest_node.summary == "Foreground turns."
+            assert summary_stamps.without_span(latest_node.summary) == "Foreground turns."
         else:
             assert not any(prep.status()["rejected"].values())
             assert prep.counters["promoted"] > 0
-            assert latest_node.summary == "Prepared turns."
+            assert summary_stamps.without_span(latest_node.summary) == "Prepared turns."
     finally:
         assert prep.wait_idle(10)
         instance.shutdown()
@@ -273,7 +279,7 @@ def test_host_merge_append_uses_all_source_ids_and_senders(tmp_path, monkeypatch
     case.mkdir()
     instance = _engine(case, summary_prompt_version=5, summary_input_stamps=True,
                        background_leaf_prep_enabled=prepared, leaf_chunk_tokens=3300,
-                       dynamic_leaf_chunk_enabled=False, embeddings_enabled=False)
+                       embeddings_enabled=False)
     chain_input = sender_state in {"chain", "late-chain"}
     late_sender = sender_state in {"late", "late-chain"}
     try:
@@ -340,7 +346,7 @@ def test_prepared_promotion_revalidates_stamp_times(tmp_path, monkeypatch, caplo
     provider = Mock(return_value="Prepared turns.")
     monkeypatch.setattr(escalation, "_invoke_summary_llm", provider)
     instance = _engine(tmp_path, summary_prompt_version=4 if stamps_on else 1, summary_input_stamps=stamps_on,
-                       leaf_chunk_tokens=3300, dynamic_leaf_chunk_enabled=False, embeddings_enabled=False)
+                       leaf_chunk_tokens=3300, embeddings_enabled=False)
     try:
         view = _crossing_view(instance)
         instance.ingest(view)
@@ -365,12 +371,12 @@ def test_prepared_promotion_revalidates_stamp_times(tmp_path, monkeypatch, caplo
         if stamps_on:
             assert prep.status()["rejected"].get("stamps_changed", 0) == len(chain)
             assert "LCM prepared leaf promotion rejected: reason=stamps_changed" in caplog.text
-            assert node.summary == "Foreground turns."
+            assert summary_stamps.without_span(node.summary) == "Foreground turns."
             expected_date = "2026-11-24" if late_time == EPOCH else "2026-11-23"
             assert f"[{expected_date} 07:05 · #{first_id} · USER]:" in provider.call_args_list[0].args[0]
         else:
             assert not any(prep.status()["rejected"].values())
-            assert node.summary == "Prepared turns."
+            assert summary_stamps.without_span(node.summary) == "Prepared turns."
             assert not any("SELECT store_id, timestamp, observed_at FROM messages" in query for query in queries)
             assert instance.get_status()["background_leaf_prep"]["rejected"].keys() == {
                 "frontier_moved", "binding_changed", "coverage_digest_mismatch", "route_fingerprint_mismatch",
@@ -544,13 +550,13 @@ def test_failing_date_counter_does_not_block_leaf_publication(tmp_path, monkeypa
 
     monkeypatch.setattr(summary_stamps, "_source_date_keys", unavailable, raising=False)
     monkeypatch.setattr(escalation, "_invoke_summary_llm", lambda *_args, **_kwargs: "Earlier turns on 2026-03-02.")
-    instance = _engine(tmp_path, summary_prompt_version=5, background_leaf_prep_enabled=False)
+    instance = _engine(tmp_path, summary_coverage_line=False, summary_prompt_version=5, background_leaf_prep_enabled=False)
     try:
         view = _crossing_view(instance)[:32]
         instance.ingest(view)
         instance.compress(view, current_tokens=instance.threshold_tokens + 1)
         nodes = instance._dag.get_session_nodes("S")
-        assert nodes and all(node.summary == "Earlier turns on 2026-03-02." for node in nodes)
+        assert nodes and all(summary_stamps.without_span(n.summary) == "Earlier turns on 2026-03-02." for n in nodes)
         assert caplog.messages.count("LCM summary annotation fallback (date counter): ValueError") == 1
         assert all("private diagnostic detail" not in line for line in caplog.messages)
     finally:
@@ -567,14 +573,16 @@ def test_legacy_leaf_and_merge_leave_date_counter_silent(tmp_path, monkeypatch, 
     reply = "Earlier turns on 2026-03-02."
     monkeypatch.setattr(escalation, "_invoke_summary_llm", Mock(return_value=reply))
     instance = _engine(tmp_path, summary_prompt_version=version, summary_input_stamps=True,
-                       background_leaf_prep_enabled=False)
+                       summary_coverage_line=False, background_leaf_prep_enabled=False)
     try:
         view = _crossing_view(instance)[:32]
         instance.ingest(view)
         instance.compress(view, current_tokens=instance.threshold_tokens + 1)
-        assert any(node.depth == 0 and node.summary == reply for node in instance._dag.get_session_nodes("S"))
+        nodes = instance._dag.get_session_nodes("S")
+        assert any(node.depth == 0 and summary_stamps.without_span(node.summary) == reply for node in nodes)
         assert instance._condense_summary_nodes(_seed_merge(instance)) is not None
-        assert any(node.depth == 1 and node.summary == reply for node in instance._dag.get_session_nodes("S"))
+        nodes = instance._dag.get_session_nodes("S")
+        assert any(node.depth == 1 and summary_stamps.without_span(node.summary) == reply for node in nodes)
         audit.assert_not_called()
         assert summary_stamps._summary_dates_seen == summary_stamps._summary_dates_without_source == 0
         assert not any("LCM summary dates:" in line for line in caplog.messages)
@@ -582,7 +590,7 @@ def test_legacy_leaf_and_merge_leave_date_counter_silent(tmp_path, monkeypatch, 
         instance.shutdown()
 
 
-@pytest.mark.parametrize("kind", ["prepared-leaf", "foreground-merge"])
+@pytest.mark.parametrize("kind", ["prepared-leaf", "foreground-merge", "prepared-merge"])
 def test_date_counter_once_on_publication(tmp_path, monkeypatch, caplog, kind):
     prepared = kind == "prepared-leaf"
     prep = leaf_prep._LeafPrep()
@@ -593,7 +601,7 @@ def test_date_counter_once_on_publication(tmp_path, monkeypatch, caplog, kind):
     reply = "Earlier turns on 2026-03-02."
     monkeypatch.setattr(escalation, "_invoke_summary_llm", lambda *_args, **_kwargs: reply)
     instance = _engine(tmp_path, summary_prompt_version=5, summary_coverage_line=True,
-                       background_leaf_prep_enabled=prepared)
+                       background_leaf_prep_enabled=prepared, background_merge_prep_enabled=kind == "prepared-merge")
     try:
         if prepared:
             view = _crossing_view(instance)
@@ -604,9 +612,13 @@ def test_date_counter_once_on_publication(tmp_path, monkeypatch, caplog, kind):
             assert prep.counters["promoted"] > 0
             nodes = instance._dag.get_session_nodes("S")
         else:
-            assert instance._condense_summary_nodes(_seed_merge(instance)) is not None
+            children = _seed_merge(instance)
+            if kind == "prepared-merge":
+                _seed(instance, children, summary=reply + "\n#1-2, ~2026-11-24")
+            assert instance._condense_summary_nodes(children) is not None
+            assert prep.counters["published_merges"] == int(kind == "prepared-merge")
             nodes = [node for node in instance._dag.get_session_nodes("S") if node.depth == 1]
-        assert nodes and all(node.summary.startswith("Covers:") and node.summary.endswith(reply) for node in nodes)
+        assert nodes and all(summary_stamps.without_span(node.summary) == reply for node in nodes)
         assert summary_stamps._summary_dates_seen == summary_stamps._summary_dates_without_source == len(nodes)
         assert [line for line in caplog.messages if "LCM summary dates:" in line] == [
             f"LCM summary dates: depth={node.depth} seen=1 without_source=1" for node in nodes

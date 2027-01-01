@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
-import hermes_lcm.engine as engine_module
+from hermes_lcm import config
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.engine import LCMEngine
 from tests.test_issue_605_foreground_budget import (
@@ -17,10 +17,7 @@ from tests.test_issue_605_foreground_budget import (
 
 clock = _clock_fixture
 
-WARNING = (
-    "LCM_NATIVE_RECOVERY is no longer supported (removed in v0.25.0) and is ignored; "
-    "compaction uses the LCM path"
-)
+WARNING = "LCM_NATIVE_RECOVERY was removed in v0.25.0 and has no effect"
 
 
 def _forbid_native(monkeypatch):
@@ -105,7 +102,7 @@ def test_t2_preflight_flag_is_ignored(tmp_path, monkeypatch, state, replay_chang
 
 def test_t3_warning_once_per_process(tmp_path, monkeypatch, caplog):
     # Reset only the warning guard, emulating a fresh process without reopening stores.
-    monkeypatch.setattr(engine_module, "_NATIVE_RECOVERY_WARNING_LOGGED", False)
+    monkeypatch.setattr(config, "_REMOVED_SETTINGS_WARNED", set())
     for enabled, expected in [(False, 0), (True, 1), (True, 1), (False, 1)]:
         with caplog.at_level(logging.WARNING):
             engine = LCMEngine(config=LCMConfig(database_path=str(tmp_path / "warning.db"),

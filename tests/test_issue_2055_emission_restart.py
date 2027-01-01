@@ -401,7 +401,7 @@ def _forced_output(engine, variant, compressed):
     if variant == "objective-first":
         return [{"role": "user", "content": OBJECTIVE + "\ncurrent ask\n\n" + summary["content"]}]
     if variant in {"recall", "structured-list", "structured-dict"}:
-        recall = engine._wrap_relevant_memories(RECALL_HEADER, ["- earlier fact"])
+        recall = RECALL
         content = ([{"type": "text", "text": "structured host text"}] if variant == "structured-list"
                    else {"type": "text", "text": "structured host text"})
         target = {"role": "user", "content": "recall host text" if variant == "recall" else content}

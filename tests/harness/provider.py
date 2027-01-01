@@ -1,6 +1,9 @@
 """Offline token counting and provider-only summary scripting."""
 
 from functools import lru_cache
+import importlib
+import sys
+from types import ModuleType
 from typing import NamedTuple
 
 import hermes_lcm.escalation as escalation
@@ -22,6 +25,16 @@ def pin_char_counter(monkeypatch):
     monkeypatch.setattr(tokens, "_count_tokens_cached",
                         lru_cache(maxsize=2048)(tokens._count_tokens_cached.__wrapped__))
     monkeypatch.setattr(survival_fit, "_host_estimate", lambda messages: None)
+
+
+def stand_in_image_price(monkeypatch, price):
+    """Let ``price`` answer for the host's price of a picture, wherever this Hermes keeps it (tokens.py _host_image_price)."""
+    try:
+        home = importlib.import_module("agent.compaction.context_accounting")  # from Hermes v1.1.2 on
+    except ImportError:
+        home = ModuleType("agent.image_token_cost")
+        monkeypatch.setitem(sys.modules, home.__name__, home)
+    monkeypatch.setattr(home, "current_image_token_cost", price, raising=False)
 
 
 class SummaryCall(NamedTuple):

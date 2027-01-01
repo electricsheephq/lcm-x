@@ -13,12 +13,11 @@ from types import SimpleNamespace
 import pytest
 
 from hermes_lcm import db_bootstrap as bootstrap
-from hermes_lcm.entity_store import EntityStore
 from hermes_lcm.sqlite_session import TransactionOwner
 from hermes_lcm.sqlite_util import _sqlite_savepoint
 from tests.test_connection_recipes import construct
 
-CORE = ("store", "dag", "lifecycle", "rollup", "vector", "query_view")
+CORE = ("store", "dag", "lifecycle", "rollup", "vector")
 CONNECT = sqlite3.connect
 
 
@@ -70,7 +69,7 @@ def checkpoints(tmp_path, monkeypatch):
 def test_fixed_sqlite_keeps_its_own_checkpoints(tmp_path, monkeypatch):
     monkeypatch.setattr(bootstrap, "sqlite_wal_reset_affected", lambda: False)
     with closing(writer(tmp_path / "lcm.db")) as conn:
-        assert type(conn) is sqlite3.Connection
+        assert type(conn) is bootstrap.StoreConnection
         assert conn.execute("PRAGMA wal_autocheckpoint").fetchone()[0] == 500
         events = []
         conn.set_trace_callback(events.append)
@@ -78,12 +77,12 @@ def test_fixed_sqlite_keeps_its_own_checkpoints(tmp_path, monkeypatch):
         assert events == ["PRAGMA wal_checkpoint(PASSIVE)"]
 
 
-@pytest.mark.parametrize("kind", [*CORE, "assertion", "trajectory", "entity"])
+@pytest.mark.parametrize("kind", [*CORE, "trajectory"])
 def test_every_store_writes_and_closes_under_the_rule(tmp_path, affected, checkpoints, kind):
     path = tmp_path / "lcm.db"
     for base in ("store", "dag"):
         construct(base, path).close()
-    store = EntityStore(path, profile_key="profile") if kind == "entity" else construct(kind, path)
+    store = construct(kind, path)
     conn = store.connection
     assert isinstance(conn, bootstrap.HeldCheckpointConnection)
     assert conn.execute("PRAGMA wal_autocheckpoint").fetchone()[0] == 0
@@ -345,7 +344,7 @@ if mode == "writer":
     store.close()
 else:
     for n in range(120):
-        store = construct(("store", "dag", "lifecycle", "rollup", "vector", "query_view")[n % 6], path)
+        store = construct(("store", "dag", "lifecycle", "rollup", "vector")[n % 5], path)
         store.connection.execute("INSERT INTO committed_rows VALUES (?,?)", (mode, n))
         store.connection.commit()
         store.close()

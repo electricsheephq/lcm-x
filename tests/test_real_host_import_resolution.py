@@ -6,10 +6,14 @@ imports the host. An import that fails inside a ``try`` goes unnoticed at run ti
 """
 
 import ast
+import importlib
 import os
 from pathlib import Path
+import sys
 
 import pytest
+
+from tests.real_host import retired_rotation
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 # Not the plugin's importable code: test, bench and tooling trees, and the evidence scripts under docs.
@@ -23,6 +27,12 @@ ALTERNATIVES = (
     # engine.py _host_summary_carrier_split: v1.0.0 moved the turn rules to session_rules.turns.
     (("session_rules.turns", "split_user_originated_turn"),
      ("agent.context_compressor", "split_user_originated_turn")),
+    # compaction.py _host_has_post_tool_reanchor and tokens.py _host_image_price: v1.1.2 moved both functions and left
+    # modules that forward to them (NousResearch/hermes-agent scripts/move/generate_shims.py).
+    (("agent.compaction.turn.preflight_flow", "compress_after_tool_results"),
+     ("agent.turn_preflight", "compress_after_tool_results")),
+    (("agent.compaction.context_accounting", "current_image_token_cost"),
+     ("agent.image_token_cost", "current_image_token_cost")),
 )
 # Imports a supported host lacks by design, each made in a guard that falls back. An entry is exempt on every
 # host, so a later move of that name is not caught. Empty since the Hermes 1.0.3 floor (#3586): every pinned host
@@ -127,6 +137,47 @@ def test_every_hermes_import_resolves_on_the_host():
     assert not problems, "Hermes imports that do not resolve on this host:\n" + "\n".join(problems)
 
 
+def _moved(monkeypatch, name):
+    """The module that holds ``name`` in the host under test, with the other home of it taken away."""
+    src = Path(os.environ["LCM_REAL_HERMES_SRC"]).resolve()
+    group = next(group for group in ALTERNATIVES if group[0][1] == name)
+    home = next(module for module, name in group if resolve(src, module, name) is None)
+    try:
+        found = importlib.import_module(home)
+    except ImportError as exc:
+        pytest.skip(f"this Python lacks a library that {home} needs: {exc}")
+    assert Path(found.__file__).resolve() == _module_file(src, home)
+    for other, _ in group:
+        if other != home:
+            monkeypatch.setitem(sys.modules, other, None)
+    return found
+
+
+@pytest.mark.skipif(not os.environ.get("LCM_REAL_HERMES_SRC"), reason="LCM_REAL_HERMES_SRC is not set")
+def test_the_picture_price_comes_from_the_home_this_host_has(monkeypatch):
+    from hermes_lcm import tokens
+
+    home = _moved(monkeypatch, "current_image_token_cost")
+    assert tokens.image_token_cost() == home.current_image_token_cost()
+    monkeypatch.setattr(home, "current_image_token_cost", lambda: 4321)
+    assert tokens.image_token_cost() == 4321
+
+
+@pytest.mark.skipif(not os.environ.get("LCM_REAL_HERMES_SRC"), reason="LCM_REAL_HERMES_SRC is not set")
+def test_the_post_tool_reanchor_is_read_from_the_home_this_host_has(monkeypatch):
+    from hermes_lcm.compaction import _host_has_post_tool_reanchor
+
+    home = _moved(monkeypatch, "compress_after_tool_results")
+    try:
+        _host_has_post_tool_reanchor.cache_clear()
+        assert _host_has_post_tool_reanchor() is True  # every pinned host has it
+        monkeypatch.setattr(home, "compress_after_tool_results", lambda messages: None)
+        _host_has_post_tool_reanchor.cache_clear()
+        assert _host_has_post_tool_reanchor() is False
+    finally:
+        _host_has_post_tool_reanchor.cache_clear()
+
+
 def test_every_table_entry_is_an_import_lcm_x_makes():
     imported = {(module, name) for _, module, name in collect_host_imports(REPO_ROOT, HERMES_ROOTS)}
     stale = {key for group in ALTERNATIVES for key in group} | set(OPTIONAL)
@@ -177,6 +228,24 @@ def test_unresolved_applies_groups_and_optional_entries(fake_host):
     missing = [("tokens.py:9", "agent.old", "gone")]
     assert unresolved(fake_host, missing, (), {}) == ["tokens.py:9: host module agent.old does not define gone"]
     assert unresolved(fake_host, missing, (), {("agent.old", "gone"): "older hosts"}) == []
+
+
+def test_only_a_host_without_the_setting_has_retired_rotation(tmp_path):
+    """The rotation cases run unless the host's own default settings say that the mode is gone."""
+    settings = tmp_path / "hermes_cli/config_defaults.py"
+    settings.parent.mkdir()
+    for text, retired in (
+        (None, False),  # no such file: an unknown layout
+        ("DEFAULT_CONFIG: dict = {'compression': {'enabled': True, 'in_place': True}}\n", False),
+        ("DEFAULT_CONFIG: dict = {'compression': {'enabled': True}}\n", True),
+        ("DEFAULT_CONFIG: dict = {'agent': {}}\n", False),
+        ("DEFAULT_CONFIG = load()\n", False),
+    ):
+        if text is not None:
+            settings.write_text(text)
+        retired_rotation.cache_clear()
+        assert retired_rotation(str(tmp_path)) is retired, text
+    retired_rotation.cache_clear()
 
 
 def test_collect_reads_production_code_only(tmp_path):

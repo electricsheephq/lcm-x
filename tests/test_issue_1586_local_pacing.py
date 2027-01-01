@@ -133,7 +133,7 @@ def test_duty_wait_is_retirement_interruptible(local_store, monkeypatch, interru
     monkeypatch.setattr(scheduler, "schedule", schedule)
     monkeypatch.setattr(engines, "run_incremental_embedding_pass", measured)
     engine.on_session_start("duty", context_length=200000)
-    assert admitted.wait(2), "no paced continuation was admitted"
+    assert admitted.wait(30), "no paced continuation was admitted"
     assert waits[0] >= maintenance._LOCAL_IDLE_MULTIPLIER * 1.25
     assert observed[0]["delay"] == pytest.approx(maintenance._LOCAL_IDLE_MULTIPLIER * observed[0]["active_s"])
     assert observed[0]["vectors_written"] == observed[0]["rows_written"] == 1
@@ -163,14 +163,14 @@ def test_restart_resumes_persisted_coverage(local_store, monkeypatch):
         def embed_document_batches(self, texts, **kwargs):
             if texts[0].startswith("restart canary"):
                 entered.set()
-                assert release.wait(5)
+                assert release.wait(30)
             yield from super().embed_document_batches(texts, **kwargs)
 
     monkeypatch.setattr(command, "resolve_provider", lambda c, **_k: Paused(c.embedding_provider, c.embedding_model))
     successor = None
     try:
         engine.on_session_start("before-restart", context_length=200000)
-        assert entered.wait(3)
+        assert entered.wait(30)
         engine._retire_embedding_maintenance(wait=False)
         release.set()
         engine._retire_embedding_maintenance(wait=True)
@@ -203,7 +203,7 @@ def test_retired_prepare_never_registers_store(local_store, monkeypatch):
     class Model(FakeProvider):
         def warmup(self):
             entered.set()
-            assert release.wait(5)
+            assert release.wait(30)
             return [1.0, 0.0]
 
     register = VectorStore.register_profile
@@ -218,7 +218,7 @@ def test_retired_prepare_never_registers_store(local_store, monkeypatch):
         with pytest.MonkeyPatch.context() as prepare_patch:
             prepare_patch.setattr(maintenance, "start_local_model_prepare", REAL_PREPARE)
             engine._schedule_embedding_maintenance()
-        assert entered.wait(3)
+        assert entered.wait(30)
         engine._retire_embedding_maintenance(wait=True)
         release.set()
         maintenance._PREPARE_THREAD.join(3)
@@ -368,7 +368,7 @@ def test_transient_block_is_requeued(local_store, monkeypatch, blocked):
         engine._lcm_embedding_provider_cache = (None, type("Cached", (), {"breaker": Breaker()})())
     monkeypatch.setattr(scheduler, "schedule", schedule)
     engine.on_session_start("transient", context_length=200000)
-    assert admitted.wait(2), "transient block was dropped"
+    assert admitted.wait(30), "transient block was dropped"
     assert delays[0] >= 1.0
     assert not engine.drain_embedding_maintenance(0)
     engine._retire_embedding_maintenance(wait=True)

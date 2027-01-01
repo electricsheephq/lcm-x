@@ -9,8 +9,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from hermes_lcm import command, evidence_compiler, evidence_pack, recall_session, tokens, tools, vector_store
-from hermes_lcm.__init__ import _make_wrapped_handler, _preanswer_recall
+from hermes_lcm import command, evidence_compiler, evidence_pack, tools, vector_store
+from hermes_lcm.__init__ import _make_wrapped_handler
 from hermes_lcm.engine import LCMEngine
 from hermes_lcm.vector_store import KNNResult, VectorStore
 from tests.harness import engine_context
@@ -129,16 +129,12 @@ def test_complete_recall_logs_timing_without_changing_answer(timed_recall, caplo
     _assert_timing({key.removesuffix("_ms"): int(value) for key, value in fields.items()}, stages)
 
 
-@pytest.mark.parametrize("preanswer", [False, True], ids=["direct", "preanswer-dispatch"])
-def test_internal_recall_keeps_cut_timing_without_info_log(timed_recall, monkeypatch, caplog, preanswer):
+def test_internal_recall_keeps_cut_timing_without_info_log(timed_recall, monkeypatch, caplog):
     engine, clock = timed_recall
     _cap_fts(monkeypatch, clock)
     args = {"query": QUERY}
     with caplog.at_level(logging.INFO, logger=tools.__name__):
-        if preanswer:
-            raw = _preanswer_recall(engine, args)
-        else:
-            raw = tools.lcm_recall(args, engine=engine)
+        raw = tools.lcm_recall(args, engine=engine)
     result = json.loads(raw)
     _assert_timing(result["provenance"]["elapsed_ms"])
     assert not _timing_records(caplog)
@@ -326,29 +322,6 @@ def test_vector_hydration_interruption_does_not_count_as_scan_cut(timed_recall, 
     assert result["provenance"]["coverage"]["summary"] == "none"
     assert "timeout" not in result
     assert "elapsed_ms" not in result["provenance"]
-
-
-@pytest.mark.parametrize("cut", ["fts", "session"])
-def test_cut_session_timing_is_in_final_size(timed_recall, monkeypatch, cut):
-    engine, clock = timed_recall
-    engine._config.recall_delivery_unit = "session"
-    monkeypatch.setattr(tokens, "_get_encoder", lambda: None)
-    if cut == "fts":
-        _cap_fts(monkeypatch, clock)
-    else:
-        deliver = recall_session.deliver_session
-
-        def expire(*args, deadline, **kwargs):
-            clock[0] = deadline
-            return deliver(*args, deadline=deadline, **kwargs)
-
-        monkeypatch.setattr(recall_session, "deliver_session", expire)
-    raw = tools.lcm_recall({"query": QUERY}, engine=engine)
-    provenance = json.loads(raw)["provenance"]
-    _assert_timing(provenance["elapsed_ms"])
-    delivery = provenance["delivery"]
-    assert delivery["response_chars"] == len(raw) <= recall_session.CHAR_BUDGET
-    assert delivery["response_tokens"] == tokens._fallback_token_estimate(raw) <= recall_session.TOKEN_BUDGET
 
 
 @pytest.fixture

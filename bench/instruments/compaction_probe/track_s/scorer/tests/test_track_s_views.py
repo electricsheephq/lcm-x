@@ -49,7 +49,7 @@ def test_product_guidance_names_only_offered_active_tools(tmp_path, monkeypatch,
     engine = runner.schema_engine(product)
     schemas = [schema for schema in engine.get_tool_schemas() if schema["name"] in reader.PUBLIC_TOOLS]
     offered = {schema["name"] for schema in schemas}
-    active = {spec.name for spec in TOOL_REGISTRY if not spec.dormant_unless}
+    active = {spec.name for spec in TOOL_REGISTRY}
     descriptions = [product.guidance.get_recall_policy()]
     pending = list(schemas)
     while pending:

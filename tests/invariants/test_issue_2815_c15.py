@@ -47,7 +47,7 @@ def _mode(monkeypatch, mode):
 
 def _engine(path):
     path.mkdir()
-    engine = _seed(path, leaf_chunk_tokens=50_000, dynamic_leaf_chunk_enabled=False, survival_fit=False,
+    engine = _seed(path, leaf_chunk_tokens=50_000, survival_fit=False,
                    embeddings_enabled=False, temporal_rollups_enabled=False)
     engine.threshold_tokens = 8_000  # Keep turn-paced holds out of the three-pass comparison.
     return engine

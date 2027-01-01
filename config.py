@@ -1,19 +1,21 @@
 """LCM configuration with defaults and env var overrides."""
 import contextvars
+import ipaddress
 import json
 import logging
 import math
 import os
 import re
+import sys
 import shlex
 from collections import ChainMap
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from decimal import Decimal
 from functools import lru_cache
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 try:
@@ -210,39 +212,6 @@ def _parse_int_env(key: str, default: int, *, warnings: list[str] | None = None)
         return default
 
 
-def _recall_snippet_window_hits(
-    value: Any, *, warnings: list[str] | None = None, allow_string: bool = True,
-    source: str = "recall_snippet_window_hits", name: str = "recall_snippet_window_hits",
-    max_count: int = 25,
-) -> int:
-    """Validate the opt-in window count; match tools._LCM_RECALL_LIMIT_CAP."""
-    try:
-        if isinstance(value, bool) or not isinstance(value, (int, str) if allow_string else int):
-            raise ValueError
-        count = int(value)
-        if count < 0:
-            raise ValueError
-    except (TypeError, ValueError):
-        if warnings is not None:
-            warnings.append(f"invalid {source}={value!r} ignored; using {name}=0")
-        return 0
-    # Mirrors tools._LCM_RECALL_LIMIT_CAP (25).
-    return min(count, max_count)
-
-
-def _recall_extra_entries(value: Any, **kwargs) -> int:
-    return _recall_snippet_window_hits(value, **{
-        "source": "recall_extra_entries", "name": "recall_extra_entries", **kwargs,
-    })
-
-
-def _recall_later_statements(value: Any, **kwargs) -> int:
-    return _recall_snippet_window_hits(value, **{
-        "source": "recall_later_statements", "name": "recall_later_statements",
-        "max_count": 5, **kwargs,
-    })
-
-
 def _recall_recency_floor(
     value: Any, *, warnings: list[str], allow_string: bool, source: str,
 ) -> float:
@@ -306,7 +275,8 @@ _host_message_uid_mode_warned = False
 def host_message_uid_mode() -> str:
     """``LCM_HOST_MESSAGE_UID``: ``off`` disables UID capture and new bindings, and stops these binding reads:
     store-complete copy exclusion (#1124), the tail-rewind veto for a bound stored row, tool-segment replay
-    binding, the survival-fit carrier split and the alias-conflict count. It does not stop the NULL-stamp audit
+    binding, the survival-fit carrier split, matching saved media joined to a summary after an emergency cut,
+    telling a reused call id apart after ``/undo`` (#3965) and the alias-conflict count. It does not stop the NULL-stamp audit
     proof (#1403, ``identity_anchor``): bindings left from an earlier ``shadow`` run can still prove an
     occurrence there after a switch to ``off``. ``shadow`` (default) writes bindings and never skips a row on a
     UID alone, but its bindings are read as evidence by all of the above. In every mode, an incoming
@@ -884,15 +854,166 @@ def _hermes_context_timeout_seconds_with_source(*, env: Mapping[str, str] | None
     return (0.0 if math.isinf(seconds) else seconds), source
 
 
+def _compression_slots(cfg: dict) -> int | None:
+    try:
+        value = cfg["auxiliary"]["compression"]["max_concurrency"]
+        return None if isinstance(value, bool) else int(value)
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None
+
+
 def hermes_auxiliary_compression_max_concurrency(hermes_home: str = "") -> int | None:
     """#787: the profile's auxiliary.compression.max_concurrency; None when unset or not a number."""
     path = Path(hermes_home) / "config.yaml" if hermes_home else None
     try:
-        compression = (_load_hermes_config_yaml(path).get("auxiliary") or {}).get("compression") or {}
-        value = compression.get("max_concurrency") if isinstance(compression, dict) else None
-        return None if value is None or isinstance(value, bool) else int(value)
+        return _compression_slots(_load_hermes_config_yaml(path))
     except Exception:
         return None
+
+
+_UNKNOWN_ROUTE = "a summary or fallback address is unknown"
+_LOCAL_ROUTE = "a summary or fallback model runs on this computer or its network"
+
+
+def _address_hold(address: str) -> str:
+    """Classify the spelling alone. Even a DNS lookup could make profile loading wait."""
+    address = address.strip().lower()
+    if address.startswith(("/", "unix:", "http+unix:", "https+unix:")):
+        return _LOCAL_ROUTE
+    try:
+        url = urlsplit(address if "://" in address else "//" + address)
+        host = (url.hostname or "").rstrip(".")
+        if not host or url.scheme not in ("", "http", "https") or "$" in host or any(c.isspace() for c in host):
+            return _UNKNOWN_ROUTE
+        _ = url.port
+    except ValueError:
+        return _UNKNOWN_ROUTE
+    # Hermes may already know this endpoint. Standalone config readers must not start the host.
+    metadata = sys.modules.get("agent.model_metadata")
+    local = vars(metadata).get("is_local_endpoint") if metadata is not None else None
+    if callable(local) and local(address):
+        return _LOCAL_ROUTE
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        if all(re.fullmatch(r"0x[0-9a-f]+|[0-9]+", part) for part in host.split(".")):
+            return _LOCAL_ROUTE  # Numeric aliases such as 127.1 can reach loopback without DNS.
+        private = (".local", ".localhost", ".internal", ".lan", ".home.arpa", ".ts.net")
+        return _LOCAL_ROUTE if "." not in host or host.endswith(private) else ""
+    ip = getattr(ip, "ipv4_mapped", None) or ip
+    return "" if ip.is_global and not ip.is_multicast else _LOCAL_ROUTE
+
+
+def _preparation_hold(cfg: dict, model: str, fallbacks: list[str], env: Mapping[str, str], *,
+                      live=None, during_turn=False) -> str:
+    """Mirror Hermes 1.0.8/1.1.0's compression routes without opening clients or resolving credentials."""
+    if _compression_slots(cfg) == 1:
+        return "Hermes allows only one compression request at a time"
+    try:
+        from .model_routing import _PROVIDER_PREFIXES, parse_lcm_model_override
+    except ImportError:  # standalone config readers have no host
+        return _UNKNOWN_ROUTE
+
+    def block(value):
+        return value if isinstance(value, dict) else {}
+
+    aux = block(block(cfg.get("auxiliary")).get("compression"))
+    main = block(cfg.get("model"))
+    # Hermes binds overrides to this context. Never start the host or construct a client to read them.
+    auxiliary = sys.modules.get("agent.auxiliary_client")
+    runtime = vars(auxiliary).get("_runtime_main_value") if auxiliary is not None else None
+    if live is not None:
+        main = live
+    elif callable(runtime):
+        provider, address = runtime("provider"), runtime("base_url")
+        if any(value is not None and not isinstance(value, str) for value in (provider, address)):
+            main = {}
+        elif provider or address:
+            main = {"provider": provider or main.get("provider"), "base_url": address}
+    hosted = {"openai", "openai-api", "openrouter", "anthropic", "nous", "gemini", "google", "deepseek", "cerebras",
+              "xai", "groq", "mistral", "zai", "minimax", "kimi-coding"}
+    named = {}
+    providers = block(cfg.get("providers"))
+    legacy = cfg.get("custom_providers")
+    entries = list(providers.items())
+    if isinstance(legacy, list):
+        entries.extend(("", row) for row in legacy if isinstance(row, dict))
+    for key, row in entries:
+        row = block(row)
+        address = row.get("api") or row.get("url") or row.get("base_url")
+        if address and row.get("enabled") is not False:
+            for name in (key, row.get("name")):
+                if name:
+                    alias = str(name).strip().lower().removeprefix("custom:")
+                    named.setdefault(alias, address)
+                    named.setdefault(alias.replace(" ", "-"), address)
+
+    def check(route, override=None):
+        provider = str(route.get("provider") or "").strip().lower().removeprefix("custom:")
+        address = route.get("base_url") if not override or provider in ("", override) else None
+        provider = override or provider
+        if provider in ("", "auto") and route is aux:
+            # With no provider Hermes can inherit main even with a task URL (it depends on credentials).
+            return (_address_hold(str(address)) if address else "") or check(main)
+        if provider == "openai-codex":
+            address = address or env.get("HERMES_CODEX_BASE_URL")
+        address = address or named.get(provider)
+        if not address and provider == "custom":
+            address = main.get("base_url") or env.get("OPENAI_BASE_URL")
+        if address:
+            return _address_hold(str(address))
+        if provider in ("ollama", "vllm", "llamacpp", "llama.cpp", "llama-cpp"):
+            return _LOCAL_ROUTE
+        # Hermes can redirect a hosted provider to a local server without changing the profile.
+        if provider == "openai-codex":  # Its override was checked before named routes.
+            return ""
+        if provider in hosted:
+            prefix = {"openai-api": "OPENAI", "kimi-coding": "KIMI",
+                      "zai": "GLM", "nous": "NOUS_INFERENCE"}.get(provider, provider.upper())
+            redirect = env.get(prefix + "_BASE_URL")
+            if redirect is not None and not isinstance(redirect, str):
+                return _UNKNOWN_ROUTE
+            return _address_hold(redirect) if redirect and redirect.strip() else ""
+        return _UNKNOWN_ROUTE
+
+    # As the summary call does it: a name that Hermes' registry knows stays part of the model's name
+    # ("anthropic/model"), any other goes to the entry of that name. Never start the host to ask it.
+    registry = vars(sys.modules.get("hermes_cli.auth") or object).get("PROVIDER_REGISTRY")
+
+    def resolves(provider):
+        return provider in _PROVIDER_PREFIXES or provider in named and provider not in (registry or ())
+
+    # Hermes can try the main agent after even an explicitly hosted compression chain refuses.
+    if during_turn and (reason := check(main)):
+        return reason
+    inherits_main = False
+    for value in (model, *fallbacks):
+        route = parse_lcm_model_override(value, provider_resolver=resolves)
+        if reason := check(aux, route.provider):
+            return reason
+        if registry is None and route.provider in hosted - _PROVIDER_PREFIXES and (reason := check(aux)):
+            return reason  # without the registry this name can mean either: both must be hosted
+        if not route.provider and str(aux.get("provider") or "").strip().lower() in ("", "auto"):
+            inherits_main = True
+    chains = [aux.get("fallback_chain")]
+    if inherits_main:
+        chains.append(cfg.get("fallback_providers") or [cfg.get("fallback_model")])
+    for chain in chains:
+        for entry in chain if isinstance(chain, list) else ():
+            if entry and (reason := check(block(entry))):
+                return reason
+    return ""
+
+
+def hermes_auxiliary_compression_route(hermes_home: str = "") -> tuple[str, ...]:
+    """What the profile's auxiliary.compression says about the model for summaries, "" for what it leaves out."""
+    path = Path(hermes_home) / "config.yaml" if hermes_home else None
+    names = ("provider", "model", "base_url", "reasoning_effort", "extra_body")
+    try:
+        compression = (_load_hermes_config_yaml(path).get("auxiliary") or {}).get("compression") or {}
+        return tuple(str(compression.get(name) or "") for name in names)
+    except Exception:
+        return ("",) * len(names)
 
 
 def _lcm_config_string_with_source(
@@ -987,7 +1108,7 @@ def _warn_env_range(name: str, value: Any, warnings: list[str]) -> None:
     elif name == "leaf_chunk_tokens":
         effect += f"; treated as {minimum} for leaf sizing"
     elif name == "summary_timeout_ms":
-        effect += "; summary calls receive a timeout of <=0 s; only pre-compaction extraction is floored at 0.001 s"
+        effect += "; summary calls receive a timeout of <=0 s"
     elif name == "retention_archive_days":
         effect += "; retention archive eligibility gets no age floor below 1 day"
     warnings.append(f"out-of-range env {key}={repr(raw)[:40]} (must be {bounds}); {effect}")
@@ -998,21 +1119,6 @@ def survival_reserve_fraction(config: Any) -> float:
     return min(0.9, max(0.0, float(getattr(config, "survival_reserve", 0.15) or 0.0)))
 
 
-def _parse_turn_start_defer_ceiling(raw: Any, config: "LCMConfig", source: str, warnings: list[str]) -> float:
-    try:
-        value = None if isinstance(raw, bool) else float(raw)
-    except (TypeError, ValueError, OverflowError):
-        value = None
-    if value is not None and (value == 0 or (
-        0 < value < 1
-        and Decimal(str(value)) < 1 - Decimal(str(survival_reserve_fraction(config)))
-    )):
-        return value
-    warnings.append(f"invalid {source}={raw!r} ignored; using 0 (expected 0 or a finite ratio "
-                    "greater than 0 and below 1 - survival reserve)")
-    return 0.0
-
-
 # Accepted spellings, in configuration-reference and diagnostic display order.
 EMBEDDING_PROVIDER_SPELLINGS: dict[str, tuple[str, ...]] = {
     "voyage": ("voyage", "voyageai"),
@@ -1020,7 +1126,6 @@ EMBEDDING_PROVIDER_SPELLINGS: dict[str, tuple[str, ...]] = {
     "fastembed": ("fastembed", "fast-embed"),
     "openai-compatible": ("openai-compatible", "openai", "siliconflow"),
 }
-PREANSWER_EVIDENCE_MODES = ("off", "legacy_selective", "requirements_v1")
 EMBEDDING_STORAGE_DTYPES = ("float32", "int8")
 
 
@@ -1098,15 +1203,9 @@ def companion_command() -> str:
 
 
 _ENV_CHOICES = {
-    "recall_delivery_unit": (("hits", "session"), str.lower, "ignored; using 'hits'"),
-    "recall_delivery_order": (("score", "time"), str.lower, "ignored; using 'score'"),
-    "recall_hide_copies": (("off", "all"), str.lower, "ignored; using 'off'"),
     "embedding_provider": (
         tuple(spelling for spellings in EMBEDDING_PROVIDER_SPELLINGS.values() for spelling in spellings),
         str.lower, "provider resolution raises ProviderUnavailable when requested",
-    ),
-    "preanswer_evidence_mode": (
-        PREANSWER_EVIDENCE_MODES, str.casefold, "ignored; using 'off'",
     ),
     "embedding_storage_dtype": (EMBEDDING_STORAGE_DTYPES, str.lower, "ignored; using 'float32'"),
     "survival_fit_notice": (("chat", "log"), str.lower, "ignored; using 'chat'"),
@@ -1114,7 +1213,6 @@ _ENV_CHOICES = {
 
 # Deprecation/removal versions shared by the loader and generated reference.
 ENV_FIELD_DEPRECATIONS: dict[str, tuple[str, str]] = {
-    "deferred_maintenance_enabled": ("v0.30.0", "v0.36.0"),
 }
 
 
@@ -1130,11 +1228,13 @@ def _warn_env_choice(name: str, raw: str, warnings: list[str]) -> None:
 @dataclass(frozen=True)
 class _EnvFieldSpec:
     """One scalar ``LCM_*`` environment override: which config field it sets,
-    its environment variable, and the Python type used to parse it."""
+    its environment variable, and the Python type used to parse it. ``removed``
+    names the release that took the setting out: still parsed, and ignored."""
 
     name: str
     env_key: str
     py_type: type
+    removed: str = ""
 
 
 # Single source of truth for the scalar LCM_* env overrides. ``from_env`` applies
@@ -1157,13 +1257,13 @@ ENV_FIELD_SPECS: tuple[_EnvFieldSpec, ...] = (
     _EnvFieldSpec("context_threshold", "LCM_CONTEXT_THRESHOLD", float),
     _EnvFieldSpec("incremental_max_depth", "LCM_INCREMENTAL_MAX_DEPTH", int),
     _EnvFieldSpec("condensation_fanin", "LCM_CONDENSATION_FANIN", int),
-    _EnvFieldSpec("dynamic_leaf_chunk_enabled", "LCM_DYNAMIC_LEAF_CHUNK_ENABLED", bool),
+    _EnvFieldSpec("dynamic_leaf_chunk_enabled", "LCM_DYNAMIC_LEAF_CHUNK_ENABLED", bool, removed="v0.36.0"),
     _EnvFieldSpec("dynamic_leaf_chunk_max", "LCM_DYNAMIC_LEAF_CHUNK_MAX", int),
-    _EnvFieldSpec("cache_friendly_condensation_enabled", "LCM_CACHE_FRIENDLY_CONDENSATION_ENABLED", bool),
-    _EnvFieldSpec("cache_friendly_min_debt_groups", "LCM_CACHE_FRIENDLY_MIN_DEBT_GROUPS", int),
-    _EnvFieldSpec("deferred_maintenance_enabled", "LCM_DEFERRED_MAINTENANCE_ENABLED", bool),
-    _EnvFieldSpec("deferred_maintenance_max_passes", "LCM_DEFERRED_MAINTENANCE_MAX_PASSES", int),
-    _EnvFieldSpec("critical_budget_pressure_ratio", "LCM_CRITICAL_BUDGET_PRESSURE_RATIO", float),
+    _EnvFieldSpec("cache_friendly_condensation_enabled", "LCM_CACHE_FRIENDLY_CONDENSATION_ENABLED", bool, removed="v0.30.0"),
+    _EnvFieldSpec("cache_friendly_min_debt_groups", "LCM_CACHE_FRIENDLY_MIN_DEBT_GROUPS", int, removed="v0.30.0"),
+    _EnvFieldSpec("deferred_maintenance_enabled", "LCM_DEFERRED_MAINTENANCE_ENABLED", bool, removed="v0.36.0"),
+    _EnvFieldSpec("deferred_maintenance_max_passes", "LCM_DEFERRED_MAINTENANCE_MAX_PASSES", int, removed="v0.36.0"),
+    _EnvFieldSpec("critical_budget_pressure_ratio", "LCM_CRITICAL_BUDGET_PRESSURE_RATIO", float, removed="v0.36.0"),
     _EnvFieldSpec("threshold_full_sweep_enabled", "LCM_THRESHOLD_FULL_SWEEP_ENABLED", bool),
     _EnvFieldSpec("summary_prefix_target_tokens", "LCM_SUMMARY_PREFIX_TARGET_TOKENS", int),
     _EnvFieldSpec("foreground_soft_seconds", "LCM_FOREGROUND_SOFT_SECONDS", float),
@@ -1175,33 +1275,35 @@ ENV_FIELD_SPECS: tuple[_EnvFieldSpec, ...] = (
     _EnvFieldSpec("custom_instructions", "LCM_CUSTOM_INSTRUCTIONS", str),
     _EnvFieldSpec("summary_prompt_version", "LCM_SUMMARY_PROMPT_VERSION", int),
     _EnvFieldSpec("summary_input_stamps", "LCM_SUMMARY_INPUT_STAMPS", bool),
-    _EnvFieldSpec("summary_coverage_line", "LCM_SUMMARY_COVERAGE_LINE", bool),
-    _EnvFieldSpec("summary_coverage_line_legacy", "LCM_SUMMARY_COVERAGE_LINE_LEGACY", bool),
-    _EnvFieldSpec("summary_citation_dates", "LCM_SUMMARY_CITATION_DATES", bool),
+    _EnvFieldSpec("summary_coverage_line", "LCM_SUMMARY_COVERAGE_LINE", bool, removed="v0.36.0"),
+    _EnvFieldSpec("summary_coverage_line_legacy", "LCM_SUMMARY_COVERAGE_LINE_LEGACY", bool, removed="v0.36.0"),
+    _EnvFieldSpec("summary_citation_dates", "LCM_SUMMARY_CITATION_DATES", bool, removed="v0.36.0"),
     _EnvFieldSpec("summary_time_zone", "LCM_SUMMARY_TIME_ZONE", str),
     _EnvFieldSpec("summary_sender_platforms", "LCM_SUMMARY_SENDER_PLATFORMS", str),
-    _EnvFieldSpec("extraction_enabled", "LCM_EXTRACTION_ENABLED", bool),
-    _EnvFieldSpec("extraction_model", "LCM_EXTRACTION_MODEL", str),
-    _EnvFieldSpec("extraction_output_path", "LCM_EXTRACTION_OUTPUT_PATH", str),
-    _EnvFieldSpec("entities_enabled", "LCM_ENTITIES_ENABLED", bool),
-    _EnvFieldSpec("assertions_enabled", "LCM_ASSERTIONS_ENABLED", bool),
-    _EnvFieldSpec("query_views_enabled", "LCM_QUERY_VIEWS_ENABLED", bool),
+    _EnvFieldSpec("extraction_enabled", "LCM_EXTRACTION_ENABLED", bool, removed="v0.36.0"),
+    _EnvFieldSpec("extraction_model", "LCM_EXTRACTION_MODEL", str, removed="v0.36.0"),
+    _EnvFieldSpec("extraction_output_path", "LCM_EXTRACTION_OUTPUT_PATH", str, removed="v0.36.0"),
+    _EnvFieldSpec("entities_enabled", "LCM_ENTITIES_ENABLED", bool, removed="v0.36.0"),
+    _EnvFieldSpec("assertions_enabled", "LCM_ASSERTIONS_ENABLED", bool, removed="v0.36.0"),
+    _EnvFieldSpec("query_views_enabled", "LCM_QUERY_VIEWS_ENABLED", bool, removed="v0.36.0"),
     _EnvFieldSpec(
-        "adaptive_retrieval_enabled", "LCM_ADAPTIVE_RETRIEVAL_ENABLED", bool
+        "adaptive_retrieval_enabled", "LCM_ADAPTIVE_RETRIEVAL_ENABLED", bool, removed="v0.36.0"
     ),
     _EnvFieldSpec(
-        "assertion_extraction_enabled", "LCM_ASSERTION_EXTRACTION_ENABLED", bool
+        "assertion_extraction_enabled", "LCM_ASSERTION_EXTRACTION_ENABLED", bool, removed="v0.36.0"
     ),
-    _EnvFieldSpec("assertion_extraction_model", "LCM_ASSERTION_EXTRACTION_MODEL", str),
+    _EnvFieldSpec("assertion_extraction_model", "LCM_ASSERTION_EXTRACTION_MODEL", str, removed="v0.36.0"),
     _EnvFieldSpec(
         "assertion_extraction_max_sources_per_pass",
         "LCM_ASSERTION_EXTRACTION_MAX_SOURCES_PER_PASS",
         int,
+        removed="v0.36.0",
     ),
     _EnvFieldSpec(
         "assertion_extraction_timeout_seconds",
         "LCM_ASSERTION_EXTRACTION_TIMEOUT_SECONDS",
         float,
+        removed="v0.36.0",
     ),
     _EnvFieldSpec("sensitive_patterns_enabled", "LCM_SENSITIVE_PATTERNS_ENABLED", bool),
     _EnvFieldSpec("embedding_privacy_enabled", "LCM_EMBEDDING_PRIVACY_ENABLED", bool),
@@ -1216,16 +1318,16 @@ ENV_FIELD_SPECS: tuple[_EnvFieldSpec, ...] = (
         "LCM_LARGE_OUTPUT_ACTIVE_REPLAY_STUB_AGED_THRESHOLD_TOKENS",
         int,
     ),
-    _EnvFieldSpec("large_output_transcript_gc_enabled", "LCM_LARGE_OUTPUT_TRANSCRIPT_GC_ENABLED", bool),
-    _EnvFieldSpec("stub_first_exit_target_ratio", "LCM_STUB_FIRST_EXIT_TARGET_RATIO", float),
+    _EnvFieldSpec("large_output_transcript_gc_enabled", "LCM_LARGE_OUTPUT_TRANSCRIPT_GC_ENABLED", bool, removed="v0.30.0"),
+    _EnvFieldSpec("stub_first_exit_target_ratio", "LCM_STUB_FIRST_EXIT_TARGET_RATIO", float, removed="v0.36.0"),
     _EnvFieldSpec("depth_target_ratio", "LCM_DEPTH_TARGET_RATIO", float),
     _EnvFieldSpec("summary_prefix_target_ratio", "LCM_SUMMARY_PREFIX_TARGET_RATIO", float),
     _EnvFieldSpec("summary_model", "LCM_SUMMARY_MODEL", str),
-    _EnvFieldSpec("native_recovery", "LCM_NATIVE_RECOVERY", bool),
+    _EnvFieldSpec("native_recovery", "LCM_NATIVE_RECOVERY", bool, removed="v0.25.0"),
     _EnvFieldSpec("survival_fit", "LCM_SURVIVAL_FIT", bool),
     _EnvFieldSpec("survival_fit_notice", "LCM_SURVIVAL_FIT_NOTICE", str),
     _EnvFieldSpec("survival_reserve", "LCM_SURVIVAL_RESERVE", float),
-    _EnvFieldSpec("turn_start_defer_ceiling", "LCM_TURN_START_DEFER_CEILING", float),
+    _EnvFieldSpec("turn_start_defer_ceiling", "LCM_TURN_START_DEFER_CEILING", float, removed="v0.36.0"),
     _EnvFieldSpec("summary_circuit_breaker_failure_threshold", "LCM_SUMMARY_CIRCUIT_BREAKER_FAILURE_THRESHOLD", int),
     _EnvFieldSpec("summary_circuit_breaker_cooldown_seconds", "LCM_SUMMARY_CIRCUIT_BREAKER_COOLDOWN_SECONDS", int),
     _EnvFieldSpec("summary_circuit_breaker_rejection_threshold", "LCM_SUMMARY_CIRCUIT_BREAKER_REJECTION_THRESHOLD", int),
@@ -1241,38 +1343,38 @@ ENV_FIELD_SPECS: tuple[_EnvFieldSpec, ...] = (
     _EnvFieldSpec("embeddings_enabled", "LCM_EMBEDDINGS_ENABLED", bool),
     _EnvFieldSpec("rerank_enabled", "LCM_RERANK_ENABLED", bool),
     _EnvFieldSpec("rerank_model", "LCM_RERANK_MODEL", str),
-    _EnvFieldSpec("rerank_window_limit", "LCM_RERANK_WINDOW_LIMIT", int),
-    _EnvFieldSpec("rerank_margin", "LCM_RERANK_MARGIN", float),
+    _EnvFieldSpec("rerank_window_limit", "LCM_RERANK_WINDOW_LIMIT", int, "v0.36.0"),
+    _EnvFieldSpec("rerank_margin", "LCM_RERANK_MARGIN", float, "v0.36.0"),
     _EnvFieldSpec("recall_scan_rows", "LCM_RECALL_SCAN_ROWS", int),
     _EnvFieldSpec("recall_scan_max_rows", "LCM_RECALL_SCAN_MAX_ROWS", int),
     _EnvFieldSpec("recall_scan_budget_s", "LCM_RECALL_SCAN_BUDGET_S", float),
     _EnvFieldSpec("recall_reference_strict", "LCM_RECALL_REFERENCE_STRICT", bool),
-    _EnvFieldSpec("recall_delivery_unit", "LCM_RECALL_DELIVERY_UNIT", str),
-    _EnvFieldSpec("recall_delivery_order", "LCM_RECALL_DELIVERY_ORDER", str),
-    _EnvFieldSpec("recall_hide_copies", "LCM_RECALL_HIDE_COPIES", str),
+    _EnvFieldSpec("recall_delivery_unit", "LCM_RECALL_DELIVERY_UNIT", str, "v0.36.0"),
+    _EnvFieldSpec("recall_delivery_order", "LCM_RECALL_DELIVERY_ORDER", str, "v0.36.0"),
+    _EnvFieldSpec("recall_hide_copies", "LCM_RECALL_HIDE_COPIES", str, "v0.36.0"),
     _EnvFieldSpec("recall_summary_event_time", "LCM_RECALL_SUMMARY_EVENT_TIME", bool),
-    _EnvFieldSpec("recall_adjacent_reply", "LCM_RECALL_ADJACENT_REPLY", bool),
-    _EnvFieldSpec("recall_snippet_window_hits", "LCM_RECALL_SNIPPET_WINDOW_HITS", int),
-    _EnvFieldSpec("recall_extra_entries", "LCM_RECALL_EXTRA_ENTRIES", int),
-    _EnvFieldSpec("recall_later_statements", "LCM_RECALL_LATER_STATEMENTS", int),
-    _EnvFieldSpec("recall_min_sessions", "LCM_RECALL_MIN_SESSIONS", int),
-    _EnvFieldSpec("recall_session_hints", "LCM_RECALL_SESSION_HINTS", bool),
-    _EnvFieldSpec("recall_guidance", "LCM_RECALL_GUIDANCE", str),
+    _EnvFieldSpec("recall_adjacent_reply", "LCM_RECALL_ADJACENT_REPLY", bool, "v0.36.0"),
+    _EnvFieldSpec("recall_snippet_window_hits", "LCM_RECALL_SNIPPET_WINDOW_HITS", int, "v0.36.0"),
+    _EnvFieldSpec("recall_extra_entries", "LCM_RECALL_EXTRA_ENTRIES", int, "v0.36.0"),
+    _EnvFieldSpec("recall_later_statements", "LCM_RECALL_LATER_STATEMENTS", int, "v0.36.0"),
+    _EnvFieldSpec("recall_min_sessions", "LCM_RECALL_MIN_SESSIONS", int, "v0.36.0"),
+    _EnvFieldSpec("recall_session_hints", "LCM_RECALL_SESSION_HINTS", bool, "v0.36.0"),
+    _EnvFieldSpec("recall_guidance", "LCM_RECALL_GUIDANCE", str, removed="v0.36.0"),
     _EnvFieldSpec("recall_fts_anchor", "LCM_RECALL_FTS_ANCHOR", bool),
     _EnvFieldSpec("recall_recency_floor", "LCM_RECALL_RECENCY_FLOOR", float),
-    _EnvFieldSpec("recall_grep_stemmed", "LCM_RECALL_GREP_STEMMED", bool),
-    _EnvFieldSpec("proactive_recall_enabled", "LCM_PROACTIVE_RECALL_ENABLED", bool),
-    _EnvFieldSpec("proactive_recall_min_score", "LCM_PROACTIVE_RECALL_MIN_SCORE", float),
-    _EnvFieldSpec("proactive_recall_budget_tokens", "LCM_PROACTIVE_RECALL_BUDGET_TOKENS", int),
-    _EnvFieldSpec("proactive_recall_provider", "LCM_PROACTIVE_RECALL_PROVIDER", str),
-    _EnvFieldSpec("preanswer_evidence_enabled", "LCM_PREANSWER_EVIDENCE_ENABLED", bool),
-    _EnvFieldSpec("preanswer_evidence_mode", "LCM_PREANSWER_EVIDENCE_MODE", str),
-    _EnvFieldSpec("selective_compiler_enabled", "LCM_SELECTIVE_COMPILER_ENABLED", bool),
-    _EnvFieldSpec("selective_compiler_model", "LCM_SELECTIVE_COMPILER_MODEL", str),
+    _EnvFieldSpec("recall_grep_stemmed", "LCM_RECALL_GREP_STEMMED", bool, removed="v0.36.0"),
+    _EnvFieldSpec("proactive_recall_enabled", "LCM_PROACTIVE_RECALL_ENABLED", bool, removed="v0.36.0"),
+    _EnvFieldSpec("proactive_recall_min_score", "LCM_PROACTIVE_RECALL_MIN_SCORE", float, removed="v0.36.0"),
+    _EnvFieldSpec("proactive_recall_budget_tokens", "LCM_PROACTIVE_RECALL_BUDGET_TOKENS", int, removed="v0.36.0"),
+    _EnvFieldSpec("proactive_recall_provider", "LCM_PROACTIVE_RECALL_PROVIDER", str, removed="v0.36.0"),
+    _EnvFieldSpec("preanswer_evidence_enabled", "LCM_PREANSWER_EVIDENCE_ENABLED", bool, removed="v0.36.0"),
+    _EnvFieldSpec("preanswer_evidence_mode", "LCM_PREANSWER_EVIDENCE_MODE", str, removed="v0.36.0"),
+    _EnvFieldSpec("selective_compiler_enabled", "LCM_SELECTIVE_COMPILER_ENABLED", bool, removed="v0.36.0"),
+    _EnvFieldSpec("selective_compiler_model", "LCM_SELECTIVE_COMPILER_MODEL", str, removed="v0.36.0"),
     _EnvFieldSpec("embedding_bounded_scan_rows", "LCM_EMBEDDING_BOUNDED_SCAN_ROWS", int),
     _EnvFieldSpec("embedding_storage_dtype", "LCM_EMBEDDING_STORAGE_DTYPE", str),
     _EnvFieldSpec("embedding_store_dim", "LCM_EMBEDDING_STORE_DIM", int),
-    _EnvFieldSpec("embedding_binary_prescreen", "LCM_EMBEDDING_BINARY_PRESCREEN", bool),
+    _EnvFieldSpec("embedding_binary_prescreen", "LCM_EMBEDDING_BINARY_PRESCREEN", bool, "v0.36.0"),
     _EnvFieldSpec("knn_prescreen_multiplier", "LCM_KNN_PRESCREEN_MULTIPLIER", int),
     _EnvFieldSpec("embedding_provider", "LCM_EMBEDDING_PROVIDER", str),
     _EnvFieldSpec("embedding_model", "LCM_EMBEDDING_MODEL", str),
@@ -1306,18 +1408,19 @@ ENV_FIELD_SPECS: tuple[_EnvFieldSpec, ...] = (
     _EnvFieldSpec("rollup_daily_max_tokens", "LCM_ROLLUP_DAILY_MAX_TOKENS", int),
     _EnvFieldSpec("rollup_aggregate_max_tokens", "LCM_ROLLUP_AGGREGATE_MAX_TOKENS", int),
     _EnvFieldSpec("rollup_builds_per_pass", "LCM_ROLLUP_BUILDS_PER_PASS", int),
-    _EnvFieldSpec("rollup_builds_per_turn", "LCM_ROLLUP_BUILDS_PER_TURN", int),
-    _EnvFieldSpec("rollup_lookback_days", "LCM_ROLLUP_LOOKBACK_DAYS", int),
+    _EnvFieldSpec("rollup_builds_per_turn", "LCM_ROLLUP_BUILDS_PER_TURN", int, removed="v0.36.0"),
+    _EnvFieldSpec("rollup_lookback_days", "LCM_ROLLUP_LOOKBACK_DAYS", int, removed="v0.36.0"),
     _EnvFieldSpec("rollup_maintenance_budget_ms", "LCM_ROLLUP_MAINTENANCE_BUDGET_MS", int),
     _EnvFieldSpec("background_leaf_prep_enabled", "LCM_BACKGROUND_LEAF_PREP_ENABLED", bool),
     _EnvFieldSpec("background_leaf_prep_max_calls", "LCM_BACKGROUND_LEAF_PREP_MAX_CALLS", int),
     _EnvFieldSpec("background_leaf_prep_window_s", "LCM_BACKGROUND_LEAF_PREP_WINDOW_S", float),
     _EnvFieldSpec("background_merge_prep_enabled", "LCM_BACKGROUND_MERGE_PREP_ENABLED", bool),
-    _EnvFieldSpec("recall_exact_rerun_enabled", "LCM_RECALL_EXACT_RERUN_ENABLED", bool),
+    _EnvFieldSpec("recall_exact_rerun_enabled", "LCM_RECALL_EXACT_RERUN_ENABLED", bool, "v0.36.0"),
     _EnvFieldSpec("rollup_paged_read_enabled", "LCM_ROLLUP_PAGED_READ_ENABLED", bool),
     _EnvFieldSpec("rollup_from_first_level", "LCM_ROLLUP_FROM_FIRST_LEVEL", bool),
     _EnvFieldSpec("local_days", "LCM_LOCAL_DAYS", bool),
     _EnvFieldSpec("cover_notes_enabled", "LCM_COVER_NOTES_ENABLED", bool),
+    _EnvFieldSpec("recent_other_chats", "LCM_RECENT_OTHER_CHATS", bool),
 )
 
 _PARSER_BY_TYPE = {
@@ -1330,11 +1433,7 @@ _PARSER_BY_TYPE = {
 # Fields whose env reading needs provenance tracking or a computed default;
 # ``from_env`` handles these explicitly, so the uniform loop skips them.
 _SOURCE_TRACKED_ENV_FIELDS = frozenset({
-    "recall_guidance", "recall_session_hints", "recall_min_sessions",
-    "recall_snippet_window_hits",
-    "recall_extra_entries",
-    "recall_later_statements",
-    "recall_recency_floor", "recall_grep_stemmed",
+    "recall_recency_floor",
     "large_output_active_replay_stub_threshold_tokens",
     "large_output_active_replay_stub_aged_threshold_tokens",
     "fresh_tail_count",
@@ -1349,11 +1448,9 @@ _SOURCE_TRACKED_ENV_FIELDS = frozenset({
     "summary_spend_backoff_seconds",
     "summary_timeout_ms",
     "summary_prompt_version",
-    "stub_first_exit_target_ratio",
     "embedding_request_fill",
     "depth_target_ratio",
     "summary_prefix_target_ratio",
-    "turn_start_defer_ceiling",
 })
 
 # Fields exposed as runtime preset overrides (consumed by presets.py).
@@ -1390,7 +1487,7 @@ class LCMConfig:
 
     # -- Compaction thresholds ---
     # Max source tokens in a leaf chunk before summarization triggers
-    leaf_chunk_tokens: int = 24_000
+    leaf_chunk_tokens: int = 40_000
     # Fraction of context window that triggers compaction (0.0–1.0)
     context_threshold: float = 0.75
     # Per-model threshold overrides. Keys are matched as substrings against
@@ -1408,22 +1505,19 @@ class LCMConfig:
     incremental_max_depth: int = 3
     # How many same-depth summaries trigger condensation
     condensation_fanin: int = 4
-    # When enabled, leaf compaction may use a larger working chunk size based on backlog pressure
+    # Removed in v0.36.0; read and ignored.
     dynamic_leaf_chunk_enabled: bool = False
-    # Upper bound for the working dynamic leaf chunk threshold
+    # Upper bound for a single leaf outside the threshold sweep.
     dynamic_leaf_chunk_max: int = 40_000
-    # Removed in v0.30.0; parsed and ignored (#1246)
+    # Removed in v0.30.0; read and ignored.
     cache_friendly_condensation_enabled: bool = False
-    # Removed in v0.30.0; parsed and ignored (#1246)
+    # Removed in v0.30.0; read and ignored.
     cache_friendly_min_debt_groups: int = 2
-    # When enabled, turns can persist raw-backlog maintenance debt and use
-    # later bounded catch-up passes to reduce it.
+    # Removed in v0.36.0; read and ignored.
     deferred_maintenance_enabled: bool = False
-    # Maximum extra leaf passes a debt-triggered later turn may spend on
-    # catch-up work.
+    # Removed in v0.36.0; read and ignored.
     deferred_maintenance_max_passes: int = 4
-    # Disabled at 0.0. When set, only bypass deferred maintenance polite
-    # gates once prompt pressure reaches this fraction of the context window.
+    # Removed in v0.36.0; read and ignored.
     critical_budget_pressure_ratio: float = 0.0
     # Run one bounded synchronous sweep after threshold pressure is reached.
     threshold_full_sweep_enabled: bool = True
@@ -1468,37 +1562,22 @@ class LCMConfig:
     # Custom instructions injected into all summarization prompts
     custom_instructions: str = ""
 
-    # -- Pre-compaction extraction ---
-    # Extract decisions/commitments to files before compaction
+    # Removed in v0.36.0; parsed and ignored (#1246)
     extraction_enabled: bool = False
-    # Model for extraction (empty = fall back to summary_model)
     extraction_model: str = ""
-    # Directory for daily extraction files (empty = auto: ~/.hermes/lcm-extractions/)
     extraction_output_path: str = ""
 
-    # First flag-on open creates entity_memory_v1 (six tables); flag-off preserves them.
-    # Rollback/forget boundary: docs/entities-adr.md D11 (forget is not purge).
+    # Removed in v0.36.0; parsed and ignored (#1246). Its six tables stay in stores that have them.
     entities_enabled: bool = False
 
-    # -- V4 assertion sidecar --
-    # Materializes the rebuildable assertion tables in the same profile lcm.db.
-    # This does not enable extraction or backfill; it only binds schema/read APIs.
+    # Removed in v0.36.0; parsed and ignored (#1246). Its three tables stay in stores that have them.
     assertions_enabled: bool = False
-    # Materializes demand-shaped query evidence views in the same profile DB.
-    # Default off; enabling this store does not invoke a model or retrieval provider.
-    query_views_enabled: bool = False
-    # Exposes the bounded single-turn retrieval controller. Enabling it also
-    # binds the same-database query-view store needed for warm evidence reuse.
-    # The controller itself never invokes a model or provider.
-    adaptive_retrieval_enabled: bool = False
-    # Enables the separate structured exact-row extractor. Default off: merely
-    # enabling the assertion store never performs a model/provider call.
+    query_views_enabled: bool = False  # Removed in v0.36.0; read and ignored.
+    adaptive_retrieval_enabled: bool = False  # Removed in v0.36.0; read and ignored.
+    # Removed in v0.36.0; parsed and ignored (#1246)
     assertion_extraction_enabled: bool = False
-    # Empty falls back to extraction_model, then summary_model.
     assertion_extraction_model: str = ""
-    # Per pre-compaction batch. Runtime clamps to [1, 8].
     assertion_extraction_max_sources_per_pass: int = 4
-    # Per exact source provider call. Runtime clamps to [0.1, 120] seconds.
     assertion_extraction_timeout_seconds: float = 30.0
 
     # -- Sensitive-pattern handling ---
@@ -1538,7 +1617,7 @@ class LCMConfig:
     # stubbed from this many tokens. 0 = use the first-sight threshold above; a
     # value above the first-sight threshold is capped at it.
     large_output_active_replay_stub_aged_threshold_tokens: int = 2_000
-    # Removed in v0.30.0; parsed and ignored (#1246)
+    # Removed in v0.30.0; read and ignored.
     large_output_transcript_gc_enabled: bool = False
 
     # -- Models ---
@@ -1590,12 +1669,8 @@ class LCMConfig:
     # a non-default value is a NEW declared config owing its own A/A' run
     # (architect ruling, eval-queue #252).
     rerank_model: str = "rerank-2.5-lite"
-    # Optional product clamp for the lcm_recall rerank window. Zero preserves
-    # the historical ``min(50, max(1, limit * 4))`` window byte-for-byte.
-    rerank_window_limit: int = 0
-    # Optional rank-1 margin gate for the lcm_recall rerank stage. Zero
-    # preserves the historical rerank ordering byte-for-byte.
-    rerank_margin: float = 0.0
+    rerank_window_limit: int = 0  # Removed in v0.36.0; read and ignored.
+    rerank_margin: float = 0.0  # Removed in v0.36.0; read and ignored.
     embedding_bounded_scan_rows: int = 2_000
     # Vector storage dtype for NEWLY-registered embedding profiles: float32
     # (default; a stock install keeps summary vectors byte-identical) or int8
@@ -1609,13 +1684,7 @@ class LCMConfig:
     # Also a profile-identity component (the stored dim is hashed), so truncated
     # vectors never mix with full-dim ones.
     embedding_store_dim: int = 0
-    # Write the sign-bit prescreen for float32 identities too (int8 always writes
-    # it). float32-vec + prescreen = the full-corpus two-stage KNN with EXACT
-    # float rescore of survivors (highest recall, ~10x less query RAM than a full
-    # float32 scan). Default-off keeps stock float32 identities byte-identical and
-    # binary-free (legacy bounded path); enable it on a DISTINCT identity so
-    # prescreen rows never mix into a legacy float32 identity.
-    embedding_binary_prescreen: bool = False
+    embedding_binary_prescreen: bool = False  # Removed in v0.36.0; read and ignored.
     # Stage-1 prescreen breadth for the two-stage (binary Hamming -> int8/float
     # rescore) KNN: M = knn_prescreen_multiplier x k survivors are rescored.
     # Larger widens the approximate prescreen toward exact recall at more cost.
@@ -1657,61 +1726,37 @@ class LCMConfig:
     # that renders recall without citations and wants summary hits back; disabled,
     # the answer_ready response is byte-identical to the pre-F35 delivery.
     recall_reference_strict: bool = True
-    recall_delivery_unit: str = "hits"
-    recall_delivery_order: str = "score"
-    recall_hide_copies: str = "off"
-    # Opt-in: model-called lcm_recall summary hits carry event_time_start/end,
+    recall_delivery_unit: str = "hits"  # Removed in v0.36.0; read and ignored.
+    recall_delivery_order: str = "score"  # Removed in v0.36.0; read and ignored.
+    recall_hide_copies: str = "off"  # Removed in v0.36.0; read and ignored.
+    # Model-called lcm_recall summary hits carry event_time_start/end,
     # the MIN/MAX host observed_at over all their source messages (never write
-    # time). Default-off keeps every response byte-identical.
-    recall_summary_event_time: bool = False
-    recall_adjacent_reply: bool = False
-    recall_snippet_window_hits: int = 0
-    recall_extra_entries: int = 0
-    recall_later_statements: int = 0
+    # time). False retains the old response.
+    recall_summary_event_time: bool = True
+    recall_adjacent_reply: bool = False  # Removed in v0.36.0; read and ignored.
+    recall_snippet_window_hits: int = 0  # Removed in v0.36.0; read and ignored.
+    recall_extra_entries: int = 0  # Removed in v0.36.0; read and ignored.
+    recall_later_statements: int = 0  # Removed in v0.36.0; read and ignored.
     # Preserve today's recency prior; 1.0 disables decay, including undated hits.
     recall_recency_floor: float = 0.5
-    # Opt-in Porter-index grep and relevance ordering for an implicit-sort OR query.
+    # Removed in v0.36.0; read and ignored.
     recall_grep_stemmed: bool = False
     # lcm_recall FTS anchor slot: with two or more arms, the FTS arm's best
     # message is kept inside the delivered window (at most one session evicted).
     # Evidence (#950): frozen LongMemEval-M LOCAL replay, R@10 0.898 -> 0.905 (470 q).
     # FTS-only (embeddings-off) output is unchanged; False restores the previous order.
     recall_fts_anchor: bool = True
-    recall_min_sessions: int = 0
-    recall_session_hints: bool = False
-    recall_guidance: str = "v1"
-    # -- Proactive memory injection (SPEC F, default-OFF) ---
-    # At active-context assembly, embed the newest user message and run the
-    # lcm_recall pipeline to surface cross-session memories the model would
-    # otherwise have to lcm_recall by hand. Default-off => byte-identical
-    # assembly; when disabled the whole path is skipped before any work.
-    proactive_recall_enabled: bool = False
-    # Relevance floor on lcm_recall's RRF/composite score (~0.014-0.05); a single
-    # top-ranked arm hit is ~0.016, so this floor mainly drops ancient or
-    # low-ranked hits. Reranking only reorders the bounded candidate window and
-    # deliberately does not replace this score with Voyage's incompatible 0..1
-    # relevance scale, so this threshold keeps the same meaning in both modes.
-    proactive_recall_min_score: float = 0.01
-    # Hard token budget for the single injected "relevant memories" block.
-    proactive_recall_budget_tokens: int = 500
-    # Optional embedding-provider override for the injection query only (e.g.
-    # keep a local fastembed provider for the offline injection path even when
-    # interactive search uses voyage). Empty => reuse the main provider/model.
-    proactive_recall_provider: str = ""
-    # Product-owned automatic evidence validation at the official
-    # ``pre_llm_call`` seam. Default-off preserves the exact ordinary hook
-    # context and performs no retrieval or computation work.
-    preanswer_evidence_enabled: bool = False
-    # Empty preserves the historical boolean-only behavior: when the master
-    # flag is true it resolves to ``legacy_selective``. Explicit values are
-    # off | legacy_selective | requirements_v1. The master flag remains the
-    # default-off activation boundary.
-    preanswer_evidence_mode: str = ""
-    # Optional minimal semantic selector for code-derived closed operations.
-    # It is independent and default-off; enabling pre-answer evidence alone
-    # still performs only the provider-free session-bundle path.
-    selective_compiler_enabled: bool = False
-    selective_compiler_model: str = ""
+    recall_min_sessions: int = 0  # Removed in v0.36.0; read and ignored.
+    recall_session_hints: bool = False  # Removed in v0.36.0; read and ignored.
+    recall_guidance: str = "v1"  # Removed in v0.36.0; read and ignored.
+    proactive_recall_enabled: bool = False  # Removed in v0.36.0; read and ignored.
+    proactive_recall_min_score: float = 0.01  # Removed in v0.36.0; read and ignored.
+    proactive_recall_budget_tokens: int = 500  # Removed in v0.36.0; read and ignored.
+    proactive_recall_provider: str = ""  # Removed in v0.36.0; read and ignored.
+    preanswer_evidence_enabled: bool = False  # Removed in v0.36.0; read and ignored.
+    preanswer_evidence_mode: str = ""  # Removed in v0.36.0; read and ignored.
+    selective_compiler_enabled: bool = False  # Removed in v0.36.0; read and ignored.
+    selective_compiler_model: str = ""  # Removed in v0.36.0; read and ignored.
     embedding_provider: str | None = None  # Resolved immediately in __post_init__.
     embedding_model: str = ""
     embedding_query_prefix: str = ""
@@ -1800,7 +1845,7 @@ class LCMConfig:
 
     # Appended for positional-constructor compatibility with every field that
     # predates native recovery. Keyword construction remains preferred.
-    # Removed in v0.25.0; parsed and ignored.
+    # Removed in v0.25.0; read and ignored.
     native_recovery: bool = False
     # #582: fit an over-window compress() result by dropping the oldest stored user turns (never a row).
     survival_fit: bool = True
@@ -1815,17 +1860,16 @@ class LCMConfig:
     # ceiling; 2 = v2 prompts, focus directives in the policy, 3x ceiling;
     # 3 = version 1 with name/value pairing rules at merge depths.
     # 4 and 5 record dated events and keep the original 2x ceiling.
-    summary_prompt_version: int = 1
-    # #787 slice 1: prepare leaf summaries off-turn and publish them at the threshold crossing (default off).
-    background_leaf_prep_enabled: bool = False
+    summary_prompt_version: int = 4
+    # #787 slice 1: prepare leaf summaries off-turn and publish them at the threshold crossing.
+    background_leaf_prep_enabled: bool = True
     # #787: the background preparation's own spend guard: at most this many summariser calls per window.
-    background_leaf_prep_max_calls: int = 8
+    background_leaf_prep_max_calls: int = 12
     background_leaf_prep_window_s: float = 600.0
-    # #671 stub-first exit: a share of the threshold that lowers the exit's target to
-    # min(threshold - leaf chunk, 0.95 x threshold, int(ratio x threshold)); 0 = the built-in target.
+    # Removed in v0.36.0; read and ignored.
     stub_first_exit_target_ratio: float = 0.0
     # Shares of the model window. Zero disables the depth target or leaves the prefix ratio unset.
-    depth_target_ratio: float = 0.0
+    depth_target_ratio: float = 0.60
     summary_prefix_target_ratio: float = 0.0
     # #48: absolute compaction trigger in tokens (0 = ratio-based). from_env() reads
     # LCM_ABSOLUTE_THRESHOLD_TOKENS, then config.yaml lcm.context_threshold_tokens.
@@ -1835,31 +1879,31 @@ class LCMConfig:
     embeddings_enabled_explicit: bool = True
     _embeddings_enabled_supplied: bool | None = field(default=None, repr=False)
 
-    # Below this share of the model window, wait until turn start to compact. Zero disables deferral.
-    # Appended last so positional LCMConfig(...) construction keeps every earlier field's position.
+    # Removed in v0.36.0; read and ignored.
     turn_start_defer_ceiling: float = 0.0
     embedding_auto_catchup_enabled: bool = True
     event_time_dates: bool = True
     # #2924: the effective host idle limit, if enabled; appended last for the same reason.
     hermes_context_timeout_seconds: float = 0.0
-    background_merge_prep_enabled: bool = False
+    background_merge_prep_enabled: bool = True
 
-    summary_input_stamps: bool = False
-    summary_coverage_line: bool = False
+    summary_input_stamps: bool | None = None  # Only prompt 4 opts in by default.
+    summary_coverage_line: bool = False  # Removed in v0.36.0; read and ignored.
     summary_time_zone: str = "UTC"
     summary_sender_platforms: str = DEFAULT_SUMMARY_SENDER_PLATFORMS
     # The history switches came after the summary fields; appended last for the same reason.
-    recall_exact_rerun_enabled: bool = False
+    recall_exact_rerun_enabled: bool = False  # Removed in v0.36.0; read and ignored.
     rollup_paged_read_enabled: bool = True
     # The citation-date switch came after the history switches; appended last for the same reason.
-    summary_citation_dates: bool = False
-    rollup_builds_per_turn: int = 0
-    rollup_lookback_days: int = 90
-    summary_coverage_line_legacy: bool = False  # Appended for positional compatibility.
+    summary_citation_dates: bool = False  # Removed in v0.36.0; read and ignored.
+    rollup_builds_per_turn: int = 0  # Removed in v0.36.0; read and ignored.
+    rollup_lookback_days: int = 90  # Removed in v0.36.0; read and ignored.
+    summary_coverage_line_legacy: bool = False  # Removed in v0.36.0; read and ignored.
     rollup_from_first_level: bool | None = None  # None: on only for a store whose rollup tables this release made
     local_days: bool | None = None  # None: the days of the store's own zone, where it keeps one
     cover_notes_enabled: bool = False
     survival_fit_notice: str = "chat"  # #3432: "log" keeps the survival fit's one-time warning out of the chat
+    recent_other_chats: bool = True  # lcm_recent also brings the other local chats, or this conversation's earlier sessions
 
     @staticmethod
     def _checked_summary_sender_platforms(raw: object, warnings: list[str]) -> str:
@@ -1894,12 +1938,11 @@ class LCMConfig:
         return name
 
     def __post_init__(self):
+        if self.summary_input_stamps is None:
+            self.summary_input_stamps = self.summary_prompt_version == 4
         self.summary_time_zone = self._checked_summary_zone(self.summary_time_zone, self.config_source_warnings)
         self.summary_sender_platforms = self._checked_summary_sender_platforms(
             self.summary_sender_platforms, self.config_source_warnings,
-        )
-        self.turn_start_defer_ceiling = _parse_turn_start_defer_ceiling(
-            self.turn_start_defer_ceiling, self, "turn_start_defer_ceiling", self.config_source_warnings,
         )
         # A copy keeps its consent marker; a copy reset to None is an omitted setting again.
         if self._embeddings_enabled_supplied is None or self.embeddings_enabled is None:
@@ -1909,6 +1952,49 @@ class LCMConfig:
             self.embedding_provider = "" if model_only else "fastembed"
         if self.embeddings_enabled is None:
             self.embeddings_enabled = not model_only and embedding_provider_id(normalize_embedding_provider(self.embedding_provider)) in {"", "fastembed"}
+
+    def preparation_during_turn(self, home: str) -> bool:
+        """Hermes reads compression settings per call. The YAML loader stats before reusing a parsed file."""
+        try:
+            cfg = _load_hermes_config_yaml(Path(home) / "config.yaml" if home else None)
+            aux = (cfg.get("auxiliary") or {}).get("compression") or {}
+            self._preparation_route = (self.summary_model, tuple(self.summary_fallback_models or ()),
+                                       *(str(aux.get(k) or "") for k in ("provider", "model", "base_url")))
+            if not self.summary_model and not aux.get("model"):
+                self._preparation_route += getattr(self, "_preparation_chat", ())
+            return bool(cfg) and not _preparation_hold(
+                cfg, self.summary_model, self.summary_fallback_models, lcm_env(),
+                live=getattr(self, "_preparation_main", None), during_turn=True)
+        except Exception:
+            return False
+
+    def update_preparation_route(self, provider: str, address: str) -> None:
+        """A /model change can change the inherited summary route in either direction."""
+        if not hasattr(self, "_preparation_hosted"):
+            return  # disabled or built without route information
+        env = lcm_env()
+        self._preparation_main = {"provider": provider, "base_url": address}
+        args = _load_hermes_config_yaml_for_env(env), self.summary_model, self.summary_fallback_models, env
+        reason = _preparation_hold(*args, live=self._preparation_main)
+        self._preparation_hosted = not _preparation_hold(*args, live=self._preparation_main, during_turn=True)
+        if not getattr(self, "_preparation_follows_route", False):
+            return  # an opt-in stays on, even if the worker must now wait for quiet
+        self._preparation_off_reason = reason
+        if self.background_leaf_prep_enabled == (not reason):
+            return
+        self.background_leaf_prep_enabled = not reason
+        self.background_merge_prep_enabled = not reason and _PARSER_BY_TYPE[bool](
+            "LCM_BACKGROUND_MERGE_PREP_ENABLED", True)
+        # Only our own defaults follow the route. A value that somebody set stays.
+        if (self.config_sources.get("leaf_chunk_tokens", "default") == "default"
+                and self.leaf_chunk_tokens in (24_000, 40_000)):
+            self.leaf_chunk_tokens = 40_000 if self.background_merge_prep_enabled else 24_000
+        if (self.config_sources.get("depth_target_ratio", "default") == "default"
+                and self.depth_target_ratio in (0.0, .60)):
+            self.depth_target_ratio = .60 if self.background_merge_prep_enabled else 0.0
+        if (not env.get("LCM_BACKGROUND_LEAF_PREP_MAX_CALLS", "").strip()
+                and self.background_leaf_prep_max_calls in (8, 12)):
+            self.background_leaf_prep_max_calls = 8 if reason else 12
 
     @classmethod
     def from_env(cls) -> "LCMConfig":
@@ -1943,6 +2029,36 @@ class LCMConfig:
                 _warn_env_range(field, getattr(c, field), config_source_warnings)
 
         cfg_yaml = _load_hermes_config_yaml_for_env(env)
+        raw_summary_fallback_models = lcm_env_get("LCM_SUMMARY_FALLBACK_MODELS")
+        if raw_summary_fallback_models is not None:
+            c.summary_fallback_models = _parse_pattern_list(raw_summary_fallback_models)
+
+        # Select the defaults before parsing overrides, so explicit values win and invalid-value warnings
+        # describe the settings actually used. Merge preparation needs the leaf worker.
+        leaf = _PARSER_BY_TYPE[bool]("LCM_BACKGROUND_LEAF_PREP_ENABLED", None)
+        merge = _PARSER_BY_TYPE[bool]("LCM_BACKGROUND_MERGE_PREP_ENABLED", None)
+        if leaf is not False:
+            model = env.get("LCM_SUMMARY_MODEL", c.summary_model)
+            reason = _preparation_hold(cfg_yaml, model, c.summary_fallback_models, env)
+            c._preparation_hosted = not reason and not _preparation_hold(
+                cfg_yaml, model, c.summary_fallback_models, env, during_turn=True)
+        if leaf is True or (leaf is None and merge is True):
+            c.background_leaf_prep_enabled = True
+            config_sources["background_leaf_prep_enabled"] = "env:LCM_" + (
+                "BACKGROUND_LEAF_PREP_ENABLED" if leaf else "BACKGROUND_MERGE_PREP_ENABLED")
+        elif leaf is False:
+            c.background_leaf_prep_enabled = False
+        elif c.background_leaf_prep_enabled:
+            c._preparation_follows_route = True
+            c._preparation_off_reason = reason
+            c.background_leaf_prep_enabled = not reason
+        if not c.background_leaf_prep_enabled:
+            c.background_merge_prep_enabled = False
+            c.background_leaf_prep_max_calls = 8
+        if not c.background_leaf_prep_enabled or merge is False:
+            c.leaf_chunk_tokens = 24_000
+            c.depth_target_ratio = 0.0
+
         prefix_yaml = cfg_yaml.get("lcm", {}) if isinstance(cfg_yaml, dict) else {}
         raw_floor = env.get("LCM_RECALL_RECENCY_FLOOR", "").strip()
         floor_value = raw_floor or (prefix_yaml.get("recall_recency_floor", c.recall_recency_floor)
@@ -1957,102 +2073,35 @@ class LCMConfig:
         )
         _record("recall_recency_floor", floor_source
                 if len(config_source_warnings) == warning_count else "default")
+        # Preserve default provenance shown by lcm_status for the retired YAML key.
         _record("recall_grep_stemmed", "default")
 
         for name in ("embedding_query_prefix", "embedding_document_prefix"):
             if isinstance(prefix_yaml, dict) and isinstance(prefix_yaml.get(name), str):
                 setattr(c, name, prefix_yaml[name])
 
-        if isinstance(prefix_yaml, dict) and "recall_adjacent_reply" in prefix_yaml:
-            value = prefix_yaml["recall_adjacent_reply"]
-            if isinstance(value, bool):
-                c.recall_adjacent_reply = value
-            else:
-                config_source_warnings.append("invalid config.yaml lcm.recall_adjacent_reply ignored; expected bool")
 
-        for name, expected in (("recall_guidance", "v1, v2 or look"), ("recall_session_hints", "bool"),
-                               ("recall_grep_stemmed", "bool")):
-            key = "LCM_" + name.upper()
-            raw = env.get(key, "").strip()
-            value = raw or (prefix_yaml.get(name, getattr(c, name)) if isinstance(prefix_yaml, dict) else getattr(c, name))
-            source = f"env:{key}" if raw else (f"config_yaml:lcm.{name}"
-                if isinstance(prefix_yaml, dict) and name in prefix_yaml else "default")
-            if expected == "bool" and raw:
-                value = _PARSER_BY_TYPE[bool](key, None)
-            if name == "recall_guidance" and isinstance(value, str):
-                value = value.strip().lower()
-            valid = isinstance(value, bool) if expected == "bool" else value in ("v1", "v2", "look")
-            setattr(c, name, value if valid else getattr(cls, name))
-            if raw or source != "default":
-                _record(name, source if valid else "default", None if valid else
-                        f"invalid {'env ' + key if raw else 'config.yaml lcm.' + name} ignored; expected {expected}")
-
-        window_hits = prefix_yaml.get("recall_snippet_window_hits", 0) if isinstance(prefix_yaml, dict) else 0
-        window_env = env.get("LCM_RECALL_SNIPPET_WINDOW_HITS", "")
-        window_source = (
-            "env:LCM_RECALL_SNIPPET_WINDOW_HITS" if window_env.strip()
-            else "config_yaml:lcm.recall_snippet_window_hits"
-            if isinstance(prefix_yaml, dict) and "recall_snippet_window_hits" in prefix_yaml else "default"
-        )
-        warning_count = len(config_source_warnings)
-        c.recall_snippet_window_hits = _recall_snippet_window_hits(
-            window_env if window_env.strip() else window_hits, warnings=config_source_warnings,
-            allow_string=bool(window_env.strip()),
-            source="env LCM_RECALL_SNIPPET_WINDOW_HITS" if window_env.strip()
-            else "config.yaml lcm.recall_snippet_window_hits",
-        )
-        _record("recall_snippet_window_hits", window_source
-                if len(config_source_warnings) == warning_count else "default")
-
-        window_hits = prefix_yaml.get("recall_extra_entries", 0) if isinstance(prefix_yaml, dict) else 0
-        window_env = env.get("LCM_RECALL_EXTRA_ENTRIES", "")
-        window_source = (
-            "env:LCM_RECALL_EXTRA_ENTRIES" if window_env.strip()
-            else "config_yaml:lcm.recall_extra_entries"
-            if isinstance(prefix_yaml, dict) and "recall_extra_entries" in prefix_yaml else "default"
-        )
-        warning_count = len(config_source_warnings)
-        c.recall_extra_entries = _recall_extra_entries(
-            window_env if window_env.strip() else window_hits, warnings=config_source_warnings,
-            allow_string=bool(window_env.strip()),
-            source="env LCM_RECALL_EXTRA_ENTRIES" if window_env.strip()
-            else "config.yaml lcm.recall_extra_entries",
-        )
-        _record("recall_extra_entries", window_source
-                if len(config_source_warnings) == warning_count else "default")
-
-        window_hits = prefix_yaml.get("recall_later_statements", 0) if isinstance(prefix_yaml, dict) else 0
-        window_env = env.get("LCM_RECALL_LATER_STATEMENTS", "")
-        window_source = (
-            "env:LCM_RECALL_LATER_STATEMENTS" if window_env.strip()
-            else "config_yaml:lcm.recall_later_statements"
-            if isinstance(prefix_yaml, dict) and "recall_later_statements" in prefix_yaml else "default"
-        )
-        warning_count = len(config_source_warnings)
-        c.recall_later_statements = _recall_later_statements(
-            window_env if window_env.strip() else window_hits, warnings=config_source_warnings,
-            allow_string=bool(window_env.strip()),
-            source="env LCM_RECALL_LATER_STATEMENTS" if window_env.strip()
-            else "config.yaml lcm.recall_later_statements",
-        )
-        _record("recall_later_statements", window_source
-                if len(config_source_warnings) == warning_count else "default")
-
-        raw_floor = env.get("LCM_RECALL_MIN_SESSIONS", "").strip()
-        floor_value = raw_floor or (prefix_yaml.get("recall_min_sessions", 0)
-                                   if isinstance(prefix_yaml, dict) else 0)
-        floor_source = "env:LCM_RECALL_MIN_SESSIONS" if raw_floor else (
-            "config_yaml:lcm.recall_min_sessions" if isinstance(prefix_yaml, dict)
-            and "recall_min_sessions" in prefix_yaml else "default")
-        try:
-            if isinstance(floor_value, bool) or (
-                    isinstance(floor_value, float) and not floor_value.is_integer()):
-                raise ValueError
-            c.recall_min_sessions = max(0, min(10, int(floor_value)))
-        except (ValueError, TypeError, OverflowError):
-            _record("recall_min_sessions", "default", "invalid recall_min_sessions ignored; expected int")
-        else:
-            _record("recall_min_sessions", floor_source)
+        # Parse removed settings without normal diagnostics. The engine reports removal once.
+        invalid_removed = object()
+        for spec in ENV_FIELD_SPECS:
+            if not spec.removed:
+                continue
+            default = getattr(c, spec.name)
+            value, source = default, "default"
+            yaml_supported = spec.name in _SUPPORTED_LCM_CONFIG_YAML_KEYS
+            if yaml_supported and isinstance(prefix_yaml, dict) and spec.name in prefix_yaml:
+                value = prefix_yaml[spec.name]
+                if type(value) is not spec.py_type:
+                    value = invalid_removed
+                source = f"config_yaml:lcm.{spec.name}"
+            if env.get(spec.env_key, "").strip():
+                value = _PARSER_BY_TYPE[spec.py_type](spec.env_key, invalid_removed)
+                source = f"env:{spec.env_key}"
+            setattr(c, spec.name, default if value is invalid_removed else value)
+            if value is invalid_removed:
+                config_sources[spec.name] = "invalid_removed"
+            elif yaml_supported and (source != "default" or spec.py_type is int):
+                config_sources[spec.name] = source
 
         c.ignored_config_yaml_lcm_keys = _ignored_lcm_config_yaml_keys(cfg_yaml, env=env)
 
@@ -2187,18 +2236,10 @@ class LCMConfig:
             "LCM_SUMMARY_PROMPT_VERSION", c.summary_prompt_version
         )
         if c.summary_prompt_version not in (1, 2, 3, 4, 5):
-            warning = f"unsupported env LCM_SUMMARY_PROMPT_VERSION={c.summary_prompt_version!r} ignored; using 1"
-            c.summary_prompt_version, source = 1, "default"
+            warning = f"unsupported env LCM_SUMMARY_PROMPT_VERSION={c.summary_prompt_version!r} ignored; using 4"
+            c.summary_prompt_version, source = 4, "default"
         _record("summary_prompt_version", source, warning)
-        # #671 stub-first exit target; an out-of-range value falls back to the built-in target with a warning.
-        c.stub_first_exit_target_ratio, source, warning = _parse_float_env_with_source(
-            "LCM_STUB_FIRST_EXIT_TARGET_RATIO", c.stub_first_exit_target_ratio
-        )
-        if not 0 <= c.stub_first_exit_target_ratio <= 1:
-            warning = (f"invalid env LCM_STUB_FIRST_EXIT_TARGET_RATIO={c.stub_first_exit_target_ratio!r} ignored "
-                       "(must be >= 0 and <= 1)")
-            c.stub_first_exit_target_ratio, source = LCMConfig.stub_first_exit_target_ratio, "default"
-        _record("stub_first_exit_target_ratio", source, warning)
+        c.summary_input_stamps = c.summary_prompt_version == 4  # An explicit override is parsed below.
         fill_key = "LCM_EMBEDDING_REQUEST_FILL"
         c.embedding_request_fill, source, warning = _parse_float_env_with_source(
             fill_key, c.embedding_request_fill
@@ -2222,7 +2263,7 @@ class LCMConfig:
 
         # Every other scalar LCM_* override is applied uniformly from the spec.
         for spec in ENV_FIELD_SPECS:
-            if spec.name in _SOURCE_TRACKED_ENV_FIELDS:
+            if spec.removed or spec.name in _SOURCE_TRACKED_ENV_FIELDS:
                 continue
             parser = _PARSER_BY_TYPE[spec.py_type]
             default = getattr(c, spec.name)
@@ -2266,33 +2307,7 @@ class LCMConfig:
                 "LCM_SUMMARY_PROMPT_VERSION 4 and 5 expect LCM_SUMMARY_INPUT_STAMPS=true; "
                 "without it the summariser is not told the current date"
             )
-        if c.summary_citation_dates and (
-            not c.summary_coverage_line or not c.summary_input_stamps or c.summary_prompt_version not in (4, 5)
-        ):
-            config_source_warnings.append(
-                "LCM_SUMMARY_CITATION_DATES has no effect unless LCM_SUMMARY_COVERAGE_LINE=true, "
-                "LCM_SUMMARY_INPUT_STAMPS=true and LCM_SUMMARY_PROMPT_VERSION is 4 or 5"
-            )
 
-        # Validate after the scalar loop so the configured survival reserve is available.
-        defer_key = "LCM_TURN_START_DEFER_CEILING"
-        if defer_key in env:
-            warning_count = len(config_source_warnings)
-            c.turn_start_defer_ceiling = _parse_turn_start_defer_ceiling(
-                env[defer_key], c, f"env {defer_key}", config_source_warnings,
-            )
-            source = f"env:{defer_key}" if len(config_source_warnings) == warning_count else "default"
-            _record("turn_start_defer_ceiling", source)
-
-        c.recall_delivery_unit = c.recall_delivery_unit.strip().lower()
-        if c.recall_delivery_unit not in ("hits", "session"):
-            c.recall_delivery_unit = "hits"
-        c.recall_delivery_order = c.recall_delivery_order.strip().lower()
-        if c.recall_delivery_order not in ("score", "time"):
-            c.recall_delivery_order = "score"
-        c.recall_hide_copies = c.recall_hide_copies.strip().lower()
-        if c.recall_hide_copies not in ("off", "all"):
-            c.recall_hide_copies = "off"
         c.survival_fit_notice = c.survival_fit_notice.strip().lower()
         if c.survival_fit_notice not in ("chat", "log"):
             c.survival_fit_notice = "chat"
@@ -2306,17 +2321,13 @@ class LCMConfig:
                 _record("recall_summary_event_time", source)
             else:
                 _record("recall_summary_event_time", "default",
-                        f"invalid {source[len('config_yaml:'):]}={raw!r} ignored; using false")
+                        f"invalid {source[len('config_yaml:'):]}={raw!r} ignored; using true")
 
         # Pattern-list overrides carry a source sidecar and stay explicit.
         raw_sensitive_patterns = lcm_env_get("LCM_SENSITIVE_PATTERNS")
         if raw_sensitive_patterns is not None:
             c.sensitive_patterns = _parse_pattern_list(raw_sensitive_patterns)
             c.sensitive_patterns_source = "env"
-        raw_summary_fallback_models = lcm_env_get("LCM_SUMMARY_FALLBACK_MODELS")
-        if raw_summary_fallback_models is not None:
-            c.summary_fallback_models = _parse_pattern_list(raw_summary_fallback_models)
-
         raw_max_age = lcm_env_get("LCM_EMPTY_LIFECYCLE_GC_MAX_AGE_HOURS")
         if raw_max_age is not None:
             try:
@@ -2353,3 +2364,19 @@ class LCMConfig:
         c.config_sources = config_sources
         c.config_source_warnings = config_source_warnings
         return c
+
+
+_REMOVED_SETTINGS_WARNED: set[str] = set()
+
+
+def warn_removed_settings(config: LCMConfig) -> None:
+    """Log each removed setting with a non-default or invalid value once per process."""
+    for spec in ENV_FIELD_SPECS:
+        if not spec.removed or spec.env_key in _REMOVED_SETTINGS_WARNED:
+            continue
+        value = getattr(config, spec.name)
+        if isinstance(value, str):
+            value = value.strip().lower()
+        if value != getattr(type(config), spec.name) or config.config_sources.get(spec.name) == "invalid_removed":
+            _REMOVED_SETTINGS_WARNED.add(spec.env_key)
+            logger.warning("%s was removed in %s and has no effect", spec.env_key, spec.removed)

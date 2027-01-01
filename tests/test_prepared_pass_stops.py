@@ -5,7 +5,7 @@ import random
 import pytest
 
 from hermes_lcm import compaction, leaf_prep, tokens
-from hermes_lcm.dag import SummaryNode
+from hermes_lcm.dag import CondensationPublicationRejected, SummaryNode
 from tests.test_787_slice1_background_leaf_prep import SUMMARY, _crossing_view, _frontier, _turn_end, _view
 from tests.test_787_slice1_background_leaf_prep import _isolated as _isolated
 from tests.test_787_slice1_background_leaf_prep import provider as provider
@@ -14,7 +14,7 @@ from tests.test_promote_before_condensation import _prepare, _trace
 from tests.test_promote_before_condensation import clock as clock
 from tests.test_promote_before_condensation import sweep as sweep
 
-ON = dict(background_merge_prep_enabled=True, depth_target_ratio=0.3, proactive_recall_enabled=False)
+ON = dict(background_merge_prep_enabled=True, depth_target_ratio=0.3)
 
 
 def _set_target(engine, times):
@@ -62,7 +62,7 @@ def test_a_pass_with_prepared_leaves_ends_without_a_call(ready, caplog):
     assert [(row["role"], row["content"]) for row in result][-len(kept):] == kept
     assert result[-3]["tool_calls"] == [call] and result[-2]["tool_call_id"] == call["id"]
     status = engine._last_threshold_full_sweep
-    line = leaf_prep.levels(engine.threshold_tokens, engine.context_length, engine._working_leaf_chunk_tokens(0))[1]
+    line = leaf_prep.levels(engine.threshold_tokens, engine.context_length, engine._working_leaf_chunk_tokens())[1]
     assert status["stop_reason"] == "prepared_leaves_promoted" and status["status"] == "completed"
     assert status["depth_target_met"] is False and status["prepared_stop_line_tokens"] == line
     assert status["depth_target_tokens"] < tokens.count_messages_tokens(result) <= line
@@ -73,18 +73,18 @@ def test_a_pass_with_prepared_leaves_ends_without_a_call(ready, caplog):
 
 @pytest.mark.parametrize("off", [
     {"background_merge_prep_enabled": False}, {"depth_target_ratio": 0.0}, {"background_leaf_prep_enabled": False}, {},
-    {"later_merge": True}, {"force": True},
-], ids=["no-merge-prep", "no-depth-target", "no-leaf-prep", "nothing-prepared", "only-merges-out-of-turn-prepared", "forced"])
+    {"later_merge": True},
+], ids=["no-merge-prep", "no-depth-target", "no-leaf-prep", "nothing-prepared", "only-merges-out-of-turn-prepared"])
 def test_the_rule_changes_nothing_elsewhere(sweep, monkeypatch, provider, clock, off):
     """The same chat with the rule and without it: calls, list, stored rows and summaries, status."""
-    seen, forced, later_merge = [], off.get("force", False), off.get("later_merge", False)
-    off = {key: value for key, value in off.items() if key not in ("force", "later_merge")}
+    seen, later_merge = [], off.get("later_merge", False)
+    off = {key: value for key, value in off.items() if key != "later_merge"}
     for rule in (True, False):
         clock.offset = 0
         engine = sweep(leaves=7, **{**ON, **off})
         _set_target(engine, 1.5)
         view = _crossing_view(engine)
-        if off or forced:
+        if off:
             engine.last_prompt_tokens = 55_000
             engine.ingest(view)
             engine._prepare_leaves_after_turn(view)
@@ -103,7 +103,7 @@ def test_the_rule_changes_nothing_elsewhere(sweep, monkeypatch, provider, clock,
             if not rule:
                 patch.setattr(engine, "_runs_on_prepared_work", lambda *_: False)
             events = _trace(patch, provider, clock, seconds=1)
-            result = _compress(engine, view, force=forced)
+            result = _compress(engine, view)
         nodes = [(node.node_id, node.depth, node.summary, node.source_ids) for node in engine._summary_frontier_nodes()]
         status = {key: value for key, value in engine._last_threshold_full_sweep.items() if key != "duration_ms"}
         seen.append({"calls": list(events), "list": result, "rows": [tuple(row) for row in _rows(engine)], "summaries": nodes,
@@ -124,17 +124,20 @@ def test_a_due_merge_waits_only_while_the_block_is_small(ready, times, merged):
         assert engine._last_threshold_full_sweep["stop_reason"] == "prepared_leaves_promoted"
 
 
-def test_with_one_prepared_leaf_the_pass_goes_on_to_the_stop_line_only(ready):
+def test_one_prepared_leaf_and_a_paid_call_continue_to_low_water(ready):
     engine, view, chain, events = ready(leaves=1, times=0.9)
-    _compress(engine, view)
-    calls = events.count("leaf")
-    assert events[0] == "promote" and calls and "condense" not in events
+    before = _rows(engine)
+    result = _compress(engine, view)
+    # Once the user waits, stopping after the first call would make the next turn wait again.
+    assert events[:3] == ["promote", "leaf", "leaf"]
     status = engine._last_threshold_full_sweep
-    assert status["stop_reason"] == "prepared_leaves_promoted" and status["leaf_passes"] == calls + 1
-    assert status["whole_prompt_tokens_after"] <= status["prepared_stop_line_tokens"]
+    assert status["stop_reason"] == "prepared_leaves_promoted"
+    assert tokens.count_messages_tokens(result) <= status["prepared_stop_line_tokens"]
+    assert _rows(engine) == before and result[-2:] == view[-2:]
+    assert all(f"node {node.node_id})]" in str(result) for node in engine._summary_frontier_nodes())
 
 
-def test_prepared_merges_are_used_and_bring_the_pass_under_the_line(ready):
+def test_prepared_merges_are_used_and_bring_the_pass_under_the_line(ready, caplog):
     """Three leaves alone leave the prompt above the line; the two merges behind them close the gap."""
     engine, view, chain, events = ready(leaves=3)
     nodes = engine._summary_frontier_nodes()
@@ -143,6 +146,50 @@ def test_prepared_merges_are_used_and_bring_the_pass_under_the_line(ready):
     _compress(engine, view)
     assert events[:3] == ["promote"] * 3 and "condense" not in events
     assert leaf_prep.status()["published_merges"] == 2
+    assert "LCM compaction work: merges_made=0 merges_ready=2 " in caplog.text
+
+
+@pytest.mark.parametrize(("failure", "reason"), [
+    (RuntimeError("disk full"), "condensation_error"),
+    *((CondensationPublicationRejected(name), name) for name in ("source_missing", "source_wrong_depth", "source_already_claimed")),
+], ids=lambda value: value if isinstance(value, str) else "")
+def test_a_prepared_merge_that_cannot_be_stored_makes_the_pass_partial(ready, monkeypatch, failure, reason):
+    engine, view, chain, events = ready(leaves=8)
+    _seed(engine, engine._summary_frontier_nodes()[:2])
+    add = engine._dag.add_node
+
+    def fail(node, *args, **options):
+        if node.depth:
+            raise failure
+        return add(node, *args, **options)
+
+    monkeypatch.setattr(engine._dag, "add_node", fail)
+    _compress(engine, view)
+    assert events == ["promote"] * len(chain)
+    status = engine._last_threshold_full_sweep
+    assert (status["stop_reason"], status["status"]) == (reason, "partial")
+    assert "prepared_stop_line_tokens" not in status and leaf_prep.status()["published_merges"] == 0
+
+
+def test_prepared_merges_that_reach_the_depth_target_say_so(ready, monkeypatch):
+    """The leaves alone end just above the target. The merge that is stored after them brings the estimate under it."""
+    estimates, target = [], None
+    for merges in (0, 0, 1):
+        engine, view, chain, events = ready(leaves=8, times=1.9)
+        reached = engine._depth_target_reached
+        monkeypatch.setattr(engine, "_depth_target_reached", lambda state, estimate=None, reached=reached: (
+            estimates.append(state.estimated_active_tokens + state.depth_load_addend) or reached(state, estimate)))
+        if target is not None:
+            engine._config.depth_target_ratio = target / engine.context_length
+        if merges:
+            _seed(engine, engine._summary_frontier_nodes()[:2])
+        _compress(engine, view)
+        status = engine._last_threshold_full_sweep
+        assert events == ["promote"] * len(chain)
+        assert (status["stop_reason"], status["depth_target_met"]) == (
+            ("depth_target_reached", True) if merges else ("prepared_leaves_promoted", False))
+        target = target or estimates[-1] - 10
+    assert leaf_prep.status()["published_merges"] == 1
 
 
 def test_a_time_stop_keeps_its_own_reason(ready, monkeypatch, clock):
@@ -163,7 +210,7 @@ def test_a_time_stop_keeps_its_own_reason(ready, monkeypatch, clock):
 
 
 @pytest.mark.parametrize(("change", "expected"), [
-    ({}, True), ({"forced": True}, False), ({"explicit_focus_topic": True}, False), ({"promoted_leaves": 0}, False),
+    ({}, True), ({"forced": True}, False), ({"forced": True, "typed_on_prepared": True}, True), ({"focus_topic": "plan"}, False), ({"promoted_leaves": 0}, False),
     ({"prep_enabled": False}, False), ({"depth_target_tokens": 0}, False),
 ])
 def test_which_passes_the_rule_is_for(ready, change, expected):
@@ -185,8 +232,8 @@ def test_where_merges_of_any_depth_are_taken(ready, monkeypatch, chain, force):
     nodes = engine._summary_frontier_nodes()
     _seed(engine, nodes[:2])
     _compress(engine, view, force=force)
-    assert steps and set(steps) == {chain and not force}
-    assert len(steps) == (2 if chain and not force else 1)
+    assert steps and set(steps) == {chain}
+    assert len(steps) == (2 if chain else 1)
     assert max(savings) > 0  # what the prepared merge saved counts before the estimate has it
 
 
@@ -197,17 +244,16 @@ def test_a_compaction_with_a_topic_goes_on(ready):
     assert {"leaf", "condense"} & set(events)
 
 
-@pytest.mark.parametrize(("target", "recall", "saved", "enough"), [
+@pytest.mark.parametrize(("target", "addend", "saved", "enough"), [
     (10_000, 0, 0, True), (10_000, 1_001, 0, False), (10_000, 1_001, 1, True), (10_000, 0, -5_000, True),
     (90_000, 40_000, 0, True),
 ])
-def test_what_is_low_enough(ready, target, recall, saved, enough):
-    """The line is the low water, or the depth target when that is higher; what recall may add counts."""
+def test_what_is_low_enough(ready, target, addend, saved, enough):
+    """The line is the low water, or the depth target when that is higher; the current load addend counts."""
     engine, view, chain, events = ready()
-    engine._config.proactive_recall_enabled, engine._config.proactive_recall_budget_tokens = bool(recall), recall
-    line = leaf_prep.levels(engine.threshold_tokens, engine.context_length, engine._working_leaf_chunk_tokens(0))[1]
+    line = leaf_prep.levels(engine.threshold_tokens, engine.context_length, engine._working_leaf_chunk_tokens())[1]
     state = compaction._CompressionState(
-        promoted_leaves=1, prep_enabled=True, depth_target_tokens=target, estimated_active_tokens=int(line) - 1_000)
+        promoted_leaves=1, prep_enabled=True, depth_target_tokens=target, depth_load_addend=addend, estimated_active_tokens=int(line) - 1_000)
     assert engine._prepared_work_is_enough(state, saved=saved) is enough
     assert state.prep_stop_line == (max(line, target) if enough else 0)
 

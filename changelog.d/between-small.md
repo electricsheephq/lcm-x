@@ -6,8 +6,6 @@
   the settings that help. Before, they said "failing" and named a command that is refused there.
 - Fix: the note that the package for search by meaning is missing no longer says "English only" and "about 120 MB" to a person who
   chose another local model. It names that model, and it also comes after a question in non-Latin letters then.
-- Fix: with session delivery (`LCM_RECALL_DELIVERY_UNIT=session`), the description of `lcm_recall` also tells the agent what
-  `incomplete` means and that saved tool outputs are searched by `lcm_grep`.
 - Fix: a search between two dates no longer moves what you said yesterday to the end because the assistant repeated it word for word
   today. A message counts as still in the agent's view only when it came from the same speaker.
 - Fix: `lcm_grep` over other chats also looks into saved tool outputs when a message holds only one of several Chinese, Japanese or

@@ -178,7 +178,7 @@ def test_refused_chain_preserves_foreground_fallback(sweep, monkeypatch, provide
 
 @pytest.mark.parametrize(("ratio", "stop_reason"), [(0.0, "prepared_leaves_promoted"), (0.74, "depth_target_reached")])
 def test_promotion_stop_points(sweep, monkeypatch, provider, clock, ratio, stop_reason, _isolated):
-    engine = sweep(leaves=8, depth_target_ratio=ratio, proactive_recall_enabled=False)
+    engine = sweep(leaves=8, depth_target_ratio=ratio)
     view = _view(110)
     chain = _prepare(engine, view, 8)
     events = _trace(monkeypatch, provider, clock, seconds=0)
@@ -234,7 +234,7 @@ def test_prioritized_leaves_keep_rc1_condensation_admission(
 
 @pytest.mark.parametrize("ratio", [0.3, 0.5])
 def test_promotions_do_not_open_pre_leaf_depth_catchup(sweep, monkeypatch, provider, clock, ratio):
-    engine = sweep(leaves=2, depth_target_ratio=ratio, proactive_recall_enabled=False)
+    engine = sweep(leaves=2, depth_target_ratio=ratio)
     view = _view(110)
     _prepare(engine, view, 2)
     events = _trace(monkeypatch, provider, clock, seconds=45)
@@ -255,52 +255,6 @@ def test_promotions_do_not_open_pre_leaf_depth_catchup(sweep, monkeypatch, provi
     assert condensation_walls == [(0, 45)]
     assert engine._last_threshold_full_sweep["pre_leaf_condensation_passes"] == 1
     assert events[:3] == ["promote", "promote", "condense"]
-
-
-def test_decision_extraction_keeps_rc1_order(sweep, monkeypatch, provider, clock):
-    engine = sweep(leaves=1, extraction_enabled=True)
-    view = _view(110)
-    _prepare(engine, view, 1)
-    events = _trace(monkeypatch, provider, clock, seconds=5)
-    monkeypatch.setattr(engine_module, "extract_before_compaction", lambda **kwargs: events.append("extract"))
-    monkeypatch.setattr(compaction, "_THRESHOLD_FULL_SWEEP_MAX_PASSES", 4)
-    _seed_estimate(engine, 25)
-
-    engine.compress(view, current_tokens=55_000)
-
-    assert events == ["condense"] * 3 + ["extract", "promote", "extract", "leaf"]
-
-
-def test_prioritized_leaves_still_schedule_assertions(sweep, monkeypatch, provider, clock):
-    engine = sweep(assertion_extraction_enabled=True)
-    view = _view(110)
-    chain = _prepare(engine, view, 3)
-    events = _trace(monkeypatch, provider, clock, seconds=(25, 40))
-    _seed_estimate(engine, 25)
-    scheduled = []
-
-    def schedule(messages):
-        events.append("schedule")
-        scheduled.append(engine._get_store_ids_for_messages(messages))
-
-    monkeypatch.setattr(engine, "_schedule_pre_compaction_assertions", schedule)
-    engine.compress(view, current_tokens=55_000)
-
-    assert events == ["schedule", "promote"] * 3 + ["condense", "condense"]
-    assert scheduled == [list(leaf.covered_store_ids) for leaf in chain]
-
-
-def test_prepared_leaf_outside_prioritized_promotion_still_extracts(sweep, monkeypatch, provider, clock):
-    engine = sweep(leaves=1, extraction_enabled=True)
-    view = _view(110)
-    _prepare(engine, view, 1)
-    engine._config.threshold_full_sweep_enabled = False
-    events = _trace(monkeypatch, provider, clock, seconds=5)
-    monkeypatch.setattr(engine_module, "extract_before_compaction", lambda **kwargs: events.append("extract"))
-
-    engine.compress(view, current_tokens=55_000)
-
-    assert events[:2] == ["extract", "promote"]
 
 
 def test_pre_leaf_warning_still_includes_condensation_after_promotions(

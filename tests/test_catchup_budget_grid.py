@@ -103,13 +103,13 @@ def _g2_cells() -> list[dict]:
                                   "window": 1_000_000, "pre": 37, "estimate": call, "call": call, "delta": delta,
                                   "finalize": 32, "chunk": chunk, "raw_tokens": backlog + 40_000,
                                   "over_tokens": backlog, "passes": 40, "until_drained": True, "growth_turns": 0,
-                                  "turn_gap": 60, "prefix": "none", "settings": {"dynamic_leaf_chunk_enabled": False},
+                                  "turn_gap": 60, "prefix": "none", "settings": {},
                                   "strict": backlog == 320_000 and chunk == 24_000 and delta == 0})
     # nine tiny leaves drain the backlog: the base stores one per pass
     cells.append({"group": "G2", "id": "g2-nine-tiny-leaves", "window": 1_000_000, "pre": 37, "estimate": 40,
                   "call": 40, "delta": 0, "finalize": 32, "chunk": 4_000, "raw_tokens": 40_000 + 31_000,
                   "over_tokens": 31_000, "passes": 40, "until_drained": True, "growth_turns": 0, "turn_gap": 60,
-                  "prefix": "none", "settings": {"dynamic_leaf_chunk_enabled": False}, "strict": True})
+                  "prefix": "none", "settings": {}, "strict": True})
     return cells
 
 
@@ -141,7 +141,7 @@ def _depth_cells() -> list[dict]:
     return [{"group": "D", "id": "d-depth0-past-100", "window": 200_000, "pre": 0, "estimate": None, "call": 2,
              "delta": 0, "finalize": 32, "chunk": 1_500, "row_tokens": 250, "raw_tokens": 120_000,
              "over_tokens": 10_000, "growth_tokens": 20_000, "passes": 16, "turn_gap": 60, "prefix": "none",
-             "settings": {"dynamic_leaf_chunk_enabled": False, "summary_prefix_target_tokens": 50_000_000}}]
+             "settings": {"summary_prefix_target_tokens": 50_000_000}}]
 
 
 ISSUE_2896 = "issue 2896"

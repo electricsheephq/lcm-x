@@ -2,7 +2,7 @@
 
 Uses the real-host interpreter discovery/PluginManager fixture pattern from
 test_real_plugin_manager_identity; no host or engine lifecycle methods are faked.
-Only network access and provider construction are blocked. The pending tail models
+The CLI and agent share a local writer. The gateway case drives the real /new handler. The pending tail models
 an interrupted turn: Hermes has persisted it, but post_llm_call has not ingested it.
 """
 
@@ -49,18 +49,27 @@ _PROBE = textwrap.dedent(r'''
     ]
     cli = HermesCLI(model="test/model", api_key="synthetic-test-key", provider="openrouter",
                     base_url="https://openrouter.ai/api/v1", toolsets=[])
-    db = cli._session_db
-    assert isinstance(db, SessionDB)
+    # A gateway-backed CLI queues writes to a separate process. Give both sides the real local store instead.
+    db = cli._session_db = SessionDB(db_path=home / "state.db")
+    if not hasattr(db, "get_resume_conversations"):
+        from agent.agent_init_session import stand_in_interface
+        from hermes_cli.gateway_session_store import SurfaceLabelReader
+        reader = SurfaceLabelReader(stand_in_interface(db))
+        db.get_resume_conversations = reader.get_resume_conversations
+        db.assert_resume_safe = reader.assert_resume_safe
     if mode == "resume-process":
         cli.session_id = (home / "original-id").read_text()
     sid = cli.session_id
-    with patch("agent.process_bootstrap.OpenAI"):
-        agent = AIAgent(
-            api_key="synthetic-test-key", base_url="https://openrouter.ai/api/v1",
-            model="test/model", quiet_mode=True, session_db=db, session_id=sid,
-            skip_context_files=True, skip_memory=True, skip_background_review=True,
-            enabled_toolsets=[], platform="cli",
-        )
+    def make_agent(session):
+        with patch("agent.process_bootstrap.OpenAI"):
+            return AIAgent(
+                api_key="synthetic-test-key", base_url="https://openrouter.ai/api/v1",
+                model="test/model", quiet_mode=True, session_db=db, session_id=session,
+                skip_context_files=True, skip_memory=True, skip_background_review=True,
+                enabled_toolsets=[], platform="cli",
+            )
+
+    agent = make_agent(sid)
     cli.agent = agent
     agent._ensure_db_session()
     engine = agent.context_compressor
@@ -86,6 +95,38 @@ _PROBE = textwrap.dedent(r'''
                                            conversation_history=previous)
         post_turn(cli.conversation_history)
 
+    def gateway_new():
+        import asyncio, threading
+        from types import SimpleNamespace as NS
+        from unittest.mock import AsyncMock, MagicMock
+        from gateway.config import Platform
+        from gateway.run import GatewayRunner
+
+        # Play the route and an idle gateway around the real cached agent, teardown and plugin hooks.
+        key = "agent:main:local:dm:777"
+        source = NS(platform=Platform.LOCAL, user_id="777", chat_id="777", profile=None)
+        event = NS(source=source, accept_interrupt=MagicMock(), get_command_args=lambda: "")
+        runner = object.__new__(GatewayRunner)
+        runner._agent_cache, runner._agent_cache_lock = {key: (agent, None)}, threading.Lock()
+        runner._session_key_for_source = lambda source: key
+        runner._hm_stop_owner_turn = AsyncMock()
+        runner._invalidate_session_run_generation = runner._release_running_agent_state = MagicMock()
+        runner._clear_conversation_scope = MagicMock()
+        runner._reset_notice_session_info = runner._telegram_topic_new_header = lambda source: ""
+        runner._is_telegram_topic_lane = lambda source: False
+        runner._deliver_session_end_messages = AsyncMock()
+        runner.hooks = NS(emit=AsyncMock())
+        runner.session_store = MagicMock()
+        runner.session_store._entries = {key: NS(session_id=sid)}
+        runner.session_store._profile_home_for_key.return_value = home
+        runner._sessions = {}
+        runner.session_store.reset_session.return_value = NS(session_id="fresh-session")
+        agent._session_messages = history
+        asyncio.run(runner._handle_reset_command(event))
+        runner.session_store.reset_session.assert_called_once_with(key)
+        assert key not in runner._agent_cache
+        return runner.session_store.reset_session.return_value.session_id
+
     if mode == "resume-process":
         assert cli._load_resumed_history_late()
         loaded = [(m["role"], m["content"]) for m in cli.conversation_history]
@@ -105,7 +146,8 @@ _PROBE = textwrap.dedent(r'''
             db.create_session(session_id="other-session", source="cli", model="test/model")
             db.append_message("other-session", "user", "other question")
             db.append_message("other-session", "assistant", "other answer")
-        locker = sqlite3.connect(str(engine._store.db_path), isolation_level=None)
+        # The gateway runs the end hook (and the log handler that releases this lock) on a worker.
+        locker = sqlite3.connect(str(engine._store.db_path), isolation_level=None, check_same_thread=mode != "gateway")
         locker.execute("BEGIN IMMEDIATE")
         skipped = []
         class ReleaseAfterSkip(logging.Handler):
@@ -119,7 +161,9 @@ _PROBE = textwrap.dedent(r'''
             # Release only once the real short timeout has failed the atomic append.
             # This lets the subsequent /new reset use its normal connection
             # timeout, without accidentally testing the reset-contention path.
-            if mode == "new":
+            if mode == "gateway":
+                fresh = gateway_new()
+            elif mode == "new":
                 cli.new_session(silent=True)
             elif mode == "resume":
                 agent.commit_memory_session(history)
@@ -136,6 +180,17 @@ _PROBE = textwrap.dedent(r'''
                   "host": [(m["role"], m["content"]) for m in db.get_messages_as_conversation(sid)],
                   "warning": [line for line in log.getvalue().splitlines()
                               if "raw-message ingest skipped" in line]}
+        if mode == "gateway":
+            # A sibling engine's first bind retries the old batch. Inspect both sessions before shutdown.
+            old = engine
+            agent = make_agent(fresh)
+            agent._ensure_db_session()
+            engine = agent.context_compressor
+            assert engine.name == "lcm-x" and engine is not old and fresh != sid
+            cli.conversation_history = []
+            later_turn()
+            result["after_other_work"], result["fresh"] = stored(sid), stored(fresh)
+            old.shutdown()
         if mode in ("new", "resume"):
             assert cli.session_id != sid
             later_turn()
@@ -243,3 +298,11 @@ def test_process_exit_without_resume_retains_tail_in_lcm_store(real_host):
 def test_atexit_without_explicit_engine_shutdown_retains_tail(real_host):
     result = real_host("exit-only")
     assert _pairs(result["after_process_exit"]) == EXPECTED
+
+
+def test_gateway_new_recovers_the_interrupted_turn_once(real_host):
+    result = real_host("gateway")
+    assert [tuple(row) for row in result["host"]] == EXPECTED
+    assert result["after_skip"] == result["prefix"] == result["after_other_work"][:2]
+    assert _pairs(result["after_other_work"]) == EXPECTED
+    assert _pairs(result["fresh"]) == LATER

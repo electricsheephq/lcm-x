@@ -9,6 +9,7 @@ from hermes_lcm.config import LCMConfig
 from hermes_lcm.engine import LCMEngine
 from hermes_lcm.externalize import extract_externalized_refs, load_externalized_payload
 from hermes_lcm.tokens import count_messages_tokens
+from tests.old_form import without_spans
 from tests.test_host_uid_shadow import _state_db
 from tests.test_issue_2863_host_contract import force_char_estimate, host_rough
 
@@ -138,8 +139,8 @@ def test_objective_is_stored_once_after_in_place_compaction(
         durable = engine._durable_commit_proof_payload()
         assert durable["last_store_id"] == 17
         if not tight_fit_host:
-            assert [len(row["content"]) for row in live] == [48_368, 0, 1961, 0, 1961, 0, 1961, 0, 1961, 0,
-                                                            8423 if uids else 8403]
+            lengths = [len(row["content"]) for row in without_spans(live)]
+            assert lengths == [48_368, 0, 1961, 0, 1961, 0, 1961, 0, 1961, 0, 8423 if uids else 8403]
         assert live[0]["content"].startswith(PRESERVED + OBJECTIVE)
         assert live[0]["timestamp"] != objective["timestamp"]
         if uids:

@@ -98,6 +98,15 @@ def test_25_late_like_rows_after_lowercase_expansion(recall_engine):
         assert hit["content_offset"] + len(text) <= len(row)
 
 
+def test_answer_ready_keeps_a_short_like_row_whole(recall_engine):
+    content = "a" * 800 + "🚀" + "b" * 200
+    seed(recall_engine, [content])
+    payload = check_spans(recall_engine, recall(recall_engine, "🚀"))
+    hit, = payload["hits"]
+    assert hit["content"] == content
+    assert hit["content_offset"] == 0
+
+
 def test_oversized_like_query_keeps_start_and_snippet_in_hydration(recall_engine):
     query = "🦄" + "x" * 2599
     seed(recall_engine, ["padding " * 400 + query + " tail" * 400])

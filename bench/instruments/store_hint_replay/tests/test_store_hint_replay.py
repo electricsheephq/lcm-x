@@ -24,6 +24,7 @@ from bench.instruments.store_hint_replay.hint import (  # noqa: E402
     count_readings,
     count_topics,
     terms,
+    tool_exclusions,
 )
 
 
@@ -120,6 +121,17 @@ def test_filter_before_limit_and_tool_names(db):
     db.execute("INSERT INTO session_lineage VALUES ('fixture-child','foreground','compression')")
     _, (topic,) = hits(db, "quartz")
     assert set(topic.ids) == {*oldest, unrelated}
+
+
+@pytest.mark.parametrize("name", ["lcm_retrieve", "mcp_lcm-x_lcm_retrieve", "mcp__lcm-x__lcm_retrieve"])
+def test_own_answers_are_known_by_every_name_hermes_gives_them(db, name):
+    session = "own-answers"
+    add(db, "", role="assistant", calls=json.dumps([{"id": "call", "function": {"name": name}}]), session=session)
+    named = add(db, "quartz", role="tool", tool=name, session=session)
+    inferred = add(db, "quartz", role="tool", call="call", session=session)
+    other = add(db, "quartz", role="tool", tool="mcp__lcm-x__external_lookup", session=session)
+    found = dict(tool_exclusions(db))
+    assert found[named] == found[inferred] == "LCM tool" and found[other] == "unmatched tool"
 
 
 def test_hidden_copy_exclusion(db):

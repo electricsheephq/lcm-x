@@ -25,7 +25,7 @@ jobs:
   workflow-lint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install actionlint
         # Shared shard steps below use GitHub Actions' YAML anchor support.
@@ -38,7 +38,7 @@ jobs:
   lint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 2  # the golden-outcome gate compares the PR's merge commit with its first parent
 
@@ -76,7 +76,7 @@ jobs:
         shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
 
     steps: &test-shard-steps
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -179,6 +179,12 @@ jobs:
               def on_session_end(self, session_id, messages):
                   pass
 
+              def reset_compaction_session(self):
+                  pass
+
+              def discard_pending_compaction_verdict(self):
+                  self.awaiting_real_usage_after_compression = False
+
               def on_session_reset(self):
                   self.compression_count = 0
                   self.last_prompt_tokens = 0
@@ -213,7 +219,7 @@ jobs:
       - name: Fetch the rollback-reader commits
         # The old-reader tests run these releases' code against a store the
         # current code wrote; under CI a missing commit fails them (#841).
-        run: git fetch --no-tags --depth=1 origin c36b46e3a7b1bff23cfa45fa117565ab8624441d f47b55e031b507b424ff5f480d8f2a80d358f1f0 6800cf45ad05280e6cf6fa9e1ad96c62b7132646 49e99a272d2d461e5c90732e7ef2bc20e96f0826 c67d7633d963a2ffd24cf90995189ee58e2f88c7 709099b3a397a7893a7abae8802ebe7bf605f79e f3cc8de918ba14c21ae246099652762a26255554 849da257b52fc9833955928816dd1585184988b1 77b2b4f795fb6a4f84c55abf6d0441da4469971e 10407e12e33c1d7b09fe0e05141153555aec5d62 6260c31fbce11e4cd542878f1f6a37410d678ae8 f77d6ed98c8f2e896851b31720876e4c9d10f7b4 0ab1160716f1c5167d17885a92aaa1ed10b0919f
+        run: git fetch --no-tags --depth=1 origin c36b46e3a7b1bff23cfa45fa117565ab8624441d f47b55e031b507b424ff5f480d8f2a80d358f1f0 6800cf45ad05280e6cf6fa9e1ad96c62b7132646 49e99a272d2d461e5c90732e7ef2bc20e96f0826 c67d7633d963a2ffd24cf90995189ee58e2f88c7 709099b3a397a7893a7abae8802ebe7bf605f79e f3cc8de918ba14c21ae246099652762a26255554 849da257b52fc9833955928816dd1585184988b1 77b2b4f795fb6a4f84c55abf6d0441da4469971e 10407e12e33c1d7b09fe0e05141153555aec5d62 6260c31fbce11e4cd542878f1f6a37410d678ae8 f77d6ed98c8f2e896851b31720876e4c9d10f7b4 0ab1160716f1c5167d17885a92aaa1ed10b0919f cb808c27c740b1c6444316dcca2702ec13372917 54e43b8b1b9f5954de6bee78ed40714229873d5c
 
       - name: Fetch the busy-bar default-path baseline
         # tests/test_busy_bar_arms.py::test_default_unchanged runs this commit's busy-bar
@@ -314,7 +320,7 @@ jobs:
       matrix:
         python-version: ["3.12"]
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -373,7 +379,7 @@ jobs:
   bench-test-root:
     name: bench-test (${{ matrix.root }})
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -387,21 +393,20 @@ jobs:
           - bench/instruments/exact_rerun_rehearsal/tests
           - bench/instruments/store_hint_replay/tests
           - bench/instruments/memory_experiment/tests
+          - bench/instruments/month_run/tests
           - bench/instruments/gate_kit/tests
           - bench/instruments/history_card/tests
           - bench/instruments/history_card/rollup_card/tests
           - bench/instruments/long_results/tests
           - bench/instruments/quick_card/tests
           - bench/instruments/reliability
-          - bench/instruments/rollup_turn_cell/tests
-          - bench/instruments/s2_realclock/tests
           - bench/instruments/scale389/tests
           - bench/scoreboard
           - bench/tools/tests
     env:
       HF_HUB_OFFLINE: "1"
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -438,7 +443,7 @@ jobs:
     if: always()
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -454,14 +459,14 @@ jobs:
           python scripts/ci/check_tests_ran.py
           --junit reports/test-{3.11,3.12,3.13,3.14}/shard-{1,2,3,4,5,6,7,8,9,10,11,12}/main.xml
           reports/test-{3.11,3.12,3.13,3.14}/privacy.xml
-          reports/bench-{aml,fmp-tests,instruments-local_catchup-tests,instruments-compaction_probe,instruments-compaction_probe-track_s-decision-tests,instruments-compaction_probe-track_s-scorer-tests,instruments-exact_rerun_rehearsal-tests,instruments-gate_kit-tests,instruments-history_card-tests,instruments-history_card-rollup_card-tests,instruments-quick_card-tests,instruments-reliability,instruments-rollup_turn_cell-tests,instruments-s2_realclock-tests,instruments-scale389-tests,instruments-store_hint_replay-tests,scoreboard,tools-tests,instruments-long_results-tests,instruments-memory_experiment-tests}.xml
+          reports/bench-{aml,fmp-tests,instruments-local_catchup-tests,instruments-compaction_probe,instruments-compaction_probe-track_s-decision-tests,instruments-compaction_probe-track_s-scorer-tests,instruments-exact_rerun_rehearsal-tests,instruments-gate_kit-tests,instruments-history_card-tests,instruments-history_card-rollup_card-tests,instruments-quick_card-tests,instruments-reliability,instruments-scale389-tests,instruments-store_hint_replay-tests,scoreboard,tools-tests,instruments-long_results-tests,instruments-memory_experiment-tests,instruments-month_run-tests}.xml
           --sharded reports/test-{3.11,3.12,3.13,3.14}
 
   session-end-attribution-cost:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0

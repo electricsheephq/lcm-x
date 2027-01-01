@@ -17,6 +17,7 @@ from hermes_lcm import recent, rollup_builder, store
 from hermes_lcm.command import _embedding_warmup_text, chunk_message
 from hermes_lcm.db_bootstrap import join_background_stem_backfills
 from hermes_lcm.embedding_maintenance import incremental_embedding_state
+from hermes_lcm.summary_stamps import without_span
 from tests.behaviour.voyage_stub import FakeClock, VoyageStub
 from tests.harness import (
     ScriptedSummarizer, assistant, call, engine_context, host_call, pin_char_counter, prose, stored_rows, tool, user,
@@ -130,7 +131,7 @@ def _compact(engine, clock, summary_replies):
     assert all(node.source_type == "nodes" for node in merged)
     leaf_levels = [engine._dag.get_node_provenance(node.node_id)["escalation_level"] for node in leaves]
     assert set(leaf_levels) == {1}, leaf_levels
-    assert Counter(node.summary for node in leaves) == Counter(summary_replies["leaf"])
+    assert Counter(without_span(node.summary) for node in leaves) == Counter(summary_replies["leaf"])
     for fact in FACTS:
         assert any(fact in node.summary for node in leaves), (fact, nodes)
     assert any(DAY_ONE_FACTS[0] in node.summary for node in merged)
@@ -266,6 +267,8 @@ def _reports_degradation(key, value, path):
             "ready",          # lcm_recent
             "pass",           # lcm_status
         )
+    if path == "background_leaf_prep" and key == "rejected" and isinstance(value, dict):
+        return any(value.values())  # A visible table of zero counters is healthy.
     if path == "temporal_rollups" and key == "oldest_stale_age_seconds":
         return False  # The rollup counts are fixed by the fixture. The age comes from the real clock.
     if path == "preset_suggestion.provenance.metric_summary":
@@ -366,7 +369,6 @@ def _assert_health(responses, rows, nodes):
     assert status["session_id"] == SESSION and status["store"]["messages"] == len(rows)
     assert status["dag"]["total_nodes"] == len(nodes)
     assert status["last_compression_status"] == "compacted", status["last_compression_status"]
-    assert status["proactive_recall"]["timeout"] == 0
     sweep = status["threshold_full_sweep"]
     assert sweep["summary_prefix_tokens_after"] <= sweep["summary_prefix_target_tokens"], sweep
     inspect = responses["lcm_inspect"]
@@ -395,7 +397,7 @@ def test_all_tools_after_compaction(tmp_path, monkeypatch):
 
     def summarize(prompt, _max_tokens, **_kwargs):
         source = prompt.split("\nCONTENT:\n", 1)[1]
-        if source.startswith(("[USER]:", "[ASSISTANT]:", "[TOOL RESULT ")):
+        if source.startswith(("[USER]:", "[ASSISTANT]:", "[TOOL RESULT ")) or " · #" in source.splitlines()[0]:
             kind = "leaf"
         elif source.startswith("[Summary node "):
             kind = "daily rollup"

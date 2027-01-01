@@ -43,7 +43,12 @@ def test_changed_existing_default_moves_fingerprint(canonical, monkeypatch):
 def test_scenario_override_is_visible(canonical):
     assert canonical.value(LCMConfig(fresh_tail_count=2)) == {
         "__trace_config__": 1, "fresh_tail_count": 2,
+        "background_leaf_prep_enabled": True, "background_merge_prep_enabled": True,
+        "background_leaf_prep_max_calls": 12, "depth_target_ratio": 0.6, "leaf_chunk_tokens": 40_000,
         "local_days": None,
+        "recall_summary_event_time": True,
+        "summary_prompt_version": 4,
+        "summary_input_stamps": True,
         "ollama_base_url": "http://127.0.0.1:11434",
         "rollup_from_first_level": None,
         "rollup_paged_read_enabled": True,
@@ -61,8 +66,9 @@ def test_baseline_lists_every_config_field():
     That changes no golden (a field at its baseline default is omitted), and a later change to
     that default then moves the fingerprint instead of tracking the live default silently.
     """
-    from tests.behaviour.trace_config import BASELINE
-    fields = {field.name for field in dataclasses.fields(LCMConfig)}
-    missing, stale = sorted(fields - set(BASELINE["defaults"])), sorted(set(BASELINE["defaults"]) - fields)
+    from tests.behaviour.trace_config import BASELINE, REMOVED_FIELDS
+    fields = {field.name for field in dataclasses.fields(LCMConfig)} - REMOVED_FIELDS
+    pinned = set(BASELINE["defaults"]) - REMOVED_FIELDS
+    missing, stale = sorted(fields - pinned), sorted(pinned - fields)
     assert not missing and not stale, (
         f"update tests/fixtures/trace_config_baseline.json: add {missing} at their defaults, remove {stale}")

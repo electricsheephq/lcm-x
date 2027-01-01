@@ -249,7 +249,7 @@ def test_dev_posture_covers_every_tool_despite_disabled_tools_env(tmp_path):
     assert "Registry coverage: `COMPLETE`" in receipt
     assert "Missing matrix rows: `none`" in receipt
     assert "Unexpected scenario rows: `none`" in receipt
-    assert receipt.count("| local | `lcm_") == 17
+    assert receipt.count("| local | `lcm_") == 14
     assert "| local | `lcm_doctor` | PASS |" in receipt
     prepared_result = "PASS" if importlib.util.find_spec("fastembed") else "SKIP"
     assert f"| local | `lcm_doctor (prepared)` | {prepared_result} |" in receipt
@@ -331,6 +331,7 @@ def test_home_resolver_outside_out_blocks_before_engine_construction(tmp_path):
         "from types import ModuleType\n"
         "host = ModuleType('hermes_constants')\n"
         f"host.get_hermes_home = lambda: Path({str(outside)!r})\n"
+        "host.get_default_hermes_root = host.get_hermes_home\n"
         "sys.modules['hermes_constants'] = host\n"
         "def forbidden_engine(*args, **kwargs):\n"
         "    raise AssertionError('engine must not be constructed')\n"
@@ -477,7 +478,7 @@ def test_cloud_posture_blocks_non_product_cloud_provider(
 def test_cloud_default_matrix_and_privacy_batteries_use_separate_engines(tmp_path, monkeypatch):
     import json
 
-    from hermes_lcm import assertion_store, command, config, dag, embedding_provider, engine
+    from hermes_lcm import command, config, dag, embedding_provider, engine
     from hermes_lcm import ingest_protection, tools
     from tests.test_embedding_provider import _voyage_success
 
@@ -499,7 +500,7 @@ def test_cloud_default_matrix_and_privacy_batteries_use_separate_engines(tmp_pat
 
     monkeypatch.setattr(embedding_provider, "_default_http_transport", offline_transport)
     modules = {module.__name__.rsplit(".", 1)[-1]: module for module in (
-        assertion_store, command, config, dag, embedding_provider, engine, ingest_protection, tools,
+        command, config, dag, embedding_provider, engine, ingest_protection, tools,
     )}
     matrix_calls, battery_calls = [], []
     payload, privacy_corpus = phase_a._payload, phase_a._privacy_corpus
@@ -558,7 +559,7 @@ def test_cloud_default_matrix_and_privacy_batteries_use_separate_engines(tmp_pat
     assert matrix_db.parent.name.startswith("cloud-default-")
     assert calls[:len(registered)] == [(tool, matrix_db, None, False, False) for tool in registered]
     [(tool, misconfigured_db, setting, durable, catchup)] = calls[len(registered):]
-    assert (tool, setting, durable, catchup) == ("lcm_status", True, False, True)
+    assert (tool, setting, durable, catchup) == ("lcm_recall", True, False, True)
     assert misconfigured_db.parent.name.startswith("cloud-misconfiguration-")
     assert [settings for _, *settings in battery_calls] == [
         [True, False, False], [False, False, False], [True, True, False], [False, False, True],
@@ -752,11 +753,8 @@ def test_engine_threads_embedding_privacy_setting(tmp_path, privacy_setting, exp
 
     assert captured["sensitive_patterns_enabled"] is False
     assert captured["embedding_privacy_enabled"] is expected
-    # The all-tools matrix must expose all default-dormant tools.
-    assert captured["assertions_enabled"] is True
-    assert captured["adaptive_retrieval_enabled"] is True
-    assert captured["entities_enabled"] is True
-    assert len(phase_a.SCENARIOS - {"lcm_doctor (prepared)"}) == 16
+    # The matrix covers every registry tool.
+    assert len(phase_a.SCENARIOS - {"lcm_doctor (prepared)"}) == 13
     assert "lcm_doctor (prepared)" in phase_a.SCENARIOS
 
 

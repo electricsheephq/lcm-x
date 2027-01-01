@@ -184,7 +184,8 @@ LCM_RECALL = {
         "original content: verbatim excerpts get lcm_expand(store_id=...), current-session summary hits get "
         "lcm_expand(node_id=...), and cross-session summary hits get lcm_expand(node_id=..., session_id=...). "
         "A hit without event_time has stored: the day this message was stored; for imported chats the day it was written. "
-        "For a summary, stored is the day of its last message. "
+        "For summaries, event_time_start and event_time_end span known message times in UTC. "
+        "When present, stored is the day of the last message. "
         "Not for retrieving exact/verbatim text within a known time range — "
         "use lcm_grep(mode='full_text') for that. "
         + RECALL_SAVED_OUTPUTS_DESCRIPTION +
@@ -294,80 +295,13 @@ LCM_RECALL = {
     },
 }
 
-LCM_QUERY_STATE = {
-    "name": "lcm_query_state",
-    "description": (
-        "Query the opt-in V4 assertion sidecar for bounded, typed, source-cited state. "
-        "Use this when a question needs attributable current or historical facts, preferences, "
-        "recommendations, commitments, actions, or status. Every returned assertion includes an "
-        "exact message store_id, character span, and quote. Conflicting state is preserved rather "
-        "than resolved by recency. Returns status=disabled when assertions are not enabled."
-    ),
-    "parameters": {
-        "type": "object",
-        "properties": {
-            "subject_key": {
-                "type": "string",
-                "description": (
-                    "Required canonical assertion subject, for example user:self, "
-                    "assistant:self, person:alex, or project:apollo."
-                ),
-            },
-            "predicate_key": {
-                "type": "string",
-                "description": "Optional canonical lowercase dotted predicate filter.",
-            },
-            "kinds": {
-                "type": "array",
-                "items": {
-                    "type": "string",
-                    "enum": [
-                        "fact",
-                        "event",
-                        "preference",
-                        "recommendation",
-                        "commitment",
-                        "action",
-                        "status",
-                        "quotation",
-                    ],
-                },
-                "maxItems": 8,
-                "description": "Optional assertion-kind filter.",
-            },
-            "scope_key": {
-                "type": "string",
-                "description": "Optional exact canonical scope filter; empty means unscoped.",
-            },
-            "speaker_role": {
-                "type": "string",
-                "enum": ["system", "user", "assistant", "tool", "unknown"],
-                "description": "Optional exact source-message role filter.",
-            },
-            "as_of": {
-                "anyOf": [{"type": "number"}, {"type": "string"}],
-                "description": (
-                    "Optional historical knowledge/validity boundary as Unix seconds or a "
-                    "timezone-aware ISO 8601 timestamp."
-                ),
-            },
-            "limit": {
-                "type": "integer",
-                "description": "Maximum assertion rows (default 25, hard upper bound 50).",
-                "default": 25,
-            },
-        },
-        "required": ["subject_key"],
-    },
-}
-
 LCM_COMPUTE = {
     "name": "lcm_compute",
     "description": (
         "Execute a supported date, count, compatible-unit sum, directed/absolute "
-        "difference, ordering, or latest-state operation over exact cited LCM evidence. "
+        "difference, or ordering operation over exact cited LCM evidence. "
         "The operation is inferred from the question; this tool never calls a model. "
-        "Supply only exact message spans (or assertion IDs) whose values, units, labels, "
+        "Supply only exact message spans whose values, units, labels, "
         "keys, and dates are explicit in the cited evidence. Unsupported, incomplete, "
         "mixed-unit, conflicting, or unverifiable inputs fail closed to the ordinary "
         "evidence-only answer path."
@@ -400,10 +334,6 @@ LCM_COMPUTE = {
                 "items": {
                     "type": "object",
                     "properties": {
-                        "assertion_id": {
-                            "type": "string",
-                            "description": "Optional exact V4 assertion SHA-256 ID.",
-                        },
                         "store_id": {"type": "integer"},
                         "span_start": {"type": "integer"},
                         "span_end": {"type": "integer"},
@@ -453,7 +383,6 @@ LCM_COMPUTE = {
                                     "enum": [
                                         "explicit",
                                         "relative_to_session",
-                                        "derived_assertion",
                                         "unknown",
                                     ],
                                 },
@@ -711,14 +640,6 @@ LCM_COMPILE_EVIDENCE = {
                     },
                 },
             },
-            "persist_view": {
-                "type": "boolean",
-                "default": False,
-                "description": (
-                    "Default-off. Persist only validated high-value operational evidence "
-                    "as an exact-dependency query view in the same lcm.db."
-                ),
-            },
             "budgets": {
                 "type": "object",
                 "additionalProperties": False,
@@ -773,200 +694,25 @@ LCM_COMPILE_EVIDENCE = {
     },
 }
 
-LCM_RETRIEVE = {
-    "name": "lcm_retrieve",
-    "description": (
-        "Coordinate a bounded evidence-retrieval episode inside the current "
-        "answerer's existing tool turn. Start with a typed intent and named "
-        "evidence requirements, make at most three targeted calls to existing "
-        "LCM retrieval tools, then finish with exact selected refs and an optional "
-        "provider-neutral lcm_compute trace. The controller contains no model "
-        "client; dispatched retrieval tools retain their own provider behavior "
-        "and provenance. It never accepts benchmark metadata or persists final prose. It is "
-        "available only when LCM_ADAPTIVE_RETRIEVAL_ENABLED is true."
-    ),
-    "parameters": {
-        "type": "object",
-        "properties": {
-            "action": {
-                "type": "string",
-                "enum": ["start", "search", "finish", "status", "abandon"],
-            },
-            "retrieval_id": {
-                "type": "string",
-                "description": "Controller ID returned by the start action.",
-            },
-            "question": {
-                "type": "string",
-                "description": "The user's question, unchanged.",
-            },
-            "question_date": {
-                "type": "string",
-                "description": "Optional ISO date anchoring relative-time intent.",
-            },
-            "identity": {
-                "type": "object",
-                "additionalProperties": False,
-                "properties": {
-                    "intent_type": {"type": "string"},
-                    "operation": {
-                        "type": "string",
-                        "enum": [
-                            "evidence_only",
-                            "date_interval",
-                            "date_filter",
-                            "count_distinct",
-                            "sum",
-                            "difference",
-                            "order",
-                            "latest_fact",
-                        ],
-                    },
-                    "subject_key": {"type": "string"},
-                    "predicate_key": {"type": "string"},
-                    "role_key": {"type": "string"},
-                    "scope_key": {"type": "string"},
-                    "conversation_id": {"type": "string"},
-                    "unit": {"type": "string"},
-                    "distinct_policy": {"type": "string"},
-                    "time_mode": {
-                        "type": "string",
-                        "enum": ["none", "absolute", "relative"],
-                    },
-                    "question_anchor": {"type": "string"},
-                    "window_start": {"type": "string"},
-                    "window_end": {"type": "string"},
-                    "policy_version": {"type": "string"},
-                },
-                "required": ["intent_type"],
-            },
-            "requirements": {
-                "type": "array",
-                "minItems": 1,
-                "maxItems": 12,
-                "description": (
-                    "Required only for action=start. Use this exact top-level key; "
-                    "each item names one evidence slot and its exact-reference cardinality."
-                ),
-                "items": {
-                    "type": "object",
-                    "additionalProperties": False,
-                    "properties": {
-                        "slot_id": {"type": "string"},
-                        "description": {"type": "string"},
-                        "minimum_refs": {
-                            "type": "integer",
-                            "minimum": 1,
-                            "maximum": 40,
-                            "default": 1,
-                        },
-                    },
-                    "required": ["slot_id", "description"],
-                },
-            },
-            "missing_slot": {"type": "string"},
-            "tool": {
-                "type": "string",
-                "enum": [
-                    "lcm_recall",
-                    "lcm_recent",
-                    "lcm_query_state",
-                    "lcm_load_session",
-                    "lcm_expand",
-                ],
-            },
-            "tool_args": {"type": "object"},
-            "resolved_slots": {
-                "type": "array",
-                "maxItems": 12,
-                "items": {
-                    "type": "object",
-                    "additionalProperties": False,
-                    "properties": {
-                        "slot_id": {"type": "string"},
-                        "evidence_refs": {
-                            "type": "array",
-                            "minItems": 1,
-                            "maxItems": 40,
-                            "items": {"type": "string"},
-                        },
-                    },
-                    "required": ["slot_id", "evidence_refs"],
-                },
-            },
-            "selected_refs": {
-                "type": "array",
-                "minItems": 1,
-                "maxItems": 40,
-                "items": {"type": "string"},
-            },
-            "computation": {
-                "type": "object",
-                "additionalProperties": False,
-                "description": (
-                    "Optional only for action=finish. Every operand must copy the exact "
-                    "quote and either its assertion_id or its raw store_id/span offsets "
-                    "from evidence returned by this retrieval episode."
-                ),
-                "properties": {
-                    "operands": {
-                        "type": "array",
-                        "minItems": 1,
-                        "maxItems": 50,
-                        "items": {
-                            "type": "object",
-                            "additionalProperties": False,
-                            "properties": {
-                                "assertion_id": {"type": "string"},
-                                "store_id": {"type": "integer"},
-                                "span_start": {"type": "integer"},
-                                "span_end": {"type": "integer"},
-                                "quote": {"type": "string"},
-                                "value": {
-                                    "anyOf": [
-                                        {"type": "number"},
-                                        {"type": "string"},
-                                        {"type": "null"},
-                                    ],
-                                },
-                                "unit": {"type": "string"},
-                                "key": {"type": "string"},
-                                "label": {"type": "string"},
-                                "date": {"type": "string"},
-                                "occurrence_time": {"type": "object"},
-                            },
-                            "required": ["quote"],
-                            "anyOf": [
-                                {"required": ["assertion_id"]},
-                                {
-                                    "required": [
-                                        "store_id",
-                                        "span_start",
-                                        "span_end",
-                                    ]
-                                },
-                            ],
-                        },
-                    },
-                    "candidate_answer": {"type": "string"},
-                },
-                "required": ["operands"],
-            },
-        },
-        "required": ["action"],
-        "additionalProperties": False,
-    },
-}
-
 LCM_RECENT = {
     "name": "lcm_recent",
     "description": (
         "Read recent conversation history composed by UTC day. Closed days may use ready rollups. "
-        "The open day uses summaries and uncovered message handles. Newly composed sections name their "
+        "The open day uses summaries. Messages that a section's text lacks (in no summary yet, stored late, or in a "
+        "summary with another day) stand beside it with their own words in `messages` (store id, time, role; tool "
+        "calls by name, tool outputs as a count) as far as they fit; messages_left_out and messages_shortened count "
+        "what did not. An older section with nothing but messages in no summary yet names them in `uncovered` without "
+        "their words: open them. "
+        "Open one message or tool output with lcm_expand(store_id=...). "
+        "Newly composed sections name their "
         "input in source. Carried legacy rollup sections have kind, period_kind and period_start instead. "
-        "Coverage reports probe completeness, and ranges identify verified empty days or days without a "
-        "coverage result. When uncovered.load_rest is present, call the named tool with those values, "
-        "and follow next_cursor, to read the rest. "
+        "Coverage reports probe completeness, and ranges identify empty days or days without a "
+        "coverage result. If you need more than the answer shows and uncovered.load_rest is present, call the "
+        "named tool with those values, and follow next_cursor. "
+        "At the computer other_chats brings the other local chats of the period, elsewhere the earlier sessions of this "
+        "conversation, so this also answers in a new chat; "
+        "other_chats_note says what is not in it. An empty day means none in the chats looked at. "
+        "Read a chat without content, or with cut content, with its load_rest if it has one. "
         "If the answer has `incomplete`, some days were not read: ask once more, or for fewer days. "
         "If it is cut off again, tell the person which days are missing."
     ),
@@ -984,7 +730,7 @@ LCM_RECENT = {
             "scope": {
                 "type": "string",
                 "enum": ["conversation"],
-                "description": "Use the active conversation. Cross-session rollups are future work.",
+                "description": "The only value is conversation.",
                 "default": "conversation",
             },
             "limit": {
@@ -1169,8 +915,7 @@ LCM_EXPAND = {
             },
             "content_offset": {
                 "type": "integer",
-                "description": "Character offset used to continue an oversized raw message, externalized payload, or store_id-mode message. Use next_content_offset from the previous response.",
-                "default": 0,
+                "description": "Character offset used to continue an oversized message or externalized payload: next_content_offset from the previous response. Left out, a store_id message opens at the person's words, anything else at its start.",
             },
             "include_exact_ref": {
                 "type": "boolean",
@@ -1323,63 +1068,6 @@ LCM_EXPAND_QUERY = {
         "required": ["prompt"],
     },
 }
-
-LCM_MEMORY = {
-    "name": "lcm_memory",
-    "description": "Read cited entity mentions across this profile's sessions; lookup a name and aliases, optionally rank mentions for a question, or list assertion subjects. Default off; no writes or model calls. Counts and first/last times cover all matching rows; carried times include time_uncertain: carried; snippets and facts are capped. Namespace ambiguity is shown, never resolved automatically.",
-    "parameters": {
-        "type": "object",
-        "properties": {
-            "action": {"type": "string", "enum": ["lookup", "list"]},
-            "name": {"type": "string", "maxLength": 256, "description": "Required for lookup."},
-            "aliases": {"type": "array", "items": {"type": "string", "maxLength": 256}, "maxItems": 8},
-            "question": {"type": "string"},
-            "limit": {"type": "integer", "minimum": 1, "maximum": 200,
-                      "description": "Lookup: default 20, cap 50. List: default 50, cap 200."},
-        },
-        "required": ["action"],
-    },
-}
-
-
-def recall_guidance_schemas(schemas, variant):
-    """Select read-path guidance without imports or changing the input schemas."""
-    if variant != "v2":
-        return schemas
-    selected = []
-    for schema in schemas:
-        name = schema.get("name")
-        if name == "lcm_recall":
-            schema = {**schema, "description": schema["description"] + " " + (
-                "For questions that combine or compare facts from several conversations, read across "
-                "sessions to support totals, lists, changes over time, 'how many' or 'which ... first'. "
-                + ('With detail="answer_ready", check `provenance.answer_ready.sessions_delivered` '
-                   "against `provenance.answer_ready.sessions_in_pool`. "
-                   "If fewer sessions were delivered than are in the pool, call again with "
-                   if "Session delivery" not in schema["description"] else "To look for more sessions, call again with ") +
-                "`exclude_session_ids` set to the sessions you have read or raise `min_sessions`. "
-                "When a hit carries a session_hint, read around it using that hint. "
-                "Stop when cited spans support every part of the question or a call finds no new sessions; say what you could not find.")}
-            params = schema["parameters"]
-            schema = {**schema, "parameters": {**params, "properties": {**params["properties"],
-                "min_sessions": {"type": "integer", "minimum": 0, "maximum": 10,
-                    "description": "minimum distinct sessions in the window; 0 disables; when omitted uses LCM_RECALL_MIN_SESSIONS"}}}}
-        elif name == "lcm_load_session":
-            params = schema["parameters"]
-            schema = {**schema, "description": schema["description"].replace(
-                "Use this after session_search or lcm_grep has identified a session_id "
-                "that already exists in lcm.db.",
-                "Use this after lcm_recall, session_search or lcm_grep has identified a session_id "
-                "that already exists in lcm.db; pass anchor_store_id to read the conversation around one hit."),
-                "parameters": {**params, "properties": {**params["properties"],
-                    "anchor_store_id": {"type": "integer", "description":
-                        ("Optional exact message anchor belonging to session_id; returns its surrounding window. "
-                         "To read past the window, call again without anchor_store_id and with after_store_id set to next_cursor.")},
-                    **{key: {"type": "integer", "default": default, "description":
-                             f"Rows {key} the anchor, clamped to 0..40; used only with anchor_store_id."}
-                       for key, default in (("before", 6), ("after", 12))}}}}
-        selected.append(schema)
-    return selected
 
 
 def local_day_schemas(schemas, calendar):

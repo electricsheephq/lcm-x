@@ -56,7 +56,7 @@ _CODEX_GPT_LONG_CONTEXT = LCMPreset(
     runtime_env={
         "context_threshold": 0.75,
         "fresh_tail_count": 24,
-        "leaf_chunk_tokens": 24_000,
+        "leaf_chunk_tokens": 40_000,
         "leaf_target_max_tokens": 2_000,
     },
     unsupported_runtime_fields={},
@@ -98,13 +98,13 @@ _CODEX_GPT_LONG_CONTEXT = LCMPreset(
 _CODEX_SPARK_CONTEXT = LCMPreset(
     name="codex_spark_context",
     family="GPT/Codex Spark 128k",
-    description="Provisional candidate for GPT-5.3 Codex Spark / 128k Codex-style routes; inherits the long-context 24k cell (no 128k cell yet).",
+    description="Provisional candidate for GPT-5.3 Codex Spark / 128k Codex-style routes; the 40k default has no separate 128k cell yet.",
     policy_path="benchmarks/policies/codex_spark_context.yaml",
     policy_version="2",
     runtime_env={
         "context_threshold": 0.75,
         "fresh_tail_count": 16,
-        "leaf_chunk_tokens": 24_000,
+        "leaf_chunk_tokens": 40_000,
         "leaf_target_max_tokens": 2_000,
     },
     unsupported_runtime_fields={},
@@ -117,11 +117,11 @@ _CODEX_SPARK_CONTEXT = LCMPreset(
         "benchmark_version": "pmw-1",
         "fixture_suite": ["Inherited long-context replay cell (#1123, #1128)"],
         "metric_summary": {},
-        "evidence": "Inherits the long-context cell's 24k chunk; #1139 bounds the effective chunk at a quarter of the threshold, equal to 24,000 at a 96k threshold. No separate 128k cell has run yet.",
+        "evidence": "Historical long-context measurements used 24k. No separate 128k cell has run yet.",
     },
     notes=(
-        "Inherits the measured long-context chunk; no separate 128k cell has run yet. "
-        "Prior 8k headroom metrics are omitted because they are unverified at 24k. "
+        "Uses the 40k default; no separate 128k cell has run yet. "
+        "Prior 8k headroom metrics are omitted because they are unverified at 40k. "
         "No live provider tuning or automatic config mutation is performed."
     ),
 )
@@ -210,12 +210,12 @@ def preset_confidence_reasons(engine: Any, preset: LCMPreset | None, reason: str
         reason,
         f"provider={provider}; model={model}",
         (
-            "benchmark evidence: "
+            "benchmark evidence: earlier 24k chunk, "
             f"compactions/100 messages={metric_summary['compactions_per_100_messages']}, "
             f"mean wait/message={metric_summary['mean_wait_per_message_s']}s, "
             f"facts kept={metric_summary['facts_kept_cp304']}"
             if metric_summary
-            else "benchmark evidence: inherited 24k chunk; no separate 128k cell"
+            else "benchmark evidence: earlier 24k chunk; no separate 128k cell"
         ),
         "dry-run only; explicit parseable LCM_* operator overrides are preserved",
     ]

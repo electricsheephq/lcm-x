@@ -114,7 +114,6 @@ def test_local_recall_blocks_and_reminders(story, fake, tmp_path, capsys, monkey
     assert change["reactive"]["vector"]["message_ranks"]["old"] is not None
     assert change["reactive"]["vector"]["message_ranks"]["new"] is None
     assert absent["reactive"]["vector"]["message_ranks"] == {}
-    assert fact["block"]["injected"] and fact["block"]["items"] >= 1
     candidates = fact["changed"]["candidates"]
     assert [c["row"] for c in candidates] == [story.old, story.other]
     assert candidates[0]["similarity"] == 1.0 > candidates[1]["similarity"]
@@ -183,16 +182,6 @@ def test_vector_failure_keeps_text(story, fake, monkeypatch, tmp_path, mode):
     assert fact["vector"]["reason"] == ("provider_error" if mode == "error" else "no_vectors")
 
 
-def test_the_product_block_is_recorded_as_delivered(story, fake, monkeypatch, tmp_path):
-    from hermes_lcm.readonly_store import ReadOnlyVectorStore
-    from hermes_lcm.vector_store import KNNResult
-
-    monkeypatch.setattr(ReadOnlyVectorStore, "knn", lambda *_a, **_kw: KNNResult(coverage="none"))
-    block = measure(story, tmp_path)["arms"]["rows"][0]["block"]
-    assert block["reason"] == "no_vectors"
-    assert block["injected"] and block["why"] == "injected" and block["items"] >= 1 and block["tokens"] > 0
-
-
 def test_a_failed_text_search_is_no_miss(story, fake, monkeypatch, tmp_path):
     from hermes_lcm import tools
 
@@ -212,7 +201,7 @@ def test_the_product_call_guard_does_not_stop_a_long_run(story, fake, monkeypatc
     init = EmbeddingSpendGuard.__init__
     monkeypatch.setattr(init, "__defaults__", (3, *init.__defaults__[1:]))  # calls a minute
     rows = measure(story, tmp_path)["arms"]["rows"]
-    assert all("reason" not in r["block"] and "reason" not in r["changed"] for r in rows)
+    assert all("reason" not in r["changed"] for r in rows)
 
 
 def test_absent_targets_and_a_broken_prompt(story, fake, monkeypatch, tmp_path):
@@ -618,8 +607,7 @@ def test_a_long_written_question_takes_no_room_from_what_is_pushed(story, fake, 
     assert "reason" not in long and "reason" not in long["prompt"] and long["prompt"]["tail_fitted"] > 0
     assert ["prompt" in row for row in record["arms"]["rows"][:5]] == ["question" in c for c in story.cases]
     assert record["arms"]["cases_sha256"] == hashlib.sha256(story.path.read_bytes()).hexdigest()
-    for form in ("block", "changed"):
-        assert {**long[form], "seconds": 0} == {**short[form], "seconds": 0}
+    assert {**long["changed"], "seconds": 0} == {**short["changed"], "seconds": 0}
 
 
 @pytest.mark.parametrize("text,times,reason", [("", 1, "empty_query"), (None, 1, "empty_query"), (" \n", 1, "empty_query"),

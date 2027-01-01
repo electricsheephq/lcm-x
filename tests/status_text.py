@@ -7,8 +7,9 @@ import re
 # wal_size can shrink when a WAL checkpoint truncates the file between renders.
 # plugin_git_commit comes from git rev-parse, which can time out on either render.
 # plugin_git_branch comes from a separate git rev-parse, which can also time out.
+# embedding_incremental_last_pass changes when the background pass ends between two reads.
 _VOLATILE = re.compile(
-    r"(?m)^(database_size|wal_size|plugin_git_dirty|plugin_git_commit|plugin_git_branch): (?!missing$).*$"
+    r"(?m)^(database_size|wal_size|plugin_git_dirty|plugin_git_commit|plugin_git_branch|embedding_incremental_last_pass): (?!missing$).*$"
 )
 
 

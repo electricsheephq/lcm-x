@@ -322,8 +322,7 @@ def test_todo_copy_still_links_to_a_target_of_a_borrowed_link(tmp_path):
     from tests.harness import engine_context
 
     todo = _PRESERVED_TODO_CONTEXT_PREFIX + "\n- [ ] 1. task (pending)"
-    with engine_context(tmp_path, window=200_000, embeddings_enabled=False,
-                        deferred_maintenance_enabled=False) as engine:
+    with engine_context(tmp_path, window=200_000, embeddings_enabled=False) as engine:
         store, conversation = engine._store, engine._conversation_id or ""
         target, source = (store.append("S", {"role": "user", "content": todo, "timestamp": at},
                                        conversation_id=conversation) for at in (10.0, 20.0))

@@ -59,7 +59,7 @@ PUBLIC = {"source": ("local", "voyage"), "partial?": stage0.PARTIAL["rebuilds"],
           "reactive": {**{arm: {kind: [PAIR] for kind in ("message", "summary", "either")} for arm in ("text", "vector")},
                        "cutoffs": [int], "paired": [{key: PAIR for key in ("both", "text only", "vector only", "neither")}],
                        "facts": [REACTIVE_CASE], "superseded": [REACTIVE_CASE], "seconds": STATS, "timeouts": int, "not timed": int, "time bar": ("reached", "not reached", UNKNOWN), "recall bars": [BAR]},
-          "changed": REPLAY, "built": {"note": (BUILT,), "injected": COUNT, "tokens": STATS, "reasons": {key + "?": int for key in stage0_arms.BLOCK["why"]},
+          "changed": REPLAY, "built?": {"note": (BUILT,), "injected": COUNT, "tokens": STATS, "reasons": {key + "?": int for key in stage0_arms.BLOCK["why"]},
                                       "case reasons": {key + "?": int for key in stage0_arms.BLOCK["why"]}, "case table": CASE_TABLE},
           "reminder": {**REPLAY, "note": (REMINDER,), "patterns?": stage0_arms.PUBLIC["rule_patterns?"],
                        "unavailable call lists": COUNT, "triggers?": {trigger + "?": CASE_COUNTS for trigger in TRIGGERS}},
@@ -390,13 +390,14 @@ def reading(record, seed, hosted=None):
             table["sensitivity"] = [dict(floor=g, silence=count(replay(f, r, p, g)[0] for f, r, p in tests),
                                          fact=case_table(cases, arm, g)["counts"].get("fact", {}).get("sources", pair([])))
                                     for g in (round(floor + d, 2) for d in (-.05, -.02, .02, .05)) if 0 <= g <= 1]
-    def silence_reasons(entries):
-        return dict(Counter(p["why"] for f, r in entries if not reason(f, r, p := r.get("block")) and not p["injected"]))
-    built = [(f, r, r.get("block")) for f, r in ordinary]
-    out["built"] = {"note": BUILT, "injected": count(reason(f, r, p) or (FOUND if p["injected"] else MISS) for f, r, p in built),
-                    "tokens": stats([p["tokens"] for f, r, p in built if not reason(f, r, p)]),
-                    "reasons": silence_reasons(ordinary), "case reasons": silence_reasons(cases),
-                    "case table": case_table(cases, "built")}
+    if any("block" in row for row in rows):
+        def silence_reasons(entries):
+            return dict(Counter(p["why"] for f, r in entries if not reason(f, r, p := r.get("block")) and not p["injected"]))
+        built = [(f, r, r.get("block")) for f, r in ordinary]
+        out["built"] = {"note": BUILT, "injected": count(reason(f, r, p) or (FOUND if p["injected"] else MISS) for f, r, p in built),
+                        "tokens": stats([p["tokens"] for f, r, p in built if not reason(f, r, p)]),
+                        "reasons": silence_reasons(ordinary), "case reasons": silence_reasons(cases),
+                        "case table": case_table(cases, "built")}
     floor = out["changed"]["floor"]
     paired = []
     by_turn = {f["turn"]: (f, r) for f, r in ordinary}
@@ -512,11 +513,12 @@ def text(data):
             for arm in ("text", "vector") for target, v in case[arm].items())
             + ("; the prompt already held the new value's words" if case.get("answer in prompt") else ""))
     rows += ["", "THE PROPOSED BLOCK", *replay_lines(data["changed"])]
-    part = data["built"]
-    table = part["case table"]
-    rows += ["", "THE BLOCK AS BUILT", part["note"], f'Ordinary turns, injected: {shown(part["injected"])}; tokens: {spread(part["tokens"])}',
-             f'Why silent, ordinary turns: {part["reasons"]}; cases: {part["case reasons"]}. Below, only cases where it spoke.',
-             *case_lines(table, [c for c in table["cases"] if c["injected"]["state"] == FOUND])]
+    if "built" in data:
+        part = data["built"]
+        table = part["case table"]
+        rows += ["", "THE BLOCK AS BUILT", part["note"], f'Ordinary turns, injected: {shown(part["injected"])}; tokens: {spread(part["tokens"])}',
+                 f'Why silent, ordinary turns: {part["reasons"]}; cases: {part["case reasons"]}. Below, only cases where it spoke.',
+                 *case_lines(table, [c for c in table["cases"] if c["injected"]["state"] == FOUND])]
     part = data["reminder"]
     rows += ["", "THE REMINDER AT AN ACTION", part["note"], f'Ordinary turns whose calls could not be listed: {shown(part["unavailable call lists"])}',
              *([f'Rows that match a rule pattern: {part["patterns"]}'] if "patterns" in part else []), *replay_lines(part)]

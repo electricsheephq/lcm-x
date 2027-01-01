@@ -7,6 +7,7 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 
+from hermes_lcm.summary_stamps import without_span
 from tests.harness import engine_context, pin_char_counter
 from tests.test_issue_652_653_no_fragments_bounded_prefix import (
     _depth_0_nodes,
@@ -112,7 +113,7 @@ def test_retried_context_length_refusal(tmp_path, monkeypatch, caplog):
 
         assert min(calls) <= calls[0] * 0.85 and RETRY_LINE in caplog.text
         assert engine.last_compression_status == "compacted" and engine.last_compression_noop_reason == ""
-        assert _nodes(engine)[0].summary == SUMMARY
+        assert without_span(_nodes(engine)[0].summary) == SUMMARY
         assert engine._summary_route_available() and _stop_lines(caplog) == []
         assert not _names_the_error_text(caplog)
 

@@ -7,14 +7,13 @@ from types import SimpleNamespace
 
 import pytest
 
-from hermes_lcm import evidence_compiler, evidence_pack, recall_session, retrieval_core, tools
-from hermes_lcm.__init__ import _make_wrapped_handler, _preanswer_recall
+from hermes_lcm import evidence_compiler, evidence_pack, retrieval_core, tools
+from hermes_lcm.__init__ import _make_wrapped_handler
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.engine import LCMEngine
 from hermes_lcm.mcp_reader import StoreReader
 from hermes_lcm.retrieval_core import fuse_candidates
 from hermes_lcm.rollup_periods import RollupCalendar
-from tests.test_adaptive_retrieval import _identity, _requirements
 from tests.test_lcm_recall import (  # noqa: F401 - recall_engine is a fixture
     CURRENT,
     MockProvider,
@@ -26,6 +25,7 @@ from tests.test_lcm_recall import (  # noqa: F401 - recall_engine is a fixture
 
 QUESTION = "At how many degrees does the kiln fire?"
 FACT = "The kiln has to fire at 1240 degrees."
+OLD = time.time() - 120 * 86400  # one moment for the rows and the date they show: a run can pass midnight
 K = retrieval_core._LCM_RECALL_WORDS_ONLY_RRF_K
 
 
@@ -33,11 +33,11 @@ K = retrieval_core._LCM_RECALL_WORDS_ONLY_RRF_K
 def engine(tmp_path):
     """120 days old: a fact, the best match, and twenty weaker ones. Of today: twelve remarks that share one word."""
     made = LCMEngine(config=LCMConfig(
-        database_path=str(tmp_path / "lcm.db"), embeddings_enabled=False, adaptive_retrieval_enabled=True))
+        database_path=str(tmp_path / "lcm.db"), embeddings_enabled=False))
     made._store.append("older", {"role": "user", "content": FACT}, conversation_id="older")
     for number in range(20):
         made._store.append(f"older-{number}", {"role": "user", "content": f"The kiln did not fire on day {number}."})
-    made._store.connection.execute("UPDATE messages SET timestamp = ?", (time.time() - 120 * 86400,))
+    made._store.connection.execute("UPDATE messages SET timestamp = ?", (OLD,))
     made._store.connection.commit()
     for number in range(12):
         made._store.append(f"today-{number}", {"role": "user", "content": f"kiln remark number {number}"})
@@ -101,7 +101,7 @@ def test_the_read_only_mcp_server_counts_as_the_model_asking(engine, constants):
     assert dates(json.loads(text)["hits"][0]) == DAY
 
 
-DAY = {"stored": time.strftime("%Y-%m-%d", time.gmtime(time.time() - 120 * 86400))}
+DAY = {"stored": time.strftime("%Y-%m-%d", time.gmtime(OLD))}
 
 
 def dates(hit):
@@ -133,10 +133,8 @@ def frozen(engine, monkeypatch):
     return engine
 
 
-@pytest.mark.parametrize("hide_copies", ["off", "all"])
 @pytest.mark.parametrize("detail", ["snippets", "answer_ready"])
-def test_the_stored_dates_are_all_that_changes_and_stay_under_the_size_limit(frozen, monkeypatch, detail, hide_copies):
-    frozen._config.recall_hide_copies = hide_copies
+def test_the_stored_dates_are_all_that_changes_and_stay_under_the_size_limit(frozen, monkeypatch, detail):
     monkeypatch.setattr(tools, "_LCM_RECALL_RESPONSE_CHAR_CAP", 9_999)  # the answer prints it: keep four digits
     args = {"query": QUESTION, "detail": detail}
     plain = tools.lcm_recall(args, engine=frozen)
@@ -152,27 +150,8 @@ def test_the_stored_dates_are_all_that_changes_and_stay_under_the_size_limit(fro
         assert json.loads(bare(own))["hits"] == json.loads(plain)["hits"]
 
 
-def test_a_session_delivered_whole_says_when_its_rows_were_stored_while_there_is_room(frozen, monkeypatch):
-    frozen._config.recall_delivery_unit = "session"
-    args = {"query": QUESTION}
-    plain, full = tools.lcm_recall(args, engine=frozen), frozen.handle_tool_call("lcm_recall", args)
-    assert all(dates(hit).keys() == {"stored"} for hit in json.loads(full)["hits"])
-    for budget, some in ((len(full), 8), (len(full) - 1, 1), (len(plain), 0)):
-        monkeypatch.setattr(recall_session, "CHAR_BUDGET", budget)
-        own = json.loads(frozen.handle_tool_call("lcm_recall", args))
-        raw = json.dumps(own, ensure_ascii=False)
-        assert len(raw) <= budget and own["provenance"]["delivery"]["response_chars"] == len(raw)
-        assert own["provenance"]["delivery"]["truncated"] is False
-        assert some <= sum("stored" in hit for hit in own["hits"]) <= some * 8
-        assert json.loads(bare(raw))["hits"] == json.loads(plain)["hits"]
-
-    frozen._store.connection.execute("UPDATE messages SET observed_at = 1782000000")
-    frozen._store.connection.commit()
-    assert all(dates(hit).keys() == {"event_time"} for hit in own_call(frozen)["hits"])
-
-
 def test_a_summary_and_a_failed_look_at_the_event_date_say_when_they_were_stored(recall_engine, monkeypatch):  # noqa: F811
-    node = _add_summary(recall_engine, FACT, session_id="older", created_at=time.time() - 120 * 86400)
+    node = _add_summary(recall_engine, FACT, session_id="older", created_at=OLD)
     _seed_summary_vectors(recall_engine, [(node, [1.0, 0.0])])
     recall_engine._store.append("older", {"role": "user", "content": "The kiln did not fire."})
     monkeypatch.setattr(tools, "resolve_provider", lambda *a, **k: MockProvider())
@@ -206,15 +185,6 @@ def test_the_stored_dates_take_only_the_room_that_is_left(monkeypatch, room, dat
     assert longer.replace(', "stored": "2001-09-09"', "") == encoded
 
 
-def unasked_memory(engine, monkeypatch):
-    monkeypatch.setattr(engine, "_proactive_recall_eligible", lambda: True)
-    return engine._build_proactive_recall_message([{"role": "user", "content": QUESTION}], "user", set())
-
-
-def before_the_answer(engine, monkeypatch):
-    return _preanswer_recall(engine, {"query": QUESTION})
-
-
 def searches(question, *, retrieve, **kwargs):
     return {"found": json.loads(retrieve({"query": QUESTION}))["total_results"]}
 
@@ -233,22 +203,12 @@ def compile_proposal(engine, monkeypatch):
     return tools.lcm_compile_evidence({"question": QUESTION}, engine=engine)
 
 
-def retrieve(engine, monkeypatch):
-    started = json.loads(engine.handle_tool_call("lcm_retrieve", {
-        "action": "start", "question": QUESTION, "identity": _identity(conversation_id="now"),
-        "requirements": _requirements()}))
-    assert "retrieval_id" in started, started
-    return engine.handle_tool_call("lcm_retrieve", {
-        "action": "search", "retrieval_id": started["retrieval_id"], "missing_slot": "visits",
-        "tool": "lcm_recall", "tool_args": {"query": QUESTION}})
-
-
 def direct(engine, monkeypatch):
     return tools.lcm_recall({"query": QUESTION}, engine=engine)
 
 
 @pytest.mark.parametrize(
-    "caller", [unasked_memory, before_the_answer, pack, compile_auto, compile_proposal, retrieve, direct],
+    "caller", [pack, compile_auto, compile_proposal, direct],
     ids=lambda caller: caller.__name__)
 def test_every_other_caller_keeps_the_constant_of_60(engine, monkeypatch, constants, caller):
     answer = caller(engine, monkeypatch)

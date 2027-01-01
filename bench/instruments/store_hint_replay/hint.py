@@ -24,10 +24,10 @@ from hermes_lcm.search_query import (
     recall_content_terms,
 )
 from hermes_lcm.sidecar_ingest import SIDECAR_SESSION_PREFIX
-from hermes_lcm.store import hidden_copy_clause
+from hermes_lcm.store import hidden_copy_clause, is_own_answer
 from hermes_lcm.summary_stamps import best_row_time
 
-from bench.instruments.exact_rerun_rehearsal.draw import IDENTIFIERS, LCM_TOOLS, stored_calls
+from bench.instruments.exact_rerun_rehearsal.draw import IDENTIFIERS, stored_calls
 from bench.instruments.exact_rerun_rehearsal.safety import RehearsalError
 
 from .rules import JUDGED, RULES
@@ -55,7 +55,6 @@ NUMERIC = (
 )
 NUMBER = re.compile(NUMERIC, re.IGNORECASE)
 NUMBER_IN_TEXT = re.compile(r"(?<![\w.-])" + NUMERIC + r"(?!\w|[./:-]\w)", re.IGNORECASE)
-TOOLS = frozenset(LCM_TOOLS)
 
 
 @dataclass(frozen=True)
@@ -151,7 +150,7 @@ def tool_exclusions(conn):
     ):
         if role == "tool":
             name = calls.get((sid, (call_id or "").strip()))
-            if tool_name in TOOLS or name in TOOLS:
+            if is_own_answer({"tool_name": tool_name}) or is_own_answer({"tool_name": name}):
                 yield row, "LCM tool"
             elif not name:
                 yield row, "unmatched tool"
