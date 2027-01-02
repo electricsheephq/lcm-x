@@ -8,7 +8,7 @@ from contextlib import closing
 
 import pytest
 
-from hermes_lcm.db_bootstrap import StoreConnection
+from hermes_lcm.db_bootstrap import SharedConnection, StoreConnection
 from hermes_lcm.lifecycle_state import LifecycleStateStore
 from hermes_lcm.rollup_store import RollupStore
 from hermes_lcm.sqlite_util import _is_ingest_busy_error
@@ -19,6 +19,9 @@ pytestmark = pytest.mark.issue(4145)
 
 PULSE = """import sqlite3, sys, time
 conn = sqlite3.connect(sys.argv[1], isolation_level=None, timeout=5)
+conn.execute("BEGIN IMMEDIATE")
+print("locked", flush=True)
+conn.execute("ROLLBACK")
 while True:
     conn.execute("BEGIN IMMEDIATE")
     time.sleep(0.002)
@@ -126,14 +129,18 @@ def test_a_chat_is_stored_whole_while_others_search_and_another_program_writes(t
         for number in range(150):
             say(f"word{number} in turn {number}")
     # A program of its own, not a thread: it has to let go of the lock while this process waits for it.
-    other = subprocess.Popen([sys.executable, "-c", PULSE, str(tmp_path / "lcm.db")])
+    other = subprocess.Popen([sys.executable, "-c", PULSE, str(tmp_path / "lcm.db")], stdout=subprocess.PIPE, text=True)
     try:
+        assert other.stdout.readline() == "locked\n"
         beside_readers(lambda: engine._store.search("word7", limit=5), talk)
+        assert other.poll() is None, "the other program wrote to the end"
     finally:
         other.kill()
-        other.wait()
+        other.communicate()
     say("the next question, after it got quiet")  # A turn that was refused comes with the next one.
-    assert [row["content"] for row in engine._store.get_session_messages("S", limit=1000)] == [row["content"] for row in chat]
+    stored = [row["content"] for row in engine._store.get_session_messages("S", limit=1000)]
+    engine.shutdown()
+    assert stored == [row["content"] for row in chat]
 
 
 @pytest.fixture
@@ -196,6 +203,34 @@ def test_a_single_write_reserves_the_store_and_runs_once(table):
     assert ran == ["BEGIN IMMEDIATE"] and not conn.in_transaction
 
 
+def test_an_interrupt_just_after_the_store_was_reserved_leaves_it_free(table, monkeypatch):
+    conn, execute = table(None), SharedConnection.execute
+
+    def interrupted(self, sql, *args):
+        cursor = execute(self, sql, *args)
+        if sql == "BEGIN IMMEDIATE":
+            raise KeyboardInterrupt
+        return cursor
+    monkeypatch.setattr(SharedConnection, "execute", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        conn.execute("UPDATE t SET a=9")
+    monkeypatch.undo()
+    assert not conn.in_transaction
+    table(None).execute("INSERT INTO t VALUES (1)")  # another chat can save at once
+
+
+def test_a_single_write_whose_transaction_sqlite_ended_is_not_reported_stored(table):
+    conn = table(None)
+
+    def full(sql, *args):  # A full disk ends the transaction, and another thread's read wiped the error.
+        cursor = sqlite3.Connection.execute(conn, sql, *args)
+        conn.rollback()
+        return cursor
+    with pytest.raises(sqlite3.OperationalError):
+        conn._checked(full, "INSERT INTO t VALUES (1)", ())
+    assert conn.execute("SELECT count(*) FROM t").fetchone()[0] == 0
+
+
 def test_writes_that_need_no_lock_or_have_their_own_transaction_stay_as_they_are(table):
     conn = table(None)
     assert conn.execute("INSERT INTO t VALUES (1) RETURNING a").fetchall() == [(1,)]
@@ -245,6 +280,7 @@ def test_a_refused_commit_says_locked_and_stores_nothing(tmp_path, fast_switches
                     seen["stored"] += 1
                 except sqlite3.OperationalError as exc:
                     seen[str(exc)] += 1
+                assert conn.in_transaction == (how != "with")  # There the block itself rolls back.
                 conn.rollback()
         beside_readers(lambda: conn.execute("SELECT 1").fetchall(), tries)
         other.execute("COMMIT")

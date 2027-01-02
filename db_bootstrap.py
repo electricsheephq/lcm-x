@@ -231,8 +231,8 @@ _BUSY_STEPS_MS = (1, 2, 5, 10, 15, 20, 25, 25, 25, 50, 50, 100)
 def _statement_kind(sql: str) -> str:
     """Classify transaction boundaries, writes and the connection's busy timeout. Empty for the rest.
 
-    An "other write" gets no transaction of its own: a temporary table needs no lock of the store, and a statement
-    with RETURNING is not finished while its rows are read."""
+    An "other write" gets no transaction of its own: a temporary table, named with ``temp.``, needs no lock of the
+    store, and a statement with RETURNING is not finished while its rows are read."""
     text = sql[_LEADING_COMMENTS.match(sql).end():]
     verb = text[:8].upper()
     if verb.startswith("PRAGMA") and _BUSY_TIMEOUT.fullmatch(text):
@@ -327,22 +327,24 @@ class SharedConnection(sqlite3.Connection):
         # Nothing shows afterwards whether a write that commits by itself was refused. So it reserves the store first.
         if not kind or (alone and kind != "write"):
             return run(self._thread_sql(sql), *args)
-        if alone:
-            SharedConnection.execute(self, "BEGIN IMMEDIATE")
+        reserved = not alone
         try:
+            if alone:
+                SharedConnection.execute(self, "BEGIN IMMEDIATE")
+                reserved = True
             cursor = run(self._thread_sql(sql), *args)
         except BaseException as exc:
-            if alone:
-                super().rollback()
+            if alone and (reserved or not isinstance(exc, sqlite3.Error)):
+                super().rollback()  # A Ctrl-C can arrive when BEGIN has just succeeded. A refused BEGIN opened nothing.
             elif _refusal_was_replaced(exc) and self.in_transaction == (kind == "commit"):
                 raise _store_is_locked() from exc
             raise
-        if alone:
-            self._commit_or_roll_back()
-        elif self.in_transaction == (kind == "commit"):
+        if self.in_transaction == (kind == "commit"):
             # SQLite keeps a refused statement ready to go on. While a traceback holds it, no savepoint can open.
             cursor.close()
             raise _store_is_locked()
+        if alone:
+            self._commit_or_roll_back()
         return cursor
 
     def _commit_or_roll_back(self):
