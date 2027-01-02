@@ -1,0 +1,1 @@
+- Fix: keep background leaf preparation paused across turns longer than the pause when the user replies sooner, and repair damaged `fts_tri_through` trigram index marks with one warning (#4071).

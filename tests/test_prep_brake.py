@@ -240,9 +240,42 @@ def test_two_overtaken_pieces_pause_only_this_chat_until_a_longer_pause(engine, 
     with _isolated._condition:  # Wake the timer without starting another turn.
         _isolated._condition.notify_all()
     assert _isolated.wait_idle(10) and provider.calls
+    assert key not in _isolated._overtaken and _isolated.has_cached_leaf(*key, None)
+    provider.calls.clear()
+    _isolated._cache.pop(key, None)
     engine.note_turn_started()
     _turn_end(engine, view)
     assert provider.calls and _isolated.has_cached_leaf(*key, None)
+
+
+def test_a_long_turn_after_a_fast_reply_keeps_the_chat_paused(engine, provider, _isolated, monkeypatch):
+    now = [1000.0]
+    monkeypatch.setattr(leaf_prep.time, "monotonic", lambda: now[0])
+    key = str(engine._store.db_path), engine._conversation_id
+    view = _crossing_view(engine)
+    _isolated.turn_ended(key)
+    for _ in range(2):
+        now[0] += 12
+        engine.note_turn_started()
+        _turn_end(engine, view)
+        assert _isolated.has_cached_leaf(*key, None)
+        assert not _isolated.ready_chain(*key, 99999)
+    provider.calls.clear()
+    _turn_end(engine, view)  # park a waiting job while already paused
+    assert key in _isolated._jobs
+    active = SimpleNamespace(key=key, dropped=False)
+    _isolated._job = active
+    try:
+        now[0] += 5  # shorter than the 18s pause
+        engine.note_turn_started()
+        assert key not in _isolated._jobs and active.dropped
+    finally:
+        _isolated._job = None
+    now[0] += 60  # turn outlasts the pause
+    with _isolated._condition:
+        _isolated._condition.notify_all()
+    assert _isolated.wait_idle(10) and not provider.calls
+    assert key in _isolated._overtaken
 
 
 def test_worker_discovers_the_second_late_piece_inside_the_job(engine, provider, _isolated, monkeypatch):
