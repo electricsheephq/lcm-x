@@ -7,6 +7,7 @@ same schema-version marker, PRAGMA settings, and FTS repair behavior.
 from __future__ import annotations
 
 import errno
+import functools
 import itertools
 import json
 import logging
@@ -216,8 +217,25 @@ class _StatementThread(threading.local):
 _statement_thread = _StatementThread()
 
 
+# What SQLite says when another thread's read has replaced the error of a refused write (#4145).
+_REPLACED_ERRORS = frozenset(("not an error", "no more rows available", "another row available", "unknown error"))
+
+
+@functools.lru_cache(maxsize=2048)
+def _write_kind(sql) -> str:
+    """"begin", "commit" or "write" for the statements whose outcome ``SharedConnection`` checks."""
+    verb = str(sql).lstrip()[:8].upper()
+    if verb.startswith(("INSERT", "UPDATE", "DELETE", "REPLACE")):
+        return "write"
+    return "begin" if verb.startswith("BEGIN") else "commit" if verb.startswith(("COMMIT", "END")) else ""
+
+
 class SharedConnection(sqlite3.Connection):
-    """Keep the statement cache, but never let two threads use the same prepared statement (#4141)."""
+    """Keep the statement cache, but never let two threads use the same prepared statement (#4141).
+
+    SQLite keeps one last error per connection, and Python asks for it after the step that failed. A read of another
+    thread in between wipes it, and a write that a locked store refused looks stored (#4145). Whether a transaction is
+    open can't be wiped, so that decides."""
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -231,11 +249,60 @@ class SharedConnection(sqlite3.Connection):
         # trailing comments in the schema text of a partial index.
         return sql if threading.get_ident() == self._opener else _statement_thread.prefix + sql
 
-    def execute(self, sql, *args):
-        return super().execute(self._thread_sql(sql), *args)
+    def _refused(self, kind) -> bool:
+        return self.in_transaction if kind == "commit" else not self.in_transaction
 
-    def executemany(self, sql, *args):
-        return super().executemany(self._thread_sql(sql), *args)
+    def _checked(self, run, sql, args):
+        """Run a write, and raise "database is locked" when SQLite refused it without an error that says so."""
+        kind = _write_kind(sql)
+        if not kind:
+            return run(self._thread_sql(sql), *args)
+        alone = kind == "write" and self.isolation_level is None and not self.in_transaction
+        try:
+            cursor = run(self._thread_sql(sql), *args)
+        except sqlite3.Error as exc:
+            if str(exc) in _REPLACED_ERRORS and self._refused(kind):
+                raise sqlite3.OperationalError("database is locked") from exc
+            raise
+        if not alone:
+            if self._refused(kind):
+                raise sqlite3.OperationalError("database is locked")
+            return cursor
+        if cursor.description is not None or cursor.rowcount > 0:
+            return cursor
+        # It commits by itself and changed no row: there was none, or the store refused it. Once more in a transaction.
+        self.execute("BEGIN IMMEDIATE")
+        try:
+            cursor = run(self._thread_sql(sql), *args)
+            self.execute("COMMIT")
+        except BaseException:
+            if self.in_transaction:
+                self.rollback()
+            raise
+        return cursor
+
+    def execute(self, sql, *args):
+        return self._checked(super().execute, sql, args)
+
+    def executemany(self, sql, rows):
+        return self._checked(super().executemany, sql, (rows if self.isolation_level else list(rows),))
+
+    def commit(self):
+        try:
+            super().commit()
+        except sqlite3.Error as exc:
+            if str(exc) in _REPLACED_ERRORS and self.in_transaction:
+                raise sqlite3.OperationalError("database is locked") from exc
+            raise
+        if self.in_transaction:
+            raise sqlite3.OperationalError("database is locked")
+
+    def __exit__(self, *exc):
+        done = super().__exit__(*exc)
+        if exc[0] is None and self.in_transaction:  # the commit was refused
+            self.rollback()
+            raise sqlite3.OperationalError("database is locked")
+        return done
 
     def set_trace_callback(self, trace_callback):
         # Observers match transaction boundaries such as BEGIN IMMEDIATE by exact text.
