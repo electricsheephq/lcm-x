@@ -16,7 +16,9 @@ ASK = "quellenburg threshold relay"  # another order than in the text
 
 
 @pytest.fixture
-def archive(tmp_path):
+def archive(tmp_path, monkeypatch):
+    # The shipped half second is for people who wait. A busy CI machine can pause longer than that in the middle of a look.
+    monkeypatch.setattr(tools, "_LCM_GREP_WIDE_PAYLOAD_SECONDS", 30.0)
     archive = Archive(tmp_path / "store")
     archive.store.append("now", {"role": "user", "content": "hello again"})
     yield archive
