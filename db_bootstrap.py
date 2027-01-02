@@ -221,16 +221,24 @@ _statement_thread = _StatementThread()
 _REPLACED_ERRORS = frozenset(("not an error", "no more rows available", "another row available", "unknown error"))
 _LEADING_COMMENTS = re.compile(r"(?:\s+|--[^\n]*(?:\n|\Z)|/\*.*?\*/)*", re.DOTALL)
 _TEMPORARY_TARGET = re.compile(r"\w+(?:\s+OR\s+\w+)?(?:\s+(?:INTO|FROM))?\s+temp\.", re.IGNORECASE)
+_BUSY_TIMEOUT = re.compile(
+    r"PRAGMA\s+(?:main\.)?busy_timeout\s*(?:=\s*([+-]?\d+)|\(\s*([+-]?\d+)\s*\))?\s*;?\s*", re.I,
+)
+_BUSY_STEPS_MS = (1, 2, 5, 10, 15, 20, 25, 25, 25, 50, 50, 100)
 
 
 @functools.lru_cache(maxsize=2048)
 def _statement_kind(sql: str) -> str:
-    """What ``SharedConnection`` checks: "begin", "commit", "write" or "other write"; empty for the rest.
+    """Classify transaction boundaries, writes and the connection's busy timeout. Empty for the rest.
 
     An "other write" gets no transaction of its own: a temporary table needs no lock of the store, and a statement
     with RETURNING is not finished while its rows are read."""
     text = sql[_LEADING_COMMENTS.match(sql).end():]
     verb = text[:8].upper()
+    if verb.startswith("PRAGMA") and _BUSY_TIMEOUT.fullmatch(text):
+        return "timeout"
+    if verb.startswith("PRAGMA") and re.match(r"PRAGMA\s+journal_mode\s*=\s*DELETE\b", text, re.I):
+        return "leave wal"
     if verb.startswith(("INSERT", "UPDATE", "DELETE", "REPLACE")):
         return "other write" if _TEMPORARY_TARGET.match(text) or "RETURNING" in text.upper() else "write"
     return "begin" if verb.startswith("BEGIN") else "commit" if verb.startswith(("COMMIT", "END")) else ""
@@ -255,8 +263,13 @@ class SharedConnection(sqlite3.Connection):
     thread in between wipes it, and a write that a locked store refused looks stored (#4145). Whether a transaction is
     open can't be wiped, so that decides."""
 
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
+    def __init__(self, database, timeout=5.0, *args, **kwargs):
+        # A reader can hold the GIL while waiting for SQLite's connection mutex. Never sleep under it (#4147).
+        if args:
+            super().__init__(database, 0, *args, **kwargs)
+        else:
+            super().__init__(database, timeout=0, **kwargs)
+        self._busy_ms = max(0, int(timeout * 1000))
         self._opener = threading.get_ident()
 
     def _thread_sql(self, sql):
@@ -267,14 +280,52 @@ class SharedConnection(sqlite3.Connection):
         # trailing comments in the schema text of a partial index.
         return sql if threading.get_ident() == self._opener else _statement_thread.prefix + sql
 
-    def _checked(self, run, sql, args):
-        """Run a statement, and raise "database is locked" when SQLite refused it without an error that says so."""
+    def _wait(self, attempt, *args, commit=False):
+        if not self._busy_ms or (self.in_transaction and not commit):
+            return attempt(*args)
+        deadline = time.monotonic() + self._busy_ms / 1000
+        changes = self.total_changes
+        step = 0
+        while True:
+            try:
+                return attempt(*args)
+            except sqlite3.Error as exc:
+                code = getattr(exc, "sqlite_errorcode", 0)
+                left = deadline - time.monotonic()
+                if (code & 255 != sqlite3.SQLITE_BUSY or code == sqlite3.SQLITE_BUSY_SNAPSHOT
+                        or self.total_changes != changes or (commit and not self.in_transaction) or left <= 0):
+                    raise
+            finally:
+                if step:
+                    _statement_thread.retry = None
+            time.sleep(min(left, _BUSY_STEPS_MS[min(step, len(_BUSY_STEPS_MS) - 1)] / 1000))
+            step += 1
+            _statement_thread.retry = self
+
+    def _checked(self, run, sql, args, script=False):
         kind = _statement_kind(sql)
-        if not kind:
+        if kind == "leave wal":  # An open WAL handle refuses the switch immediately. to_rollback_journal retries it.
             return run(self._thread_sql(sql), *args)
+        if kind == "timeout":
+            match = _BUSY_TIMEOUT.fullmatch(sql, _LEADING_COMMENTS.match(sql).end())
+            if match[1] or match[2]:
+                self._busy_ms = max(0, int(match[1] or match[2]))
+            # A real cursor keeps the usual column name, row factory and fetch behaviour.
+            _statement_thread.pragma = sql
+            try:
+                return super().execute(self._thread_sql(f"SELECT {self._busy_ms} AS timeout"), *args)
+            finally:
+                _statement_thread.pragma = None
+        alone = "write" in kind and (script or self.isolation_level is None) and not self.in_transaction
+        if alone and kind == "write":
+            # BEGIN and COMMIT each wait separately. Never replay the write after a refused COMMIT.
+            return self._once(run, sql, args, kind, True)
+        return self._wait(self._once, run, sql, args, kind, alone, commit=kind == "commit")
+
+    def _once(self, run, sql, args, kind, alone):
+        """Run a statement, and raise "database is locked" when SQLite refused it without an error that says so."""
         # Nothing shows afterwards whether a write that commits by itself was refused. So it reserves the store first.
-        alone = "write" in kind and self.isolation_level is None and not self.in_transaction
-        if alone and kind != "write":
+        if not kind or (alone and kind != "write"):
             return run(self._thread_sql(sql), *args)
         if alone:
             SharedConnection.execute(self, "BEGIN IMMEDIATE")
@@ -305,9 +356,34 @@ class SharedConnection(sqlite3.Connection):
         return self._checked(super().execute, sql, args)
 
     def executemany(self, sql, *args):
-        return self._checked(super().executemany, sql, args)
+        # Reserve before handing even the first parameter set to SQLite. A generator cannot be rewound.
+        kind = _statement_kind(sql)
+        if kind == "write" and self.isolation_level is not None and not self.in_transaction:
+            mode = "EXCLUSIVE" if self.isolation_level == "EXCLUSIVE" else "IMMEDIATE"
+            SharedConnection.execute(self, "BEGIN " + mode)
+        return self._once(super().executemany, sql, args, kind,
+                          self.isolation_level is None and not self.in_transaction)
+
+    def executescript(self, sql):
+        # As in sqlite3, commit once before the script. Only retry the current statement, never the prefix.
+        if self.in_transaction:
+            SharedConnection.commit(self)
+        start = 0
+        for end in itertools.chain((m.end() for m in re.finditer(";", sql)), [len(sql)]):
+            part = sql[start:end]
+            if end < len(sql) and not sqlite3.complete_statement(part):
+                continue  # A quoted semicolon or a trigger body.
+            start = end
+            if part.strip():
+                cursor = self._checked(super().execute, part, (), script=True)
+                for _ in cursor:
+                    pass
+        return self.cursor()
 
     def commit(self):
+        return self._wait(self._commit_once, commit=True)
+
+    def _commit_once(self):
         try:
             super().commit()
         except (sqlite3.Error, SystemError) as exc:
@@ -327,7 +403,14 @@ class SharedConnection(sqlite3.Connection):
         # Observers match transaction boundaries such as BEGIN IMMEDIATE by exact text.
         if trace_callback is None:
             return super().set_trace_callback(None)
-        return super().set_trace_callback(lambda sql: trace_callback(sql.removeprefix(_statement_thread.prefix)))
+
+        def trace(sql):
+            sql = sql.removeprefix(_statement_thread.prefix)
+            if getattr(_statement_thread, "retry", None) is self and _statement_kind(sql) in ("begin", "commit"):
+                return  # Observers count logical transaction boundaries, not lock attempts.
+            trace_callback(getattr(_statement_thread, "pragma", None) or sql)
+
+        return super().set_trace_callback(trace)
 
 
 class StoreConnection(SharedConnection):
