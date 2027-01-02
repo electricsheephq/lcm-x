@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections import defaultdict
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -89,7 +90,7 @@ class ClientHistoryMixin:
             places = dict(conn.execute(
                 "SELECT r.store_id, r.ordinal FROM messages m JOIN message_relations r ON r.store_id = m.store_id "
                 "WHERE m.session_id = ? AND r.kind = ?", (self._session_id, CLIENT_PLACE)))
-        streams = {}
+        streams, joints = {}, defaultdict(list)
         keys, ids, late, replies = [], [], defaultdict(list), []
         for stored in conn.execute(
                 f"SELECT {_MESSAGE_SELECT_COLUMNS} FROM messages WHERE session_id = ? AND role IN ('user', 'assistant') "
@@ -107,10 +108,11 @@ class ClientHistoryMixin:
             else:
                 replies.append(text)
                 if len(replies) > 1:  # A stream shows the texts of a turn as one answer.
+                    joints[" ".join(" ".join(replies).split())].append(tuple(replies))
                     for separator in (" ", "\n\n"):
                         joined = separator.join(replies)
                         keys[-1].add((role, joined))
-                        streams[sid, joined] = ids[-len(replies)]
+                        streams[sid, joined] = tuple(ids[-len(replies):])
         if not keys and not late:
             return None
         whole = set().union(*keys)
@@ -120,17 +122,29 @@ class ClientHistoryMixin:
                 continue
             role = messages[i]["role"]
             text = texts[i] = self._message_replay_identity(identity_messages[i], strip_carrier=False)[1].strip()
+            # Hermes streams the raw pieces but stores them stripped. Only the joints
+            # may differ. Check the original pieces verbatim, including internal blanks.
+            if role == "assistant" and (role, text) not in whole:
+                for pieces in joints.get(" ".join(text.split()), ()):
+                    if re.fullmatch(r"\s+".join(map(re.escape, pieces)), text):
+                        text = " ".join(pieces)
+                        break
             # Deleting an answer can join two already stored questions. Require both in order.
             parts = text.split("\n\n") if "\n\n" in text and (role, text) not in whole else [text]
             wanted.extend((role, part) for part in parts)
             ends[i] = range(len(wanted) - len(parts), len(wanted))
         pairs = in_order(wanted, keys)
-        known, seen, starts = {}, {}, {}
+        # A partial paragraph match proves nothing and can take another answer's place.
+        partial = {j for span in ends.values() if 0 < sum(j in pairs for j in span) < len(span) for j in span}
+        if partial:
+            remaining = [j for j in range(len(wanted)) if j not in partial]
+            pairs = {remaining[j]: k for j, k in in_order([wanted[j] for j in remaining], keys).items()}
+        known, seen, parts_by_row = {}, {}, {}
         for i, span in ends.items():
             if all(j in pairs for j in span):
                 known[i] = ids[pairs[span[-1]]]
-                first = ids[pairs[span[0]]]
-                starts[i] = streams.get((first, wanted[span[0]][1]), first)
+                parts_by_row[i] = tuple(sid for j in span for sid in
+                                        streams.get((ids[pairs[j]], wanted[j][1]), (ids[pairs[j]],)))
                 if messages[i]["role"] == "user":
                     seen[pairs[span[0]]] = i
         others, digest = {}, hashlib.blake2b(digest_size=7)
@@ -146,8 +160,8 @@ class ClientHistoryMixin:
             else:
                 others[i] = place
         # A map to the last row lets the leaf read the intervening calls and results from the store.
-        # Keep the first as well: no leaf may end inside the client's row.
+        # On replay check every part against leaf sources, even when a join took several leaves.
         spans = client_spans(self)
         if spans is not None:
-            spans.update((i, (starts.get(i, last), last)) for i, last in known.items())
+            spans.update((i, parts_by_row.get(i, (last,))) for i, last in known.items())
         return known, others

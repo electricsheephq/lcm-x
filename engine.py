@@ -8881,6 +8881,22 @@ class LCMEngine(
             if identity is None:
                 continue
             identity = _proof_user_identity(identity)
+            # A failed API turn can leave two questions together, even behind a
+            # summary. Hermes joins them after compress. Both must be in our output.
+            if (identity[0] == "user" and len(effective) + 1 < len(target)
+                    and self._session_platform == "api_server"
+                    and getattr(self, "_client_chat", None) == self._session_id):
+                left, right = target[len(effective):len(effective) + 2]
+                if (left[0] == right[0] == "user" and left[2:] == right[2:] == identity[2:] == ("", "", "")
+                        and identity[1] == left[1] + "\n\n" + right[1]
+                        and (absorbed := messages[index].get("_absorbed_message_uids"))
+                        and isinstance(absorbed, list)):
+                    metadata = [m for m in proof.get("output_metadata", ()) if m.get("identity_sha256")]
+                    if len(metadata) != len(target) or (
+                            (uid := metadata[len(effective) + 1].get("message_uid")) and uid not in absorbed):
+                        return None
+                    effective.extend((left, right))
+                    continue
             if len(effective) == len(target) - 1 and _merge_append_cut(  # the proof strips B's trailing whitespace
                 identity, lambda head: _proof_user_identity(head) == target[-1], len(target[-1][1])
             ):
@@ -11454,6 +11470,15 @@ class LCMEngine(
                             anchor_plan["replayed"].add(idx)
                             anchor_plan.setdefault("explained", set()).add(idx)
                 anchor_plan["replayed"] -= replayed_tool_segment_indexes
+                # After off -> shadow the exact occurrence can predate UID capture. A
+                # different bound ID still wins over equal text and time (#4135).
+                if client_history is not None and new_prefix_occurrences:
+                    matches = {i: rows[0]["store_id"] for i, rows in anchor_plan.get("matched", {}).items()
+                               if i in new_prefix_occurrences and len(rows) == 1 and i in anchor_plan["replayed"]
+                               and rows[0].get("observed_at") == _normalize_observed_at(messages[i].get("timestamp"))}
+                    if matches and (key := self._host_uid_lineage_key()[0]) is not None:
+                        known = self._store.host_uid_uids_of_stores(key, matches.values())
+                        new_prefix_occurrences.difference_update(i for i, sid in matches.items() if sid not in known)
                 # A reused stamp cannot override positive evidence of a new uid.
                 anchor_plan["replayed"] -= new_prefix_occurrences
                 for idx in new_prefix_occurrences:

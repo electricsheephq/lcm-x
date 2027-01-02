@@ -1010,14 +1010,16 @@ class StoreCompleteMixin:
             accounted = {s for m, ids in out for s in ids_of(m, ids)} | set(excluded) | ignored | passive
             last = max((s for m, ids in out for s in ids_of(m, ids)), default=0)
             # A hidden call and its result belong to the same displayed answer as the final words.
-            # If the budget or a prepared boundary split a join, stop before its first stored row.
+            # Prefer a whole answer, but never cut the leaf back to nothing when the
+            # answer alone exceeds the budget. The next leaf continues from the frontier.
             if spans := client_spans(self):
-                start = min((a for a, b in spans.values() if frontier < a <= last < b), default=None)
+                start = min((s[0] for s in spans.values() if frontier < s[0] <= last < s[-1]), default=None)
                 if start is not None:
                     cut = next(i for i, (m, ids) in enumerate(out) if position(m, ids) >= start)
-                    del out[cut:]
-                    complete = False
-                    continue
+                    if sourced(out[:cut]):
+                        del out[cut:]
+                        complete = False
+                        continue
             hole = next((int(row["store_id"]) for row in rows
                          if int(row["store_id"]) < last and int(row["store_id"]) not in accounted), None)
             cut = (next(i for i, (m, ids) in enumerate(out) if any(s > hole for s in ids_of(m, ids)))

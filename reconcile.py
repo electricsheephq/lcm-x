@@ -5440,14 +5440,14 @@ class ReconcileMixin:
         spans = client_spans(self)
         if spans and any(id(m) in spans for m in messages):
             rest = [i for i, m in enumerate(messages) if id(m) not in spans]
-            reserved = {last for _, last in spans.values()}
+            reserved = {sid for parts in spans.values() for sid in parts}
             found = self._get_store_id_map_for_messages(
                 [messages[i] for i in rest], [occurrences[i] for i in rest] if occurrences else None,
                 exclude_store_ids=exclude_store_ids.union(reserved), uid_first=uid_first,
                 head_in_order=head_in_order, late_messages=late_messages) if rest else {}
             frontier = self._store_complete_frontier()
-            found.update((id(m), span[1]) for m in messages if (span := spans.get(id(m)))
-                         and span[1] > frontier and span[1] not in exclude_store_ids and id(m) not in late_messages)
+            found.update((id(m), span[-1]) for m in messages if (span := spans.get(id(m)))
+                         and span[-1] > frontier and span[-1] not in exclude_store_ids and id(m) not in late_messages)
             return found
         candidates: list[Dict[str, Any]] = []
         head = self._leading_carrier_index(messages) if head_in_order else None

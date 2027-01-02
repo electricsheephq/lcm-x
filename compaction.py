@@ -3650,6 +3650,19 @@ class CompactionMixin:
         ids = (self._get_store_id_map_for_messages(
             working[start:], uid_first=False, **({"exclude_store_ids": exclude_store_ids} if exclude_store_ids else {}))
             if not uid_first else self._get_store_id_map_for_messages(working[start:]))
+        # Ingest already identified the client's rows. An edit can stand anywhere in the
+        # replay, and a long answer stays visible until its last part has a leaf (#4135).
+        if spans := client_spans(self):
+            sources = self._dag.get_leaf_sources_through(self._session_id, frontier)
+            covered = {sid for _, _, sid in sources}
+            # After a branch the newest reply may itself be old. Keep it beside the new question.
+            latest = next((i for i in range(len(working) - 1, start - 1, -1)
+                           if working[i].get("role") == "assistant"), None)
+            drops = [i for i in range(start, len(working))
+                     if i != latest and (span := spans.get(id(working[i]))) and covered.issuperset(span)]
+            used = {sid for i in drops for sid in spans[id(working[i])]}
+            costs = {node: tokens for node, tokens, sid in sources if sid in used}
+            return drops, ids, sum(costs.values()), 0
         # #524: LCM scaffold heading a superseded emission drops with the run it heads.
         head = (start, *self._replay_head(working, start, frontier))
         mapped = [ids.get(id(row), 0) for row in working]
@@ -3716,10 +3729,6 @@ class CompactionMixin:
             keep = next((i for i in range(end - 1, start - 1, -1) if working[i].get("role") != "tool"), start)
         # #2116: a row Hermes joined can be stored in parts; the first part stands in its place, the others anywhere up to F.
         parts = self._host_uid_joined_parts(working[start:end], through=frontier)
-        # A client resends even the prefix already under summaries, without Hermes' absorbed IDs.
-        if spans := client_spans(self):
-            parts.update((id(m), set(span)) for m in working[start:end]
-                         if (span := spans.get(id(m))) and span[1] <= frontier)
         others = {store_id for held in parts.values() for store_id in held - {min(held)}}
         merged_ids: set[int] = set()
         refused_replay, replay = False, None
@@ -4835,7 +4844,10 @@ class CompactionMixin:
         leaf.hidden_backlog = False
         leaf.copy_lookup = []  # per-leaf only: backlog and input share one bounded twin read
         # #695: adoption checks committed lineage even when the retry's normal tail covers the whole list.
-        if leaf.fresh_tail_start <= leaf.leading_anchor_count and not adopt_before_stop:
+        # A short branch can fit entirely in the fresh tail while replaying old leaves.
+        # Let it adopt those first. Selection still checks for hidden backlog below.
+        if (leaf.fresh_tail_start <= leaf.leading_anchor_count and not adopt_before_stop
+                and not (leaf_passes == 0 and client_spans(self) and self._last_compacted_store_id)):
             # Also reached with threshold_full_sweep_active: a sweep whose
             # "drained" raw prefix is really a tail covering the whole
             # session must yield like any other blocked pass, or the sweep

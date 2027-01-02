@@ -52,7 +52,8 @@ class Server:
             name = call_id or f"call-{next(self.numbers)}"
             turn += [self.stamped("assistant", (said or "") if not at else "", tool_calls=[
                         dict(id=name, type="function", function=dict(name="read_file", arguments=json.dumps({"path": name})))]),
-                     self.stamped("tool", f"result of {name}", tool_call_id=name, tool_name="read_file")]
+                     self.stamped("tool", f"result of {name}" + getattr(self, "padding", ""),
+                                  tool_call_id=name, tool_name="read_file")]
         turn.append(self.stamped("assistant", answer))
         if ingest:
             engine = LCMEngine(config=LCMConfig(**self.config), hermes_home=str(self.path))
@@ -62,6 +63,7 @@ class Server:
                 if compact:
                     view = engine.compress(view, current_tokens=40_000, force=True)
                     self.status = engine._last_compression_status
+                    self.view = view
                     # Hermes saves the shortened list in place and gives every row of it an id and a time of its own.
                     view = [row if row.get("message_uid") and row.get("timestamp") else
                             {**self.stamped(row["role"], row["content"]), **{k: v for k, v in row.items() if k == "message_uid" and v}}
@@ -434,3 +436,84 @@ def test_a_client_row_keeps_its_place_even_in_a_slice(server, summaries, monkeyp
     assert 8 in server.read(_covered)
     client.ask("q9", "a9", compact=True)
     assert [None, None] in observed  # the same rows now stand under a summary
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_one_early_edit_keeps_the_summary_in_view(server, summaries, stream):
+    server.config.update(leaf_chunk_tokens=4000, fresh_tail_count=4,
+                         threshold_full_sweep_enabled=True, survival_fit=True)
+    client = Client(server)
+    for n in range(16):
+        if n == 7:
+            client.chat[3]["content"] = "changed"
+        client.ask(f"q{n}", f"a{n}" + " amber birch cedar" * 500, said=f"look {n}" if stream else None, compact=n >= 8)
+        if n >= 8:
+            assert any("Earlier turns." in row["content"] for row in server.view)
+            assert server.view[-1]["content"] == f"q{n}"
+    assert max(server.read(_covered)) > 33
+    assert len(server.rows()) == 65
+
+
+def test_a_stream_larger_than_one_leaf_makes_progress(server, summaries):
+    server.config.update(leaf_chunk_tokens=40_000, fresh_tail_count=24,
+                         threshold_full_sweep_enabled=True, survival_fit=True)
+    server.padding = " amber birch cedar" * 500
+    client = Client(server).ask("q0", "answer", tools=30, said="checking")
+    server.padding = ""
+    for n in range(1, 15):
+        client.ask(f"q{n}", f"a{n}")
+    last = 0
+    for n in range(15, 19):
+        client.ask(f"q{n}", f"a{n}", compact=True)
+        covered = server.read(_covered)
+        assert sorted(covered) == list(range(1, max(covered) + 1))
+        assert max(covered) > last
+        last = max(covered)
+        if last < 62:
+            assert any(row["content"] == "checking answer" for row in server.view)
+    assert last >= 62
+
+
+def test_only_blanks_at_stream_joints_are_ignored(server):
+    client = Client(server).ask("q0", "two  words", said="a\n\nb")
+    client.chat[1]["content"] = "a\n\nb\n\n\n  two  words"
+    client.ask("q1", "a1")
+    assert server.stored() == ["q0", "a\n\nb+", "=", "two  words", *turns(1)]
+    client.chat[1]["content"] = "a\n\nb\n\n\n  two words"
+    client.ask("q2", "a2")
+    assert server.stored()[-5:] == [client.chat[1]["content"], *turns(2)]
+
+
+def test_turn_read_again_after_enabling_ids(server, monkeypatch):
+    rows = [server.stamped("user", "hi"), server.stamped("assistant", "done")]
+    for mode in ("off", "shadow", "shadow"):
+        monkeypatch.setenv("LCM_HOST_MESSAGE_UID", mode)
+        server.read(lambda e: e.ingest([dict(row) for row in rows]))
+    assert server.stored() == ["hi", "done"]
+
+
+def test_a_failed_question_over_the_trigger_does_not_repeat_the_history(server, summaries):
+    server.config.update(leaf_chunk_tokens=1200, fresh_tail_count=4)
+    client = Client(server)
+    for n in range(9):
+        client.ask(f"q{n}", f"a{n}" + " amber" * 300)
+    original = server.stored()
+    def ask(engine):
+        question = server.stamped("user", "next")
+        view = engine.compress([*client.chat, dict(role="user", content="failed"), question],
+                               current_tokens=40_000, force=True)
+        assert any("Earlier turns." in row["content"] for row in view)
+        assert [row["content"] for row in view[-2:]] == ["failed", "next"]
+        joined = server.stamped("user", "failed\n\nnext", _absorbed_message_uids=[question["message_uid"]])
+        engine.ingest([*view[:-2], joined, server.stamped("assistant", "done")])
+
+    server.read(ask)
+    assert server.stored() == [*original, "failed", "next", "done"]
+
+
+def test_a_partial_paragraph_match_leaves_the_other_answer_free(server):
+    client = Client(server).ask("q0", "a0").ask("q1", "a1")
+    client.chat[1]["content"] = "changed\n\na1"
+    client.chat[2]["content"] = "new question"
+    client.ask("q2", "a2").ask("q3", "a3")
+    assert server.stored() == [*turns(0, 1), "changed\n\na1", "new question", *turns(2, 3)]

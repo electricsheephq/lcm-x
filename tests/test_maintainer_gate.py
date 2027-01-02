@@ -276,7 +276,8 @@ def test_review_lanes_hint_never_blocks_readiness(checks_present):
             ([{"filename": path}], ["lcm-memory-preservation", "turn-path"], BOTH_LANES)
             for path in (
                 "engine.py", "survival_fit.py", "__init__.py", "compaction.py", "identity_anchor.py",
-                "assembly_plan.py", "compaction_policy.py", "compaction_request.py", "compress_run.py",
+                "assembly_plan.py", "client_history.py", "compaction_policy.py", "compaction_request.py",
+                "compress_run.py",
                 "leaf_prep.py", "summary_attempt.py", "summary_outcome.py", "survival_codec.py", "tool_pairs.py",
                 "config.py",
                 "db_bootstrap.py",
@@ -326,7 +327,7 @@ def test_review_lanes_hint_never_blocks_readiness(checks_present):
         ),
     ],
     ids=["engine", "survival-fit", "pre-llm-hook", "compaction", "ingest-identity",
-         "assembly-plan", "compaction-policy", "compaction-request", "compress-run", "leaf-prep",
+         "assembly-plan", "client-history", "compaction-policy", "compaction-request", "compress-run", "leaf-prep",
          "summary-attempt", "summary-outcome", "survival-codec", "tool-pairs",
          "config",
          "db-bootstrap",

@@ -61,6 +61,8 @@ PROBE = textwrap.dedent(r"""
                     if streamed:
                         report["visible"].append("what was said" in asked and "answer p0" not in asked)
                     text = f"I look first, {now['turn']}."
+                    if sys.argv[3] == "blanks":
+                        text += "\n"
                     call = [{"id": f"call_{now['turn']}", "type": "function", "function": {"name": "read_file", "arguments": json.dumps({"path": str(home / "note.txt")})}}]
                 else:
                     text = f"answer {now['turn']} {padding(now['turn'])}".rstrip()
@@ -133,10 +135,12 @@ PROBE = textwrap.dedent(r"""
             db.close()
 
     plain, stream, report = [], [], {}
-    streamed = sys.argv[3] == "stream"
+    streamed = sys.argv[3] in ("stream", "edit", "blanks")
     if streamed:
         report.update(coverage=[], visible=[])
     for n in range(int(sys.argv[2])):
+        if n == 5 and sys.argv[3] == "edit":
+            plain[3]["content"] = "changed"
         ask(plain, f"p{n}", stream=streamed)
         if streamed:
             with sqlite3.connect(f"file:{home / 'lcm.db'}?mode=ro", uri=True) as db:
@@ -168,7 +172,7 @@ def run_probe(tmp_path, words, turns, mode="plain"):
     if words:
         # Keep the chat short while exercising the host's own threshold and summary route.
         env.update(LCM_ABSOLUTE_THRESHOLD_TOKENS="22000", LCM_FRESH_TAIL_COUNT="4",
-                   LCM_LEAF_CHUNK_TOKENS="12000" if mode == "stream" else "4000")
+                   LCM_LEAF_CHUNK_TOKENS="12000" if mode in ("stream", "edit") else "4000")
     run = subprocess.run([python, "-c", PROBE, str(words), str(turns), mode], cwd=src or None, env=env,
                          capture_output=True, text=True, timeout=280, check=False)
     assert run.returncode == 0, run.stderr[-6000:]
@@ -208,5 +212,17 @@ def test_a_streamed_chat_keeps_compacting(tmp_path):
     assert summaries >= 2
     for ids in report["coverage"]:
         assert ids == list(range(1, len(ids) + 1))
-        assert len(ids) % 4 in (0, 1)
+        # A partial answer may stay in view. A call and its result still share a leaf boundary.
+        assert len(ids) % 4 != 2
     assert rows == [text for n in range(10) for text in turn(f"p{n}")]
+
+
+def test_an_early_edit_keeps_the_summary_in_the_model_prompt(tmp_path):
+    report = run_probe(tmp_path, 3600, 10, "edit")
+    assert report["visible"][-3:] == [True] * 3
+    assert len(report["plain"][0]) == 41
+
+
+def test_a_newline_before_a_call_adds_no_copy(tmp_path):
+    report = run_probe(tmp_path, 10, 3, "blanks")
+    assert report["plain"][0] == [text for n in range(3) for text in turn(f"p{n}")]
