@@ -117,3 +117,58 @@ def test_known_tail_rejoined_with_a_new_question(tmp_path, monkeypatch, mode):
             engine.ingest(deepcopy(view))
         assert replay.call_args.kwargs["cursor"] == len(full)
         assert [row[:3] for row in stored(engine)] == keys(view)
+
+
+@pytest.mark.parametrize("mode", ["shadow", "on"])
+@pytest.mark.parametrize("second", [1, 2])
+def test_second_undo_then_the_same_question(tmp_path, monkeypatch, mode, second):
+    """The list is now shorter than the remembered one, too, and the new question has the words of the one it replaces."""
+    monkeypatch.setenv("LCM_HOST_MESSAGE_UID", mode)
+    _state_db(tmp_path, [("S", None, None)])
+    chat = Chat()
+    full = [row for i in range(5) for row in chat.turn(f"t{i}")]
+    expected = keys(full)
+    with opened(tmp_path, fresh_tail_count=30, leaf_chunk_tokens=20_000) as engine:
+        engine.ingest(deepcopy(full))
+        view = full[:-4]
+        assert engine.compress(deepcopy(view), current_tokens=100, force=True) == view
+        taken_back, view = view[-4 * second:], view[:-4 * second]
+        for row in chat.turn("again", texts=tuple(taken_back[i]["content"] for i in (0, 2, 3))):
+            view = [*view, row]
+            expected.extend(keys([row]))
+            engine.ingest(deepcopy(view))
+            assert [row[:3] for row in stored(engine)] == expected
+    assert started(tmp_path, loaded(view)) == []
+
+
+def test_remembered_rows_without_a_stored_id_stay_known(tmp_path, monkeypatch):
+    """Rows stored while ids were off have none in the store. The remembered list still says that they are old."""
+    monkeypatch.setenv("LCM_HOST_MESSAGE_UID", "off")
+    _state_db(tmp_path, [("S", None, None)])
+    chat = Chat()
+    full = [row for i in range(4) for row in chat.turn(f"t{i}")]
+    untimed = [{k: v for k, v in row.items() if k != "timestamp"} for row in full]
+    with opened(tmp_path, fresh_tail_count=30, leaf_chunk_tokens=20_000) as engine:
+        engine.ingest(deepcopy(untimed))
+        monkeypatch.setenv("LCM_HOST_MESSAGE_UID", "shadow")
+        view = untimed[:-4]
+        assert engine.compress(deepcopy(view), current_tokens=100, force=True) == view
+        question = chat.row("next", "user")
+        engine.ingest(deepcopy([*view, question]))
+        assert [row[:3] for row in stored(engine)] == keys([*full, question])
+
+
+@pytest.mark.xfail(strict=True, reason="#1525: with ids off the turns after an undo and an unchanged compress are still missed")
+def test_ids_off_keeps_the_fault(tmp_path, monkeypatch):
+    monkeypatch.setenv("LCM_HOST_MESSAGE_UID", "off")
+    _state_db(tmp_path, [("S", None, None)])
+    chat = Chat()
+    full = [row for i in range(4) for row in chat.turn(f"t{i}")]
+    with opened(tmp_path, fresh_tail_count=30, leaf_chunk_tokens=20_000) as engine:
+        engine.ingest(deepcopy(full))
+        view = full[:-8]
+        if engine.compress(deepcopy(view), current_tokens=100, force=True) != view:
+            pytest.fail("setup: the compress changed the list", pytrace=False)
+        new = chat.turn("new")
+        engine.ingest(deepcopy([*view, *new]))
+        assert [row[:3] for row in stored(engine)] == keys([*full, *new])

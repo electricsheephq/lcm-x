@@ -11200,7 +11200,7 @@ class LCMEngine(
         # without advancing the cursor. Only expose a tail of new host ids.
         # A compaction owns its output even when Hermes gave it all new ids.
         if (not self._ingest_cursor_needs_reconcile and not proof and cached_source_identities is not None
-                and cursor > len(cached_source_identities) and host_message_uid_mode() != "off"
+                and self._ingest_cursor > len(cached_source_identities) and host_message_uid_mode() != "off"
                 and _valid_uid(messages[-1].get("message_uid"))):
             known = {m.get("message_uid") for m in self._last_active_replay_messages
                      if _valid_uid(m.get("message_uid"))}
