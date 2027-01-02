@@ -2,7 +2,17 @@
 
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
+
+
+# As with the coverage walk, only this compression may use the identities of its working copies.
+_CLIENT_SPANS = ContextVar("client_spans", default=None)
+
+
+def client_spans(engine):
+    scope = _CLIENT_SPANS.get()
+    return scope[1] if scope is not None and scope[0] is engine else None
 
 
 @dataclass

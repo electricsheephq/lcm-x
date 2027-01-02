@@ -29,6 +29,7 @@ jobs:
             assembly_plan.py
             aux_session.py
             bypass.py
+            client_history.py
             codex_routing.py
             compaction.py
             compaction_policy.py

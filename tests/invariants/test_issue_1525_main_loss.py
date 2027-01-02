@@ -78,3 +78,26 @@ def test_stored_shape_comparison(case):
     else:
         with pytest.raises(pytest.fail.Exception, match="first difference=.*lengths="):
             _expect_stored_shape(observed, fixed, known, "synthetic known shape", StoredRowsMismatch)
+
+
+@pytest.mark.parametrize("mode", ["on", "shadow"])
+def test_undo_then_prompt_with_host_ids(tmp_path, monkeypatch, mode):
+    """I1: the same unchanged /compress as above, including the host's occurrence keys."""
+    from tests.test_host_uid_shadow import _state_db
+
+    monkeypatch.setenv("LCM_HOST_MESSAGE_UID", mode)
+    home = tmp_path / "home"
+    home.mkdir()
+    _state_db(home, [("parent", None, None)])
+    full = [dict(message(f"row {i}", float(i + 10), "assistant" if i % 2 else "user"), message_uid=f"m{i}")
+            for i in range(8)]
+    fresh = [dict(full[i], timestamp=70. + i, message_uid=f"new{i}") for i in (0, 1)]
+    with engine_context(tmp_path, window=128000, session_id="parent", conversation_id="conv") as engine:
+        engine.ingest(deepcopy(full))
+        view = full[:-2]
+        assert engine.compress(deepcopy(view), current_tokens=100, force=True) == view
+        for row in fresh:
+            view = [*view, row]
+            engine.ingest(deepcopy(view))
+            stored = engine._store.get_session_messages("parent")
+            assert [r["observed_at"] for r in stored] == [r["timestamp"] for r in full + view[6:]]

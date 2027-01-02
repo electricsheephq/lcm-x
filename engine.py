@@ -210,6 +210,7 @@ from .identity_anchor import (
 )
 from .host_uid import HostUidShadowMixin, _uid_recognition_pass, _valid_uid
 from .host_row_recovery import HostPersistenceReader, HostRowRecoveryMixin
+from .client_history import CLIENT_PLACE, ClientHistoryMixin, client_rows
 from .unended_catchup import UnendedCatchupMixin
 from .host_uid_emit import (
     ADDRESS_KEYS, IDENTITY_KEYS, carry_identity, identity_emit_enabled, record_absorbed_message,
@@ -1177,6 +1178,7 @@ class LCMEngine(
     IdentityAnchorMixin,
     HostUidShadowMixin,
     HostRowRecoveryMixin,
+    ClientHistoryMixin,
     UnendedCatchupMixin,
     StoreCompleteMixin,
     SurvivalFitMixin,
@@ -8879,6 +8881,22 @@ class LCMEngine(
             if identity is None:
                 continue
             identity = _proof_user_identity(identity)
+            # A failed API turn can leave two questions together, even behind a
+            # summary. Hermes joins them after compress. Both must be in our output.
+            if (identity[0] == "user" and len(effective) + 1 < len(target)
+                    and self._session_platform == "api_server"
+                    and getattr(self, "_client_chat", None) == self._session_id):
+                left, right = target[len(effective):len(effective) + 2]
+                if (left[0] == right[0] == "user" and left[2:] == right[2:] == identity[2:] == ("", "", "")
+                        and identity[1] == left[1] + "\n\n" + right[1]
+                        and (absorbed := messages[index].get("_absorbed_message_uids"))
+                        and isinstance(absorbed, list)):
+                    metadata = [m for m in proof.get("output_metadata", ()) if m.get("identity_sha256")]
+                    if len(metadata) != len(target) or (
+                            (uid := metadata[len(effective) + 1].get("message_uid")) and uid not in absorbed):
+                        return None
+                    effective.extend((left, right))
+                    continue
             if len(effective) == len(target) - 1 and _merge_append_cut(  # the proof strips B's trailing whitespace
                 identity, lambda head: _proof_user_identity(head) == target[-1], len(target[-1][1])
             ):
@@ -11196,6 +11214,35 @@ class LCMEngine(
                 else:
                     self._ingest_cursor_needs_reconcile = True
         cached_source_identities = getattr(self, "_last_active_replay_source_identities", None)
+        # #1525: after /undo an unchanged compress can remember a shorter list
+        # without advancing the cursor. Only expose a tail of new host ids.
+        # A compaction owns its output even when Hermes gave it all new ids.
+        if (not self._ingest_cursor_needs_reconcile and not proof and cached_source_identities is not None
+                and self._ingest_cursor > len(cached_source_identities) and host_message_uid_mode() != "off"):
+            known = {m.get("message_uid") for m in self._last_active_replay_messages
+                     if _valid_uid(m.get("message_uid"))}
+            tail = []
+            for idx in range(n - 1, -1, -1):
+                uid = messages[idx].get("message_uid")
+                if not _valid_uid(uid):  # It decides nothing: between or behind new rows it is new as well.
+                    continue
+                if uid in known:
+                    break
+                tail.append((idx, uid))
+            if tail and tail[-1][0] < cursor and (lineage := self._host_uid_lineage_key()[0]) is not None:
+                try:
+                    bound = self._store.host_uid_bindings_for(
+                        lineage, [uid for _, uid in tail], ("canonical", "version", "engine"))
+                except Exception as exc:
+                    self._raise_ingest_busy(exc)
+                    logger.debug("LCM undo uid lookup unavailable", exc_info=True)
+                else:
+                    fresh = next((i for i, (_, uid) in enumerate(tail) if uid in bound), len(tail))
+                    if fresh and (start := tail[fresh - 1][0]) < cursor:
+                        # Rows without an id right in front of them, behind the remembered list, open the same turn.
+                        while start > len(cached_source_identities) and not _valid_uid(messages[start - 1].get("message_uid")):
+                            start -= 1
+                        cursor = self._ingest_cursor = start
         current_prefix_identities = (
             [self._message_replay_identity(message, strip_carrier=False) for message in messages[:cursor]]
             if cursor > 0 and cached_source_identities is not None and len(cached_source_identities) >= cursor
@@ -11242,6 +11289,7 @@ class LCMEngine(
         self._reowned_receipt_ids = None
         self._reowned_receipt_pairs = {}
         provisional_tool_rewind: set[int] = set()
+        client_history, client_places = None, {}
         if self._ingest_cursor_needs_reconcile:
             reconcile_messages = self._cold_reader_replay_messages(messages, replay_messages, ignored_original_messages)
             self._identity_anchor_note_media(messages)
@@ -11257,23 +11305,39 @@ class LCMEngine(
                     ignored_original_messages=ignored_original_messages, skipped_indexes=set(), probe=True,
                 )]
 
-            self._ingest_cursor = self._reconcile_ingest_cursor_from_store(
-                reconcile_messages,
-                allow_session_end_replay_proof=allow_session_end_replay_proof,
-                session_counts=bind_session_counts,
-                **({"uid_fetched": uid_fetched} if uid_recognition else {}),
-                ingest_drop_decisions=ingest_drop_decisions, original_messages=messages,
-                provisional_tool_rewind=provisional_tool_rewind,
-            )
-            today = self._ingest_cursor
-            ledger_run = self._ledger_cold_cursor(
-                reconcile_messages, ignored_original_messages, today,
-                bind_session_counts[0] if bind_session_counts else 0, after_commit)
-            self._ingest_cursor = max(today, ledger_run["k"])
+            if (from_client := self._client_history(messages, reconcile_messages, ignored_original_messages)) is not None:
+                client_history, client_places = from_client
+                self._client_chat = self._session_id
+                # #4135: the client's own copy of the chat; the rows behind it have their ids and times.
+                count = client_rows(messages)
+                # Even the clock can agree across clients. A time match cannot consume a new host ID.
+                if host_message_uid_mode() != "off":
+                    stamped = {i: m["message_uid"] for i, m in enumerate(messages)
+                               if i >= count and _valid_uid(m.get("message_uid"))}
+                    bound = self._host_uid_host_uids(stamped.values())
+                    new_prefix_occurrences.update(i for i, uid in stamped.items() if uid not in bound)
+                today = self._ingest_cursor = next((i for i in range(count) if i not in client_history), count)
+                self._record_ingest_reconciliation(
+                    action="advanced cursor", reason="matched the history that a client sent", cursor=today, incoming=n,
+                    session_count=self._store.get_session_count(self._session_id), stored_tail_count=len(client_history))
+            else:
+                self._ingest_cursor = self._reconcile_ingest_cursor_from_store(
+                    reconcile_messages,
+                    allow_session_end_replay_proof=allow_session_end_replay_proof,
+                    session_counts=bind_session_counts,
+                    **({"uid_fetched": uid_fetched} if uid_recognition else {}),
+                    ingest_drop_decisions=ingest_drop_decisions, original_messages=messages,
+                    provisional_tool_rewind=provisional_tool_rewind,
+                )
+                today = self._ingest_cursor
+                ledger_run = self._ledger_cold_cursor(
+                    reconcile_messages, ignored_original_messages, today,
+                    bind_session_counts[0] if bind_session_counts else 0, after_commit)
+                self._ingest_cursor = max(today, ledger_run["k"])
             self._ingest_cursor_needs_reconcile = False
         cursor = min(max(self._ingest_cursor, 0), n)
         durable = None
-        if reconciled_existing_session:
+        if reconciled_existing_session and client_history is None:
             try:
                 durable = self._durable_commit_proof_payload()
             except Exception:
@@ -11315,7 +11379,7 @@ class LCMEngine(
         replayed_tool_segment_indexes = (
             self._replayed_tool_segment_indexes_after_cursor(
                 reconcile_messages, cursor, **({"consumed_pairs": consumed_pairs} if consumed_pairs else {}))
-            if reconciled_existing_session and today > 0 and cursor > 0
+            if reconciled_existing_session and client_history is None and today > 0 and cursor > 0
             else set()
         )
         replayed_tool_segment_indexes -= new_prefix_occurrences
@@ -11331,6 +11395,24 @@ class LCMEngine(
                 cursor,
                 n,
             )
+        replayed_tool_segment_indexes |= {idx for idx in client_history or () if idx >= cursor}
+        # A second compress can consume the output proof and return the same list. Hermes then
+        # joins the leading summary and question. Only the rows shifted by that join can use
+        # the previous ingest's stamps here. Leave the join itself to the normal replay check.
+        if (not reconciled_existing_session and not proof and getattr(self, "_client_chat", None) == self._session_id
+                and self._session_platform == "api_server"
+                and current_prefix_identities is not None and 2 < cursor == len(cached_active_replay_messages)
+                and messages[0].get("role") == "user" and _valid_uid(messages[0].get("message_uid"))
+                and messages[0]["message_uid"] == cached_active_replay_messages[0].get("message_uid")
+                and all(row.get("role") == "user" for row in cached_active_replay_messages[:2])):
+            for idx in range(1, cursor - 1):
+                row, prior = messages[idx], cached_active_replay_messages[idx + 1]
+                if (row.get("role") in ("user", "assistant") and not row.get("tool_calls")
+                        and current_prefix_identities[idx] == cached_source_identities[idx + 1]
+                        and row.get("content") == prior.get("content") and _valid_uid(row.get("message_uid"))
+                        and _normalize_observed_at(row.get("timestamp")) is not None
+                        and self._host_occurrence_metadata(row) == self._host_occurrence_metadata(prior)):
+                    replayed_tool_segment_indexes.add(idx)
         # #436: recognise host replays per occurrence (host stamp + full payload identity) in front of
         # the ordered-prefix result above. Fail-open: an error keeps today's path.
         if reconciled_existing_session:
@@ -11417,6 +11499,15 @@ class LCMEngine(
                             anchor_plan["replayed"].add(idx)
                             anchor_plan.setdefault("explained", set()).add(idx)
                 anchor_plan["replayed"] -= replayed_tool_segment_indexes
+                # After off -> shadow the exact occurrence can predate UID capture. A
+                # different bound ID still wins over equal text and time (#4135).
+                if client_history is not None and new_prefix_occurrences:
+                    matches = {i: rows[0]["store_id"] for i, rows in anchor_plan.get("matched", {}).items()
+                               if i in new_prefix_occurrences and len(rows) == 1 and i in anchor_plan["replayed"]
+                               and rows[0].get("observed_at") == _normalize_observed_at(messages[i].get("timestamp"))}
+                    if matches and (key := self._host_uid_lineage_key()[0]) is not None:
+                        known = self._store.host_uid_uids_of_stores(key, matches.values())
+                        new_prefix_occurrences.difference_update(i for i, sid in matches.items() if sid not in known)
                 # A reused stamp cannot override positive evidence of a new uid.
                 anchor_plan["replayed"] -= new_prefix_occurrences
                 for idx in new_prefix_occurrences:
@@ -11713,6 +11804,14 @@ class LCMEngine(
                     messages_to_store_with_index, protected_messages, store_ids)
                 if (kind := self._ingest_precomputed_marker(idx, protected, (prepared or {}).get("view_only"))
                     or self._ingest_precomputed_marker(idx, msg, (prepared or {}).get("view_only"))) is not None}
+        if client_places:
+            try:
+                with self._ingest_evidence():
+                    self._store.add_message_relations([[(stored_at[idx], CLIENT_PLACE, stored_at[idx], place, None)]
+                                                       for idx, place in client_places.items() if stored_at.get(idx)])
+            except Exception as exc:
+                self._raise_ingest_busy(exc)
+                logger.warning("LCM client-place relation write failed (%s)", type(exc).__name__)
         self._link_restamped_occurrences(messages, stored_at, restamp_metadata, recovery_fallback)
         self._link_borrowed_stamp_occurrences(messages, stored_at)
         if anchor_plan is not None:

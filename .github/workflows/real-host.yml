@@ -70,6 +70,7 @@ jobs:
             tests/test_issue_1306_cli_new.py \
             tests/invariants/test_issue_1438_cli_new.py \
             tests/test_real_plugin_manager_identity.py \
+            tests/test_real_host_api_history.py \
             tests/test_real_host_bypass_cooldown_wire.py \
             tests/test_real_host_cold_compress.py \
             tests/test_real_host_compress_first.py \
@@ -89,6 +90,7 @@ jobs:
             tests/test_real_host_recovery_attempts.py \
             tests/test_real_host_review_fork.py \
             tests/test_real_host_saved_output.py \
+            tests/test_real_host_undo.py \
             tests/test_real_turn_loop_acp_override.py \
             tests/test_session_end_attribution_host.py \
             tests/test_real_plugin_manager_compaction.py \
