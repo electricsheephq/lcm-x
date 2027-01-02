@@ -195,7 +195,8 @@ from .reconcile import _HERMES_PRUNED_TOOL_PLACEHOLDER, _QUOTED_MARKS_AS_FILES, 
 from .reconcile import _hermes_salvage_protected_positions
 from .reconcile import (
     _OOB_MESSAGE_BLOCK_MARKER, _commit_proof_identity_digest, _emitted_user_replay_digest,
-    _clock, _has_lossy_redacted_identity, _host_row_key, _merge_append_cut, _proof_user_identity, SessionRebound,
+    _clock, _has_lossy_redacted_identity, _host_row_key, _is_whole_preserved_todo_text,
+    _merge_append_cut, _proof_user_identity, SessionRebound,
 )
 from . import compaction
 from .compaction import (
@@ -9085,7 +9086,7 @@ class LCMEngine(
         if str(msg.get("role") or "") == "system":
             return True
         stripped = content.lstrip()
-        if stripped.startswith(_PRESERVED_OBJECTIVE_CONTEXT_PREFIX) or stripped.startswith(_PRESERVED_TODO_CONTEXT_PREFIX):
+        if stripped.startswith(_PRESERVED_OBJECTIVE_CONTEXT_PREFIX) or _is_whole_preserved_todo_text(stripped):
             return True
         end = self._verified_lcm_summary_prefix_end(content)
         return end is not None and not content[end:].strip()
@@ -9113,7 +9114,7 @@ class LCMEngine(
             ) or _carries_survival_notice(msg.get("content"), content)  # #582: the fit's notice in the system slot
         if content.lstrip().startswith(_PRESERVED_OBJECTIVE_CONTEXT_PREFIX):
             return True
-        if content.lstrip().startswith(_PRESERVED_TODO_CONTEXT_PREFIX):
+        if _is_whole_preserved_todo_text(content):
             return True
         if "[Expand for details:" not in content:
             return False
@@ -9130,7 +9131,7 @@ class LCMEngine(
         text = normalize_content_value(msg.get("content")) or ""  # as stored: a message with a picture is JSON there
         content = text.lstrip()
         if not self._session_id or msg.get("role") == "system" or "[Expand for details:" not in content or (
-                content.startswith(_PRESERVED_TODO_CONTEXT_PREFIX)):
+                _is_whole_preserved_todo_text(content)):
             return True  # without a session nothing tells whose summary it is
         header, objective = self._LCM_SUMMARY_PART_HEADER_RE, _PRESERVED_OBJECTIVE_CONTEXT_PREFIX + "\n"
         parts = [cut.end() for cut in re.finditer(r"(?:\A|\n\n---\n\n)(?=\[)", content) if header.match(content, cut.end())]
@@ -12103,7 +12104,7 @@ class LCMEngine(
                 if (
                     self._is_context_summary_content(replay_text)
                     or replay_text_stripped.startswith(_PRESERVED_OBJECTIVE_CONTEXT_PREFIX)
-                    or replay_text_stripped.startswith(_PRESERVED_TODO_CONTEXT_PREFIX)
+                    or _is_whole_preserved_todo_text(replay_text_stripped)
                 ):
                     boundary_seen_synthetic_summary_before = True
             compression_carried_active_placeholder = False
@@ -13486,7 +13487,7 @@ class LCMEngine(
     @staticmethod
     def _is_preserved_todo_context_message(message: Dict[str, Any]) -> bool:
         content = text_content_for_pattern_matching(message.get("content")) or ""
-        return content.lstrip().startswith(_PRESERVED_TODO_CONTEXT_PREFIX)
+        return _is_whole_preserved_todo_text(content)
 
     @staticmethod
     def _preserved_objective_context_content(message: Dict[str, Any]) -> str:
@@ -14368,9 +14369,16 @@ class LCMEngine(
         # #283: on an uncut tail only strip replies to an ignored question. Match before adjacent
         # answers merge, following each original tool result to its possible stub.
         if not tail_cut and not result and len(anchor_source) > len(tail_messages):
+            fresh_tail_start = self._fresh_tail_start(tail_messages)
             front = {}
-            for row, rendered in zip(tail_messages, assembly_tail_messages):
+            in_leading_prefix = True
+            for index, (row, rendered) in enumerate(zip(tail_messages, assembly_tail_messages)):
                 if row.get("role") not in {"assistant", "tool"}:
+                    in_leading_prefix = False
+                    if index >= fresh_tail_start:
+                        break
+                    continue
+                if not in_leading_prefix and index >= fresh_tail_start:
                     break
                 front[id(row)] = id(rendered)
             ignored, drop = False, set()

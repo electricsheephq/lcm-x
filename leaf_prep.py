@@ -317,12 +317,13 @@ _SUMMARY_SCAFFOLD = re.compile(
 def _is_stored_preserved_context(row: Dict[str, Any]) -> bool:
     from .reconcile import (
         _PRESERVED_OBJECTIVE_CONTEXT_PREFIX,
-        _PRESERVED_TODO_CONTEXT_PREFIX,
+        _is_whole_preserved_todo_text,
     )
 
     text = text_content_for_pattern_matching(row.get("content")) or ""
-    return row.get("role") != "tool" and text.lstrip().startswith(
-        (_PRESERVED_OBJECTIVE_CONTEXT_PREFIX, _PRESERVED_TODO_CONTEXT_PREFIX)
+    return row.get("role") != "tool" and (
+        text.lstrip().startswith(_PRESERVED_OBJECTIVE_CONTEXT_PREFIX)
+        or _is_whole_preserved_todo_text(text)
     )
 
 

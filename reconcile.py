@@ -373,6 +373,20 @@ def _has_lossy_redacted_identity(identity: tuple[str, str, str, str, str]) -> bo
     return _has_lossy_sensitive_redaction(identity[1]) or _has_lossy_sensitive_redaction(identity[3])
 
 
+def _todo_closing_status_ahead(lines: list[str], start_index: int) -> list[bool]:
+    """Precompute whether a later line before the next todo item carries a closing status suffix."""
+    ahead = [False] * (len(lines) - start_index + 1)
+    has_closing = False
+    for index in range(len(lines) - 1, start_index - 1, -1):
+        follow = lines[index]
+        if _TODO_ITEM_LINE_RE.match(follow):
+            has_closing = False
+        elif _TODO_ITEM_END_RE.search(follow):
+            has_closing = True
+        ahead[index - start_index] = has_closing
+    return ahead
+
+
 def _todo_annotation_span(content: str, start: int) -> int:
     """#516: the end of the todo annotation whose header starts at ``start``: the header line, its
     item block (an item whose text holds a blank line runs on to its status), then a reload notice
@@ -383,6 +397,8 @@ def _todo_annotation_span(content: str, start: int) -> int:
     if len(lines) < 2 or not _TODO_ITEM_LINE_RE.match(lines[1]):
         return end  # no item line: not a rendered snapshot (the host renders none), the header alone
     notice = open_item = False
+    closing_ahead: list[bool] | None = None
+    closing_base = 0
     for index, line in enumerate(lines[1:], 2):
         if line == _TODO_CLOSING_LINE and not open_item:
             return end + 1 + len(line)
@@ -391,9 +407,28 @@ def _todo_annotation_span(content: str, start: int) -> int:
                 break
             notice = True
         elif line.strip() and not notice:
-            open_item = not _TODO_ITEM_END_RE.search(line)
+            if _TODO_ITEM_END_RE.search(line):
+                open_item = False
+            else:
+                if closing_ahead is None:
+                    closing_base = index
+                    closing_ahead = _todo_closing_status_ahead(lines, closing_base)
+                open_item = closing_ahead[index - closing_base]
         end += 1 + len(line)
     return end
+
+
+def _is_whole_preserved_todo_text(text: str) -> bool:
+    """Return true only when ``text`` is a standalone preserved task list with no trailing user body."""
+    stripped = text.lstrip()
+    if not stripped.startswith(_PRESERVED_TODO_CONTEXT_PREFIX):
+        return False
+    end = _todo_annotation_span(stripped, 0)
+    if not stripped[end:].strip():
+        return True
+    if "\n\n" in stripped or "\n" not in stripped:
+        return False
+    return not _TODO_ITEM_LINE_RE.match(stripped.split("\n", 2)[1])
 
 
 class _UidStoreMap(dict):
