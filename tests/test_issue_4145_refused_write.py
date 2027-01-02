@@ -203,20 +203,50 @@ def test_a_single_write_reserves_the_store_and_runs_once(table):
     assert ran == ["BEGIN IMMEDIATE"] and not conn.in_transaction
 
 
-def test_an_interrupt_just_after_the_store_was_reserved_leaves_it_free(table, monkeypatch):
+@pytest.mark.parametrize("when", ["the store was reserved", "the commit begins"])
+def test_an_interrupt_leaves_the_store_free(table, monkeypatch, when):
     conn, execute = table(None), SharedConnection.execute
 
-    def interrupted(self, sql, *args):
-        cursor = execute(self, sql, *args)
-        if sql == "BEGIN IMMEDIATE":
+    def interrupted(self, sql="", *args):
+        if sql in ("", "BEGIN IMMEDIATE"):  # "" is commit()
+            sql and execute(self, sql, *args)
             raise KeyboardInterrupt
-        return cursor
-    monkeypatch.setattr(SharedConnection, "execute", interrupted)
+        return execute(self, sql, *args)
+    monkeypatch.setattr(SharedConnection, "execute" if "reserved" in when else "commit", interrupted)
     with pytest.raises(KeyboardInterrupt):
         conn.execute("UPDATE t SET a=9")
     monkeypatch.undo()
     assert not conn.in_transaction
     table(None).execute("INSERT INTO t VALUES (1)")  # another chat can save at once
+
+
+def test_a_deadline_that_ends_the_reservation_leaves_the_store_free(table):
+    conn, other, ended = table(None), table(None), 0
+    for steps in range(1, 9):  # SQLite calls back after so many steps: before, in and after BEGIN.
+        calls = iter([1])
+        conn.set_progress_handler(lambda calls=calls: next(calls, 0), steps)
+        try:
+            conn.execute("UPDATE t SET a=9 WHERE a=77")
+        except sqlite3.OperationalError as exc:
+            assert str(exc) == "interrupted"
+            ended += 1
+        conn.set_progress_handler(None, 0)
+        assert not conn.in_transaction
+        other.execute("DELETE FROM t")  # another chat can save at once
+    assert ended > 2
+
+
+def test_another_threads_transaction_is_never_thrown_away(table, monkeypatch):
+    conn = table(None)
+    conn.execute("BEGIN IMMEDIATE")
+    conn.execute("INSERT INTO t VALUES (1)")
+    looks = iter([False])  # The other thread's BEGIN came just after this look.
+    monkeypatch.setattr(SharedConnection, "in_transaction", property(lambda _self: next(looks, True)), raising=False)
+    with pytest.raises(sqlite3.OperationalError, match="within a transaction"):
+        conn.execute("INSERT INTO t VALUES (2)")
+    monkeypatch.undo()
+    conn.execute("COMMIT")
+    assert conn.execute("SELECT a FROM t").fetchall() == [(1,)]
 
 
 def test_a_single_write_whose_transaction_sqlite_ended_is_not_reported_stored(table):
