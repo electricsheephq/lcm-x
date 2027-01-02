@@ -1,0 +1,48 @@
+name: Eve adapter
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/eve-adapter.yml
+      - adapters/eve/**
+  push:
+    paths:
+      - .github/workflows/eve-adapter.yml
+      - adapters/eve/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  eve-adapter:
+    name: Eve adapter tests (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: adapters/eve
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24.22.3'
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: '0.13.7'
+      - name: Install dependencies and vendor the pinned core
+        run: |
+          npm ci
+          uv python install 3.12.16
+          git fetch --no-tags --depth=1 https://github.com/electricsheephq/lcm-x.git refs/tags/v0.31.5
+          npm run vendor
+      - name: Check the vendored tool schemas
+        run: |
+          "$(uv python find 3.12.16)" -I scripts/gen_engine_tools.py
+          git diff --exit-code -- src/engine-tools.json
+      - name: Run Eve provider tests
+        run: LCMX_PYTHON="$(uv python find 3.12.16)" npm test
+      - name: Run Python host and writer tests
+        run: uv run --no-project --python 3.12.16 --with pytest==9.1.1 pytest -q -c writer/pytest.ini host writer
