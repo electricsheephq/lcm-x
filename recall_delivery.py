@@ -145,6 +145,7 @@ def deliver_recall(
     time_zone: str | None = None,
     incomplete: str | None = None,
     indexed: str | None = None,
+    preview: Callable | None = None,
 ) -> str:
     """Deliver ranked entries without changing retrieval or host-read policy."""
     # -- Response shaping (char-capped). The default snippets path retains the
@@ -573,6 +574,16 @@ def deliver_recall(
             response_char_cap=response_char_cap, expansion=expansion,
             delta_requested=delta_requested, arm_hits=arm_hits,
         )
+    if preview:
+        # Fit the original page first. Even JSON escaping in a different window must never cost a hit.
+        terms = recall_content_terms(query)
+        room = response_char_cap - len(json.dumps(response))
+        for item, entry in zip(hits_out, selected_entries):
+            old = item["snippet"]
+            piece = preview(entry["hit"], old, terms)
+            if piece != old and (cost := len(json.dumps(piece)) - len(json.dumps(old))) <= room:
+                item["snippet"] = piece
+                room -= cost
     return json.dumps(response)
 
 

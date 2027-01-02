@@ -14,6 +14,7 @@ import sqlite3
 import stat
 import threading
 import time
+from collections import Counter
 from contextlib import closing, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from types import SimpleNamespace
@@ -1686,6 +1687,8 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
                         if args.get("_payload_any_term_stash"):
                             results[-1]["_own_text"] = hit.get("content") or ""
                     if args.get("mode") == "recall":
+                        if "_preview_rows" in kwargs:
+                            kwargs["_preview_rows"][hit["store_id"]] = hit.get("content") or ""
                         if "_like_excerpt" in hit:
                             results[-1]["_like_excerpt"] = hit["_like_excerpt"]
                         results[-1]["_filled_snippet"] = _lcm_recall_filled_snippet(
@@ -2387,13 +2390,17 @@ def _lcm_grep_full_text_with_deadline(
                 read_engine._store._trigram_usable = False
             read_engine._dag = read_io.dag
             require_remaining("full-text search")
+            preview_rows = {}  # keep already-read text out of grep's JSON
             payload = json.loads(
                 _lcm_grep_full_text(
                     args,
                     engine=read_engine,
                     _limit_cap=limit_cap,
+                    _preview_rows=preview_rows,
                 )
             )
+            if preview_rows:
+                payload["_preview_rows"] = preview_rows
             if time.monotonic() >= deadline:
                 return _lcm_grep_deadline_error(
                     str(args.get("mode") or "semantic").lower(), "full_text"
@@ -4003,6 +4010,54 @@ def _lcm_recall_content_window(
     }
 
 
+def _recall_preview(hit, shown, terms):
+    """Keep the original piece unless a better match was cut off or displaced by fusion (#2224)."""
+    from .ingest_content import contains_data_uri_base64, extract_all_externalized_payload_refs
+    from .search_query import TRIGRAM_SCRIPT_RE
+
+    text = hit.get("_preview_text") or ""
+    room = len(shown) - 6  # leave room for both ellipses
+    if (not text or room <= 0 or hit.get("role") not in ("user", "assistant") or text == shown
+            or contains_data_uri_base64(text) or extract_all_externalized_payload_refs(text)):
+        return shown
+    found = []
+    for term in terms:
+        pattern = _RECALL_PHRASE_GAP.join(map(re.escape, term.strip('"').split()))
+        if not TRIGRAM_SCRIPT_RE.search(term):
+            pattern = rf"(?<!\w){pattern}(?!\w)"
+        found.extend((m.start(), m.end(), term) for m in re.finditer(pattern, text, re.I) if len(m[0]) <= room)
+    if not found:
+        # A stemmed hit can have no literal occurrence. SQLite marked the form it actually matched.
+        if not (span := _lcm_recall_fts_match_span(hit.get("_fts_snippet"), text)):
+            return shown
+        start, end = span
+    else:
+        found.sort()
+        frequency = Counter(term for _, _, term in found)
+        held, best, left = Counter(), (), 0
+        for _, stop, term in found:
+            held[term] += 1
+            while stop - found[left][0] > room:
+                first = found[left][2]
+                held[first] -= 1
+                if not held[first]:
+                    del held[first]
+                left += 1
+            score = len(held), sum(1 / frequency[word] for word in held)
+            if score > best:
+                best, start, end = score, found[left][0], stop
+    if text[start:end] in shown.replace(">>>", "").replace("<<<", "") or end - start > room:
+        return shown
+    window = _lcm_recall_content_window(text, match_start=start, match_end=end, char_cap=room)
+    lo = window["content_offset"]
+    hi = lo + window["content_returned_chars"]
+    while 0 < lo < start and text[lo - 1:lo + 1].isalnum() and not TRIGRAM_SCRIPT_RE.match(text, lo):
+        lo += 1
+    while end < hi < len(text) and text[hi - 1:hi + 1].isalnum() and not TRIGRAM_SCRIPT_RE.match(text, hi):
+        hi -= 1
+    return ("..." if lo else "") + text[lo:hi].strip() + ("..." if hi < len(text) else "")
+
+
 def _lcm_recall_filled_snippet(snippet: Any, content: Any) -> str | None:
     """Return the word search's piece filled up on both sides from its own row.
 
@@ -4492,6 +4547,8 @@ def _lcm_recall_fts_arm(
             "_fts_snippet": row.get("snippet") or "",
             "from_current_session": bool(row.get("from_current_session")),
         }
+        if "_preview_rows" in payload:
+            hit["_preview_text"] = payload["_preview_rows"].get(store_id)
         if "tool_name" in row:
             hit["tool_name"] = row["tool_name"]
         if "_like_excerpt" in row:
@@ -6078,6 +6135,7 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
         summary_leads=summary_leads,
         limit_cap=_LCM_RECALL_LIMIT_CAP,
         snippet_chars=_LCM_RECALL_SNIPPET_CHARS,
+        preview=_recall_preview,
         response_char_cap=_LCM_RECALL_RESPONSE_CHAR_CAP,
         per_session_limit=_LCM_RECALL_ANSWER_READY_PER_SESSION_LIMIT,
         expanded_hit_limit=_LCM_RECALL_ANSWER_READY_EXPANDED_HIT_LIMIT,
