@@ -158,7 +158,8 @@ def test_remembered_rows_without_a_stored_id_stay_known(tmp_path, monkeypatch):
         assert [row[:3] for row in stored(engine)] == keys([*full, question])
 
 
-@pytest.mark.xfail(strict=True, reason="#1525: with ids off the turns after an undo and an unchanged compress are still missed")
+@pytest.mark.xfail(strict=True, raises=AssertionError,
+                   reason="#1525: with ids off the turns after an undo and an unchanged compress are still missed")
 def test_ids_off_keeps_the_fault(tmp_path, monkeypatch):
     monkeypatch.setenv("LCM_HOST_MESSAGE_UID", "off")
     _state_db(tmp_path, [("S", None, None)])
@@ -172,3 +173,37 @@ def test_ids_off_keeps_the_fault(tmp_path, monkeypatch):
         new = chat.turn("new")
         engine.ingest(deepcopy([*view, *new]))
         assert [row[:3] for row in stored(engine)] == keys([*full, *new])
+
+
+@pytest.mark.parametrize("mode", ["shadow", "on"])
+@pytest.mark.parametrize("without", [(1,), (1, 2), (3,), (2, 3)])
+@pytest.mark.parametrize("timed", [True, False])
+def test_new_turn_with_rows_without_an_id(tmp_path, monkeypatch, mode, without, timed):
+    """The question's id shows where the new turn begins. No result may be stored without its call."""
+    monkeypatch.setenv("LCM_HOST_MESSAGE_UID", mode)
+    _state_db(tmp_path, [("S", None, None)])
+    chat = Chat()
+    full = [row for i in range(4) for row in chat.turn(f"t{i}")]
+    new = [{k: v for k, v in row.items() if i not in without or k != "message_uid"} for i, row in enumerate(chat.turn("new"))]
+    if not timed:
+        new = [{k: v for k, v in row.items() if k != "timestamp"} for row in new]
+    with opened(tmp_path, fresh_tail_count=30, leaf_chunk_tokens=20_000) as engine:
+        engine.ingest(deepcopy(full))
+        view = full[:-8]
+        assert engine.compress(deepcopy(view), current_tokens=100, force=True) == view
+        engine.ingest(deepcopy([*view, *new]))
+        assert [row[:3] for row in stored(engine)] == keys([*full, *new])
+
+
+@pytest.mark.parametrize("mode", ["shadow", "on"])
+def test_undo_of_everything_then_the_end_of_the_session(tmp_path, monkeypatch, mode):
+    monkeypatch.setenv("LCM_HOST_MESSAGE_UID", mode)
+    _state_db(tmp_path, [("S", None, None)])
+    chat = Chat()
+    full = [row for i in range(4) for row in chat.turn(f"t{i}")]
+    with opened(tmp_path, fresh_tail_count=30, leaf_chunk_tokens=20_000) as engine:
+        engine.ingest(deepcopy(full))
+        assert engine.compress(deepcopy(full[:-8]), current_tokens=100, force=True) == full[:-8]
+        engine.ingest([])
+        engine.on_session_end("S", [])
+        assert [row[:3] for row in stored(engine)] == keys(full)
