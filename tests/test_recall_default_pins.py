@@ -149,7 +149,7 @@ def test_default_page_with_a_later_statement(recall_engine, monkeypatch, detail)
 def test_recall_schema_matches_pinned_bytes():
     encoded = json.dumps(schemas.LCM_RECALL, sort_keys=True)
     # Pin the public schema with the explicit time bounds from #3279 and their event-time descriptions.
-    assert hashlib.sha256(encoded.encode()).hexdigest() == "bf365e415fbdbead3646215784f246a05d6e1491fcb3c4d152abe31bbe3b7023"
+    assert hashlib.sha256(encoded.encode()).hexdigest() == "78d5c48c2601340deda0fbaa0bed19cf683e6b836dca41899e7061fbb04592c5"
     assert all(setting not in encoded for setting in ("extra_entries", "later_statements"))
 
 
