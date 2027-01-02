@@ -219,6 +219,18 @@ def test_an_interrupt_just_after_the_store_was_reserved_leaves_it_free(table, mo
     table(None).execute("INSERT INTO t VALUES (1)")  # another chat can save at once
 
 
+def test_a_single_write_whose_transaction_sqlite_ended_is_not_reported_stored(table):
+    conn = table(None)
+
+    def full(sql, *args):  # A full disk ends the transaction, and another thread's read wiped the error.
+        cursor = sqlite3.Connection.execute(conn, sql, *args)
+        conn.rollback()
+        return cursor
+    with pytest.raises(sqlite3.OperationalError):
+        conn._checked(full, "INSERT INTO t VALUES (1)", ())
+    assert conn.execute("SELECT count(*) FROM t").fetchone()[0] == 0
+
+
 def test_writes_that_need_no_lock_or_have_their_own_transaction_stay_as_they_are(table):
     conn = table(None)
     assert conn.execute("INSERT INTO t VALUES (1) RETURNING a").fetchall() == [(1,)]
@@ -268,6 +280,7 @@ def test_a_refused_commit_says_locked_and_stores_nothing(tmp_path, fast_switches
                     seen["stored"] += 1
                 except sqlite3.OperationalError as exc:
                     seen[str(exc)] += 1
+                assert conn.in_transaction == (how != "with")  # There the block itself rolls back.
                 conn.rollback()
         beside_readers(lambda: conn.execute("SELECT 1").fetchall(), tries)
         other.execute("COMMIT")

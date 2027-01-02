@@ -276,22 +276,24 @@ class SharedConnection(sqlite3.Connection):
         alone = "write" in kind and self.isolation_level is None and not self.in_transaction
         if alone and kind != "write":
             return run(self._thread_sql(sql), *args)
+        reserved = not alone
         try:
             if alone:
-                SharedConnection.execute(self, "BEGIN IMMEDIATE")  # a Ctrl-C can arrive when it has just succeeded
+                SharedConnection.execute(self, "BEGIN IMMEDIATE")
+                reserved = True
             cursor = run(self._thread_sql(sql), *args)
         except BaseException as exc:
-            if alone:
-                super().rollback()
+            if alone and (reserved or not isinstance(exc, sqlite3.Error)):
+                super().rollback()  # A Ctrl-C can arrive when BEGIN has just succeeded. A refused BEGIN opened nothing.
             elif _refusal_was_replaced(exc) and self.in_transaction == (kind == "commit"):
                 raise _store_is_locked() from exc
             raise
-        if alone:
-            self._commit_or_roll_back()
-        elif self.in_transaction == (kind == "commit"):
+        if self.in_transaction == (kind == "commit"):
             # SQLite keeps a refused statement ready to go on. While a traceback holds it, no savepoint can open.
             cursor.close()
             raise _store_is_locked()
+        if alone:
+            self._commit_or_roll_back()
         return cursor
 
     def _commit_or_roll_back(self):
