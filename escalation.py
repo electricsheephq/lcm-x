@@ -20,7 +20,7 @@ import time
 from collections import Counter, OrderedDict
 from dataclasses import dataclass, field
 from functools import lru_cache
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 from weakref import WeakKeyDictionary
 
 from . import tokens as _token_module
@@ -956,6 +956,53 @@ def _named_route(name: str, route: dict | None) -> str:
     return f"{name}, route={route.get('provider')}/{route.get('model')}" if route else name
 
 
+_SUMMARY_TRUNCATION_RETRY_FACTOR = 3
+_SUMMARY_TRUNCATION_RETRY_CAP = 32_768
+
+
+def _apply_no_thinking(kwargs: dict) -> None:
+    """Ask a template-driven transport for no reasoning (#3752)."""
+    extra = kwargs.setdefault("extra_body", {})
+    if isinstance(extra, dict):
+        template_kwargs = extra.setdefault("chat_template_kwargs", {})
+        if isinstance(template_kwargs, dict):
+            template_kwargs.setdefault("enable_thinking", False)
+
+
+def _usage_reasoning_tokens(response) -> Any:
+    """Reasoning tokens from a chat completion response, when the host exposes them."""
+    usage = getattr(response, "usage", None)
+    if isinstance(usage, dict):
+        return (usage.get("completion_tokens_details") or {}).get("reasoning_tokens")
+    details = getattr(usage, "completion_tokens_details", None)
+    return getattr(details, "reasoning_tokens", None)
+
+
+def _truncation_retry_budget(max_tokens: int, reasoning_tokens=None) -> int:
+    """A larger ceiling for a reply that stopped at ``max_tokens``.
+
+    Reasoning models spend the output ceiling on thinking before writing any
+    answer, so a budget sized for visible text truncates mid-envelope (or before
+    it starts). One retry with a bigger cap recovers it; 0 means no retry.
+    When the provider reported its reasoning spend, the retry keeps the original
+    visible-text budget and adds the thinking twice over; otherwise it triples.
+    """
+    try:
+        budget = int(max_tokens)
+    except (TypeError, ValueError):
+        return 0
+    if budget <= 0 or budget >= _SUMMARY_TRUNCATION_RETRY_CAP:
+        return 0  # already at the ceiling: a +1 retry would be a wasted call
+    grown = budget * _SUMMARY_TRUNCATION_RETRY_FACTOR
+    try:
+        thinking = int(reasoning_tokens) if reasoning_tokens is not None else 0
+    except (TypeError, ValueError):
+        thinking = 0
+    if thinking > 0:
+        grown = max(grown, budget + 2 * thinking)
+    return min(grown, _SUMMARY_TRUNCATION_RETRY_CAP)
+
+
 def _call_llm_for_summary(prompt: str, max_tokens: int,
                            model: str = "", timeout: float | None = None,
                            reasoning_effort: str = "") -> Optional[str]:
@@ -964,6 +1011,9 @@ def _call_llm_for_summary(prompt: str, max_tokens: int,
     _summary_call.route, _summary_call.error = route_info, None
     _summary_call.contract = _summary_call.fault = ""
     _summary_call.error_log_text = None
+    _summary_call.truncated = False      # this attempt stopped at max_tokens
+    _summary_call.empty_output = False
+    _summary_call.reasoning_tokens = None
     stamp_code = ""
     try:
         from agent.auxiliary_client import call_llm
@@ -980,6 +1030,13 @@ def _call_llm_for_summary(prompt: str, max_tokens: int,
         }
         apply_lcm_model_route(call_kwargs, model)
         apply_lcm_reasoning_effort(call_kwargs, reasoning_effort)
+        if getattr(_summary_call, "disable_thinking", False):
+            # Portable first: the host translates reasoning_config for every transport.
+            call_kwargs["reasoning_config"] = {"enabled": False, "effort": "none"}
+            # Template-driven transports (llama.cpp, vLLM, Qwen) ignore that field, so add
+            # the template switch too when this chain saw reported reasoning spend.
+            if getattr(_summary_call, "reasoning_tokens_max", 0):
+                _apply_no_thinking(call_kwargs)
         if timeout is not None:
             call_kwargs["timeout"] = timeout
         if _accepts_route_info(call_llm):  # #682: the host names the provider/model it used
@@ -992,6 +1049,24 @@ def _call_llm_for_summary(prompt: str, max_tokens: int,
         content = response.choices[0].message.content
         if not isinstance(content, str):
             content = str(content) if content else ""
+        if finish_reason == "length":
+            # A reasoning model can spend the whole ceiling on thinking and return an
+            # empty or mid-envelope reply. That is a budget problem, not a contract
+            # violation: the chain retries once with a larger ceiling (#3752).
+            _summary_call.truncated = True
+            _summary_call.empty_output = not content.strip()
+            _summary_call.reasoning_tokens = _usage_reasoning_tokens(response)
+            try:
+                spent = int(_summary_call.reasoning_tokens or 0)
+            except (TypeError, ValueError):
+                spent = 0
+            _summary_call.reasoning_tokens_max = max(
+                getattr(_summary_call, "reasoning_tokens_max", 0), spent)
+            logger.warning(
+                "LCM summary stopped at the output ceiling (model=%s, max_tokens=%d, reasoning_tokens=%s)",
+                _named_route(model or "<default>", route_info), max_tokens, _summary_call.reasoning_tokens,
+            )
+            return ""
         if not content.strip():
             _summary_call.fault = "empty_reply"
             logger.warning("LCM summary discarded empty output (model=%s); escalating",
@@ -1340,6 +1415,10 @@ def _invoke_summary_llm_chain(
     """Record failures only when the whole route chain ends without a usable result."""
     chain_error = None
     context_length_handoff = False
+    _summary_call.truncated_any = False
+    _summary_call.empty_output_any = False
+    _summary_call.reasoning_tokens_max = 0
+    _summary_call.disable_thinking = False
 
     def note_error(error):
         nonlocal chain_error, context_length_handoff
@@ -1350,9 +1429,9 @@ def _invoke_summary_llm_chain(
             if is_summary_quota_error(error):
                 chain_error += ", rate or quota limit"
 
-    try:
-        result = _invoke_summary_llm_routes(
-            prompt, max_tokens, model=model, fallback_models=fallback_models, timeout=timeout,
+    def call_routes(ceiling: int) -> Optional[str]:
+        return _invoke_summary_llm_routes(
+            prompt, ceiling, model=model, fallback_models=fallback_models, timeout=timeout,
             reasoning_effort=reasoning_effort, circuit_breaker=circuit_breaker, spend_guard=spend_guard,
             accepts_result=accepts_result, source_tokens=source_tokens, provenance=provenance,
             deadline=deadline, route_key_prefix=route_key_prefix, budget=budget,
@@ -1360,6 +1439,35 @@ def _invoke_summary_llm_chain(
             note_error=note_error, one_try=one_try,
             attempt_outcomes=attempt_outcomes,
         )
+
+    def saw_truncation() -> bool:
+        """Fold this attempt's ceiling signal into the chain total (#3752)."""
+        if getattr(_summary_call, "truncated", False):
+            _summary_call.truncated_any = True
+            _summary_call.empty_output_any = (
+                getattr(_summary_call, "empty_output_any", False) or _summary_call.empty_output)
+        return bool(getattr(_summary_call, "truncated_any", False))
+
+    try:
+        result = call_routes(max_tokens)
+        saw_truncation()
+        if result is None and not one_try and attempt_outcomes is None and saw_truncation():
+            # A truncated primary attempt can be followed by a fallback that fails for
+            # another reason: the chain total, not the last attempt, decides the retry.
+            ceiling = _truncation_retry_budget(
+                max_tokens, getattr(_summary_call, "reasoning_tokens_max", 0))
+            if ceiling and (getattr(_summary_call, "reasoning_tokens_max", 0)
+                            or getattr(_summary_call, "empty_output_any", False)):
+                logger.warning(
+                    "LCM summary retrying with a larger ceiling (max_tokens=%d -> %d, thinking off)",
+                    max_tokens, ceiling,
+                )
+                _summary_call.disable_thinking = True
+                try:
+                    result = call_routes(ceiling)
+                finally:
+                    _summary_call.disable_thinking = False
+                saw_truncation()
     except Exception:
         if budget is not None and chain_error:
             budget.summary_failure = f"summary call failed: {chain_error}"
@@ -1569,7 +1677,10 @@ def _invoke_summary_llm_routes(
             if outcome.kind is SummaryOutcomeKind.FAILURE:
                 circuit_breaker.record_failure(route_key)
             elif outcome.kind is SummaryOutcomeKind.REJECTION:
-                circuit_breaker.record_rejection(route_key)
+                if not getattr(_summary_call, "truncated", False):
+                    # A reply that stopped at the ceiling is a budget signal, not a
+                    # reject: opening the route would block the larger-ceiling retry.
+                    circuit_breaker.record_rejection(route_key)
     if skipped == len(chain):
         (logger.debug if all(circuit_breaker.in_config_episode(route_key_prefix + m) for m in chain) else logger.warning)(
             "LCM summary fallback chain exhausted: all routes are temporarily open")
