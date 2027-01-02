@@ -1,17 +1,30 @@
 """#4145: a write that a locked store refused never looks stored, also when another thread reads at the same moment."""
 import collections
 import sqlite3
+import subprocess
 import sys
 import threading
 from contextlib import closing
 
 import pytest
 
-from hermes_lcm.db_bootstrap import SharedConnection, StoreConnection
+from hermes_lcm.db_bootstrap import StoreConnection
 from hermes_lcm.lifecycle_state import LifecycleStateStore
+from hermes_lcm.rollup_store import RollupStore
+from hermes_lcm.sqlite_util import _is_ingest_busy_error
 from hermes_lcm.store import MessageStore
+from tests.test_issue_3965_reused_call_id_after_undo import _make_engine
 
 pytestmark = pytest.mark.issue(4145)
+
+PULSE = """import sqlite3, sys, time
+conn = sqlite3.connect(sys.argv[1], isolation_level=None, timeout=5)
+while True:
+    conn.execute("BEGIN IMMEDIATE")
+    time.sleep(0.002)
+    conn.execute("ROLLBACK")
+    time.sleep(0.002)
+"""
 
 
 @pytest.fixture
@@ -43,7 +56,7 @@ def beside_readers(read, work, readers=3):
 
 
 def outcomes(other, conn, write, rows, tries):
-    seen = collections.Counter()
+    seen, kept = collections.Counter(), []
     for number in range(tries):
         before = rows()
         other.execute("BEGIN IMMEDIATE")
@@ -52,10 +65,15 @@ def outcomes(other, conn, write, rows, tries):
             said = "stored"
         except sqlite3.OperationalError as exc:
             said = str(exc)
+            kept.append(exc)  # as an engine that notes its last error does
         other.execute("ROLLBACK")
         if conn.in_transaction:
             conn.rollback()
         seen[said, rows() != before] += 1
+        # A refused statement that is still open would stop every later savepoint, and with it all storing.
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("SAVEPOINT later")
+        conn.rollback()
     return seen
 
 
@@ -84,59 +102,150 @@ def test_the_state_of_a_chat_is_never_reported_stored_when_it_is_not(tmp_path, f
     assert seen == {("database is locked", False): 300}
 
 
-@pytest.fixture
-def quiet(tmp_path, monkeypatch):
-    """A connection on which SQLite's errors are always wiped before Python asks: the moment, on purpose."""
-    def connect(level):
-        conn = sqlite3.connect(tmp_path / "t.db", isolation_level=level, factory=StoreConnection, timeout=0.01)
-        return conn
-    with closing(sqlite3.connect(tmp_path / "t.db")) as setup:
-        setup.execute("CREATE TABLE t(a)")
-        setup.commit()
-    made = []
+def test_a_waiting_rollup_is_never_reported_stored_when_it_is_not(tmp_path, fast_switches):
+    path = tmp_path / "lcm.db"
+    with closing(MessageStore(path)), closing(RollupStore(path)) as rollups, \
+            closing(sqlite3.connect(path, isolation_level=None)) as other:
+        rollups._conn.execute("PRAGMA busy_timeout=5")
+        seen = collections.Counter()
+        beside_readers(lambda: rollups.get_rollup("day", "2027-01-01", "all"), lambda: seen.update(outcomes(
+            other, rollups._conn, lambda n: rollups.seed_missing([("day", f"{2000 + n}-01-01", "all")]),
+            lambda: other.execute("SELECT count(*) FROM lcm_rollups").fetchone()[0], 300)))
+    assert seen == {("database is locked", False): 300}
 
-    def make(level):
-        made.append(connect(level))
+
+def test_a_chat_is_stored_whole_while_others_search_and_another_program_writes(tmp_path, monkeypatch):
+    engine = _make_engine(tmp_path, monkeypatch)
+    chat = []
+
+    def say(text):
+        chat.append({"role": "user", "content": text, "message_uid": f"m{len(chat)}", "timestamp": 1_790_000_000.0 + len(chat)})
+        engine.ingest(list(chat))
+
+    def talk():
+        for number in range(150):
+            say(f"word{number} in turn {number}")
+    # A program of its own, not a thread: it has to let go of the lock while this process waits for it.
+    other = subprocess.Popen([sys.executable, "-c", PULSE, str(tmp_path / "lcm.db")])
+    try:
+        beside_readers(lambda: engine._store.search("word7", limit=5), talk)
+    finally:
+        other.kill()
+        other.wait()
+    say("the next question, after it got quiet")  # A turn that was refused comes with the next one.
+    assert [row["content"] for row in engine._store.get_session_messages("S", limit=1000)] == [row["content"] for row in chat]
+
+
+@pytest.fixture
+def table(tmp_path):
+    """``table(level)`` opens a connection as the stores do, to a file with one small table."""
+    path, made = tmp_path / "t.db", []
+    with closing(sqlite3.connect(path)) as setup:
+        setup.execute("PRAGMA journal_mode=WAL")
+        setup.execute("CREATE TABLE t(a UNIQUE)")
+
+    def connect(level, **kwargs):
+        made.append(sqlite3.connect(path, isolation_level=level, factory=StoreConnection, timeout=0.01,
+                                    check_same_thread=False, **kwargs))
         return made[-1]
-    yield make
+    yield connect
     for conn in made:
         conn.close()
 
 
-@pytest.mark.parametrize("text", ["not an error", "no more rows available", "another row available"])
-@pytest.mark.parametrize("kind,refused", [("begin", True), ("write", True), ("commit", False)])
-def test_a_replaced_error_says_locked_again(quiet, text, kind, refused):
-    conn = quiet("IMMEDIATE")
-    if kind == "commit":
-        conn.execute("BEGIN IMMEDIATE")
+@pytest.mark.parametrize("text", ["not an error", "no more rows available", "another row available", "unknown error"])
+@pytest.mark.parametrize("sql", ["BEGIN IMMEDIATE", "INSERT INTO t VALUES (1)", "/* why */ insert into t values (1)", "COMMIT"])
+def test_a_replaced_error_says_locked_again_with_its_code(table, text, sql):
+    conn = table("IMMEDIATE")
 
-    def run(*_args):
+    def refuse(*_args):
         raise sqlite3.DatabaseError(text)
-    sql = {"begin": "BEGIN IMMEDIATE", "write": "INSERT INTO t VALUES (1)", "commit": "COMMIT"}[kind]
-    with pytest.raises(sqlite3.OperationalError, match="database is locked"):
-        conn._checked(run, sql, ())
-    if kind == "commit":
-        conn.rollback()
-    with pytest.raises(sqlite3.IntegrityError, match="UNIQUE"):
-        conn._checked(lambda *_args: (_ for _ in ()).throw(sqlite3.IntegrityError("UNIQUE constraint failed: t.a")), sql, ())
+    if sql == "COMMIT":
+        conn.execute("BEGIN IMMEDIATE")
+    with pytest.raises(sqlite3.OperationalError, match="database is locked") as caught:
+        conn._checked(refuse, sql, ())
+    assert _is_ingest_busy_error(caught.value, require_code=True)
+    assert (caught.value.sqlite_errorcode, caught.value.sqlite_errorname) == (sqlite3.SQLITE_BUSY, "SQLITE_BUSY")
 
 
-def test_ordinary_writes_stay_as_they_are(quiet):
-    conn = quiet("IMMEDIATE")
-    with conn:
-        assert conn.execute("  insert into t values (?)", (1,)).rowcount == 1
-        assert conn.executemany("INSERT INTO t VALUES (?)", ((n,) for n in (2, 3))).rowcount == 2
-        assert conn.execute("UPDATE t SET a=9 WHERE a=77").rowcount == 0
-    assert not conn.in_transaction
-    conn.execute("DELETE FROM t WHERE a=3")
+@pytest.mark.parametrize("level", ["IMMEDIATE", None])
+def test_a_real_error_stays_and_a_single_write_leaves_nothing_open(table, level):
+    conn = table(level)
+    conn.execute("INSERT INTO t VALUES (1)")
     conn.commit()
-    alone = quiet(None)
-    assert alone.execute("UPDATE t SET a=9 WHERE a=77").rowcount == 0 and not alone.in_transaction
-    assert alone.executemany("INSERT INTO t VALUES (?)", ((n,) for n in (4, 5))).rowcount == 2
-    assert alone.execute("INSERT INTO t VALUES (6) RETURNING a").fetchall() == [(6,)]
-    alone.execute("BEGIN IMMEDIATE")
-    alone.execute("DELETE FROM t WHERE a=77")
-    assert alone.in_transaction
-    alone.execute("COMMIT")
-    assert sorted(row[0] for row in alone.execute("SELECT a FROM t")) == [1, 2, 4, 5, 6]
-    assert isinstance(alone, SharedConnection)
+    with pytest.raises(sqlite3.IntegrityError, match="UNIQUE"):
+        conn.execute("INSERT INTO t VALUES (1)")
+    conn.rollback()
+    with pytest.raises(sqlite3.OperationalError, match="no such table"):
+        conn.execute("INSERT INTO missing VALUES (1)")
+    assert not conn.in_transaction
+
+
+def test_a_single_write_reserves_the_store_and_runs_once(table):
+    conn, ran = table(None), []
+    conn.set_trace_callback(ran.append)
+    assert conn.execute("UPDATE t SET a=9 WHERE a=77").rowcount == 0
+    assert conn.executemany("INSERT INTO t VALUES (?)", ((n,) for n in (1, 2))).rowcount == 2
+    assert ran == ["BEGIN IMMEDIATE", "UPDATE t SET a=9 WHERE a=77", "COMMIT",
+                   "BEGIN IMMEDIATE", "INSERT INTO t VALUES (1)", "INSERT INTO t VALUES (2)", "COMMIT"]
+    ran.clear()
+    with closing(table(None)) as other:
+        other.execute("BEGIN IMMEDIATE")
+        with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+            conn.execute("UPDATE t SET a=9 WHERE a=77")
+    assert ran == ["BEGIN IMMEDIATE"] and not conn.in_transaction
+
+
+def test_writes_that_need_no_lock_or_have_their_own_transaction_stay_as_they_are(table):
+    conn = table(None)
+    assert conn.execute("INSERT INTO t VALUES (1) RETURNING a").fetchall() == [(1,)]
+    conn.execute("CREATE TEMP TABLE ids(a)")
+    with closing(table(None)) as other:
+        other.execute("BEGIN IMMEDIATE")  # A search puts ids into a temporary table while another program writes.
+        conn.execute("INSERT OR IGNORE INTO temp.ids VALUES (5)")
+        assert conn.execute("DELETE FROM temp.ids").rowcount == 1
+    conn.execute("BEGIN IMMEDIATE")
+    conn.execute("DELETE FROM t WHERE a=77")
+    assert conn.in_transaction
+    conn.execute("COMMIT")
+    owned = table("IMMEDIATE")
+    with owned:
+        assert owned.execute("  insert into t values (?)", (2,)).rowcount == 1
+        assert owned.in_transaction
+    assert not owned.in_transaction
+    with pytest.raises(ZeroDivisionError), owned:
+        owned.execute("INSERT INTO t VALUES (3)")
+        raise ZeroDivisionError
+    assert [row[0] for row in owned.execute("SELECT a FROM t ORDER BY a")] == [1, 2]
+
+
+@pytest.mark.parametrize("how", ["commit", "with", "sql"])
+def test_a_refused_commit_says_locked_and_stores_nothing(tmp_path, fast_switches, how):
+    path = tmp_path / "t.db"  # No WAL: there a reader of another program holds up the commit.
+    with closing(sqlite3.connect(path, isolation_level=None)) as other, closing(sqlite3.connect(
+            path, isolation_level="IMMEDIATE", factory=StoreConnection, timeout=0, check_same_thread=False)) as conn:
+        other.execute("CREATE TABLE t(a)")
+        other.execute("INSERT INTO t VALUES (0)")
+        other.execute("BEGIN")
+        other.execute("SELECT * FROM t").fetchall()
+
+        def write(number):
+            if how == "with":
+                with conn:
+                    conn.execute("INSERT INTO t VALUES (?)", (number,))
+                return
+            conn.execute("INSERT INTO t VALUES (?)", (number,))
+            conn.commit() if how == "commit" else conn.execute("COMMIT")
+        seen = collections.Counter()
+
+        def tries():
+            for number in range(150):
+                try:
+                    write(number)
+                    seen["stored"] += 1
+                except sqlite3.OperationalError as exc:
+                    seen[str(exc)] += 1
+                conn.rollback()
+        beside_readers(lambda: conn.execute("SELECT 1").fetchall(), tries)
+        other.execute("COMMIT")
+        assert seen == {"database is locked": 150} and other.execute("SELECT a FROM t").fetchall() == [(0,)]

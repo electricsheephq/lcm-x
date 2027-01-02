@@ -1,3 +1,3 @@
-- Fix: when another program held the store locked for longer than LCM-X waits, and another thread read at that very moment, a message or
-  the state of a chat could look stored although it wasn't. Now such a write always ends as "database is locked", and LCM-X tries again as
-  it does for any locked store. It was rare (#4145).
+- Fix: when another program held the store locked and another thread read at that very moment, a refused write could look stored, and in
+  rare cases no further message of the chat was stored until the next restart. Such a write now ends as "database is locked", and the
+  chat goes on (#4145).

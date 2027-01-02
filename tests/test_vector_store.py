@@ -5,6 +5,7 @@ import math
 import sqlite3
 import struct
 import threading
+from contextlib import closing
 from array import array
 
 import pytest
@@ -1423,6 +1424,16 @@ def test_temp_id_tables_are_unique_per_call_and_dropped(stores):
         "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE '_lcm_id_scratch%'"
     ).fetchall()
     assert leftover == []
+
+
+def test_a_search_puts_its_ids_aside_while_another_program_writes(stores):
+    """A temporary table needs no lock of the store, so a search neither waits nor fails (#4145)."""
+    _, store = stores
+    store.connection.execute("PRAGMA busy_timeout=0")
+    with closing(sqlite3.connect(store.db_path, isolation_level=None)) as other:
+        other.execute("BEGIN IMMEDIATE")
+        with store._temp_id_table(["1", "2"]) as table:
+            assert store.connection.execute(f"SELECT count(*) FROM {table}").fetchone()[0] == 2
 
 
 def test_concurrent_knn_on_separate_stores_are_correct(tmp_path):

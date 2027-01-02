@@ -24,8 +24,8 @@
     ["execute", "SELECT"]
   ],
   "rollup": [
-    ["connect", ["<database>"], {"timeout": 5.0, "check_same_thread": false}],
-    ["initial", "", null],
+    ["connect", ["<database>"], {"timeout": 5.0, "check_same_thread": false, "isolation_level": "IMMEDIATE"}],
+    ["initial", "IMMEDIATE", null],
     ["execute", "SELECT 1 FROM sqlite_master WHERE type='table' AND name='metadata'", []],
     ["execute", "SELECT value FROM metadata WHERE key = 'schema_version'", []],
     ["execute", "PRAGMA busy_timeout=30000", []],
@@ -100,8 +100,8 @@
     ["exception", "SchemaVersionTooNewError", "LCM database schema version 999 is newer than this build supports (v5). Refusing to open to avoid corrupting data written by a newer LCM-X. Upgrade the plugin or restore a pre-upgrade backup (.db/-wal/-shm)."]
   ],
   "future_rollup": [
-    ["connect", ["<database>"], {"timeout": 5.0, "check_same_thread": false}],
-    ["initial", "", null],
+    ["connect", ["<database>"], {"timeout": 5.0, "check_same_thread": false, "isolation_level": "IMMEDIATE"}],
+    ["initial", "IMMEDIATE", null],
     ["execute", "SELECT 1 FROM sqlite_master WHERE type='table' AND name='metadata'", []],
     ["execute", "SELECT value FROM metadata WHERE key = 'schema_version'", []],
     ["execute", "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'", []],
@@ -147,8 +147,8 @@
     ["exception", "OperationalError", "recipe failure"]
   ],
   "failure_rollup": [
-    ["connect", ["<database>"], {"timeout": 5.0, "check_same_thread": false}],
-    ["initial", "", null],
+    ["connect", ["<database>"], {"timeout": 5.0, "check_same_thread": false, "isolation_level": "IMMEDIATE"}],
+    ["initial", "IMMEDIATE", null],
     ["execute", "SELECT 1 FROM sqlite_master WHERE type='table' AND name='metadata'", []],
     ["execute", "PRAGMA busy_timeout=30000", []],
     ["exception", "OperationalError", "recipe failure"]
