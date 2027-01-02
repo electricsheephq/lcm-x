@@ -114,7 +114,7 @@ class RollupStore:
     def _init_db(self, opening_config) -> None:
         open_connection(ConnectionPolicy(
             database=str(self.db_path),
-            connect_kwargs=(("timeout", 5.0), ("check_same_thread", False)),
+            connect_kwargs=(("timeout", 5.0), ("check_same_thread", False), ("isolation_level", "IMMEDIATE")),
             before_row_factory=(refuse_schema_version_too_new, configure_connection),
             row_factory=sqlite3.Row,
             on_open=lambda conn: setattr(self, "_conn", conn),
