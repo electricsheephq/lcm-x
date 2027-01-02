@@ -6227,6 +6227,10 @@ def _embedding_readiness(engine: "LCMEngine", probe: dict[str, Any]) -> str:
                 "AND m.embedded_kind = 'summary' AND m.identity_hash = :identity"
             )
             counts = command._embedding_inflight_counts(conn, profile["identity_hash"]) if profile is not None else (0, 0)
+            try:
+                unindexable = command._not_indexable_count(conn, profile["identity_hash"]) if profile is not None else 0
+            except sqlite3.OperationalError:
+                unindexable = 0  # table not created yet, as for the counts above
             eligible, embedded = conn.execute(
                 f"SELECT COUNT(*), COALESCE(SUM(EXISTS ({vectors})), 0) FROM summary_nodes AS n "
                 "WHERE n.depth = 0 AND lcm_summary_has_text(n.summary) = 1",
@@ -6235,7 +6239,8 @@ def _embedding_readiness(engine: "LCMEngine", probe: dict[str, Any]) -> str:
         finally:
             conn.close()
         coverage = f"{embedded}/{eligible} summaries"
-        coverage += "".join(f"; {label} {count}" for label, count in zip(("in flight", "uncertain"), counts) if count)
+        coverage += "".join(f"; {label} {count}" for label, count in zip(
+            ("in flight", "uncertain", "not indexable"), (*counts, unindexable)) if count)
     except sqlite3.Error as exc:
         coverage = f"unavailable ({exc})"
     last, _ = command.incremental_embedding_state(engine._store.db_path)

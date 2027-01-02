@@ -285,12 +285,15 @@ def _embedding_backlog_label(
         ).fetchone() is not None
         rows = command._embedding_inflight_count_rows(conn, identity) if table_exists else ()
         counts = command._embedding_inflight_counts(conn, identity, rows=rows)
+        unindexable = command._not_indexable_count(conn, identity) if table_exists else 0
     else:
         try:
             counts = command._embedding_inflight_counts(conn, identity)
+            unindexable = command._not_indexable_count(conn, identity)
         except sqlite3.OperationalError:
-            counts = (0, 0)
-    parts = [f"{label} {count}" for label, count in zip(("in flight", "uncertain"), counts) if count]
+            counts, unindexable = (0, 0), 0
+    parts = [f"{label} {count}" for label, count in zip(
+        ("in flight", "uncertain", "not indexable"), (*counts, unindexable)) if count]
     return f"{pending} ({', '.join(parts)})" if parts else str(pending)
 
 

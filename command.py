@@ -118,6 +118,9 @@ from .embedding_provider import (
     EmbeddedDocumentBatch,
     EmbeddingProviderError,
     FastembedProvider,
+    LocalEmbeddingTimeout,
+    ProviderCircuitOpen,
+    ProviderRateLimited,
     ProviderPreDispatchError,
     VoyageChunkRejectionBudgetExhausted,
     VoyageError,
@@ -2875,6 +2878,7 @@ def _embedding_authorized_uncertain_rows(
     identity_hash: str,
     limit: int,
     retry_before: float | None = None,
+    set_aside: bool = False,
 ) -> tuple[int, list[sqlite3.Row]]:
     """Select exact uncertain rows without consuming their durable markers."""
     _register_summary_has_text(conn)
@@ -2893,6 +2897,8 @@ def _embedding_authorized_uncertain_rows(
     """
     if retry_before is not None:
         where += f" AND COALESCE(f.updated_at, 0) <= {float(retry_before)}"
+    if not set_aside:
+        where += f" AND {_open_inflight(conn)}"
     total = int(
         conn.execute(
             "SELECT COUNT(*) "
@@ -3153,12 +3159,77 @@ def _acquire_embedding_backfill_lease(
         raise
 
 
-def _embedding_inflight_count_rows(conn, identity_hash, eligible=""):
-    return conn.execute(
-        "SELECT state, lease_id, generation, COUNT(*) FROM lcm_embedding_backfill_inflight "
-        "WHERE identity_hash=? AND state IN ('claimed','dispatched','uncertain') " + eligible + " GROUP BY state, lease_id, generation",
+# A text the local model cannot encode keeps its in-flight row, with this mark in front of ``last_error``
+# (#3938). Discovery then never picks it again, it is no open work, and only an operator retry sends it.
+# One failure can be a passing one (e.g. no memory), so the text must fail alone in two passes in a row.
+_FAILED_ALONE_MARK = "failed_alone: "
+_NOT_INDEXABLE_MARK = "not_indexable: "
+_OPEN_INFLIGHT = f"substr(COALESCE(last_error, ''), 1, {len(_NOT_INDEXABLE_MARK)}) != '{_NOT_INDEXABLE_MARK}'"
+
+
+def _open_inflight(conn) -> str:
+    """SQL condition for in-flight rows that are still open work; a table older than ``last_error`` has only those."""
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(lcm_embedding_backfill_inflight)")}
+    return _OPEN_INFLIGHT if "last_error" in columns else "1"
+
+
+def _not_indexable_count(conn, identity_hash) -> int:
+    return int(conn.execute(
+        f"SELECT COUNT(*) FROM lcm_embedding_backfill_inflight WHERE identity_hash=? AND NOT ({_open_inflight(conn)})",
         (identity_hash,),
-    )
+    ).fetchone()[0])
+
+
+def _local_model_encodes(provider, document) -> bool:
+    """Whether the model encodes a neutral text about as long as ``document``, so that its content is at fault.
+
+    A single test word would pass while every long text fails, e.g. for lack of memory. In that case the shorter
+    texts must still go out in this pass: two failures in a row open the provider's circuit breaker, so the word is
+    encoded before the long text and once more after it has failed.
+    """
+    def encodes(words):
+        try:
+            return bool(provider.embed_documents([" ".join(["word"] * words)]))
+        except Exception:
+            return False
+
+    _embedded_id, text, tokens = document
+    if not encodes(1):
+        return False
+    if encodes(max(1, tokens, len(text) // len("word "))):
+        return True
+    encodes(1)
+    return False
+
+
+def _failed_alone_reason(conn, identity_hash, document, provider, exc: Exception, reason: str) -> str:
+    """Mark the reason of a text that was sent alone: first as failed alone, the next time as not indexable."""
+    never_judged = (ProviderPreDispatchError, LocalEmbeddingTimeout, ProviderRateLimited, ProviderCircuitOpen)
+    if isinstance(exc, never_judged) or not _local_model_encodes(provider, document):
+        return reason
+    before = conn.execute(
+        "SELECT last_error FROM lcm_embedding_backfill_inflight WHERE identity_hash=? AND embedded_id=?",
+        (identity_hash, document[0]),
+    ).fetchone()
+    again = before is not None and str(before[0] or "").startswith(_FAILED_ALONE_MARK)
+    return (_NOT_INDEXABLE_MARK if again else _FAILED_ALONE_MARK) + reason
+
+
+def _embedding_inflight_count_rows(conn, identity_hash, eligible=""):
+    def count(open_work):  # recall asks this for every question: one query, no look at the columns first
+        return conn.execute(
+            "SELECT state, lease_id, generation, COUNT(*) FROM lcm_embedding_backfill_inflight "
+            f"WHERE identity_hash=? AND {open_work} "
+            "AND state IN ('claimed','dispatched','uncertain') " + eligible + " GROUP BY state, lease_id, generation",
+            (identity_hash,),
+        )
+
+    try:
+        return count(_OPEN_INFLIGHT)
+    except sqlite3.OperationalError as exc:
+        if "last_error" not in str(exc):
+            raise
+        return count("1")
 
 
 def _embedding_inflight_counts(conn, identity_hash, rows=None, *, eligible="") -> tuple[int, int]:
@@ -3399,12 +3470,15 @@ def _mark_dispatched(
             prior_state = "uncertain" if embedded_id in authorized else "claimed"
             cur = conn.execute(
                 "UPDATE lcm_embedding_backfill_inflight "
-                "SET state='dispatched', request_id=?, updated_at=? "
+                "SET state='dispatched', request_id=?, updated_at=?, "
+                f"last_error=CASE WHEN {_OPEN_INFLIGHT} THEN last_error ELSE ? || substr(last_error, ?) END "
                 "WHERE embedded_id=? AND identity_hash=? AND lease_id=? "
                 "AND generation=? AND state=? AND request_id IS NULL",
                 (
                     request_id,
                     now,
+                    _FAILED_ALONE_MARK,  # an operator retry: no longer set aside once it is really sent
+                    len(_NOT_INDEXABLE_MARK) + 1,
                     embedded_id,
                     identity_hash,
                     lease.lease_id,
@@ -4192,9 +4266,12 @@ def _embedding_backfill_summary_run(
         # can never displace an older authorized row under --limit.
         deferred = cloud_bad_requests(db_path, identity) if cloud_catchup else frozenset()
         if retry_uncertain:
+            # An operator retry also sends what automatic passes have set aside.
+            set_aside = stop_event is None and _not_indexable_count(conn, identity) > 0
             cutoff = time.time() - 600.0 if maintenance_slice else retry_before
             pending, rows = _embedding_authorized_uncertain_rows(
                 conn, identity, limit, **({"retry_before": cutoff} if cutoff is not None else {}),
+                **({"set_aside": True} if set_aside else {}),
             )
             rows = [row for row in rows if str(row["node_id"]) not in deferred]
             authorized_uncertain_ids = {
@@ -4203,6 +4280,8 @@ def _embedding_backfill_summary_run(
         else:
             pending, rows = _embedding_pending_rows(conn, identity, limit, **({"deferred": deferred} if deferred else {}))
             authorized_uncertain_ids = set()
+        # A failed local batch goes out again text by text, so that a bad one keeps no others back (#3938).
+        one_by_one = retry_uncertain and embedding_provider_id(provider_name) == "fastembed"
         raw_documents = [
             (str(row["node_id"]), str(row["summary"]), count_tokens(row["summary"]))
             for row in rows
@@ -4249,7 +4328,7 @@ def _embedding_backfill_summary_run(
         ):
             error = "configured provider does not match the current profile; run `/lcm embed warmup`"
         else:
-            batch_size = _embedding_backfill_batch_size(
+            batch_size = 1 if one_by_one else _embedding_backfill_batch_size(
                 getattr(config, "embedding_max_batch_items", None)
             )
             for offset in range(0, len(documents), batch_size):
@@ -4492,6 +4571,10 @@ def _embedding_backfill_summary_run(
                     if latest_request_id is not None:
                         failed_indexes = indexes_by_request[latest_request_id] - accepted_indexes
                         failed.extend((batch[index][0], reason) for index in failed_indexes)
+                        inflight_error = (
+                            _failed_alone_reason(conn, identity, batch[0], provider, exc, reason)
+                            if one_by_one and failed_indexes else reason
+                        )
                         if cloud_rejection and status_code == 400:
                             cloud_bad_requests(db_path, identity, (batch[index][0] for index in failed_indexes))
                         if (
@@ -4502,7 +4585,7 @@ def _embedding_backfill_summary_run(
                                 identity,
                                 lease,
                                 latest_request_id,
-                                error=reason,
+                                error=inflight_error,
                                 retryable=definitive_rejection,
                                 authorized_uncertain_ids=batch_authorized_ids,
                             )
@@ -4713,6 +4796,21 @@ def _chunk_inflight_ids(conn: sqlite3.Connection, identity_hash: str | None) -> 
     }
 
 
+def _not_indexable_chunks(conn: sqlite3.Connection, identity_hash: str | None) -> dict[str, int]:
+    """Chunks the local model cannot encode, with their message: settled for coverage without a vector (#3938)."""
+    try:
+        return {str(row[0]): int(row[1]) for row in conn.execute(
+            "SELECT embedded_id, CAST(embedded_id AS INTEGER) FROM lcm_embedding_backfill_inflight "
+            f"WHERE identity_hash = ? AND instr(embedded_id, ':') > 1 AND NOT ({_open_inflight(conn)})", (identity_hash,),
+        )}
+    except sqlite3.OperationalError:
+        return {}  # table not created yet
+
+
+def _not_indexable_messages(conn: sqlite3.Connection, identity_hash: str | None) -> set[int]:
+    return set(_not_indexable_chunks(conn, identity_hash).values())
+
+
 _CHUNK_PARTIAL_WARNED = set()
 
 
@@ -4782,6 +4880,9 @@ def _prune_chunk_partial_messages(conn, identity_hash, lease, chunk_cache, polic
         "AND store_id IN (SELECT value FROM json_each(?))", (identity_hash, json.dumps(sorted(ids))),
     ):
         published.setdefault(sid, set()).add(cid)
+    for cid, sid in _not_indexable_chunks(conn, identity_hash).items():
+        if sid in ids:  # Settled as well; the message's other chunks may still be open.
+            published.setdefault(sid, set()).add(cid)
     complete = {sid for sid, chunks in chunk_cache.items()
                 if all(c.chunk_id in published.get(sid, ()) for c in chunks if c.char_end > c.char_start)}
     retained = {r[0] for r in conn.execute(
@@ -5090,7 +5191,10 @@ def _chunk_gapfill_ranges(conn, identity_hash, bounds, revision, policy, *, cove
 
 def _chunk_gapfill_rows(conn, identity_hash, bounds, policy, limit, *, record_progress=False,
                         gap_page_size=None, gap_scan_state=None):
-    """Scan new territory once; revisit unpublished candidates by id until covered."""
+    """Scan new territory once; revisit unpublished candidates by id until covered.
+
+    ``gap_scan_state["not_indexable"]`` are the messages with a chunk that cannot be encoded: they are no gap, and
+    their other chunks stay in the partial-message record. The caller reads them, so that the walk costs no more."""
     low, high = bounds
     coverage = (gap_scan_state or {}).get("coverage")
     low_band = coverage and coverage[2] == policy and low < coverage[0]
@@ -5160,6 +5264,8 @@ def _chunk_gapfill_rows(conn, identity_hash, bounds, policy, limit, *, record_pr
         ceiling = scan.get("ceiling", ceiling)
     roles = "'assistant', 'user', 'tool'" if policy == "heads" else "'assistant', 'user'"
     page_size = max(1, min(gap_page_size or limit, limit))
+    not_indexable = (gap_scan_state or {}).get("not_indexable")
+    settled = f"AND store_id NOT IN ({','.join(map(str, sorted(not_indexable)))}) " if not_indexable else ""
     if gap_scan_state is not None:
         gap_scan_state["unproven"] = True
     candidates = []
@@ -5192,6 +5298,7 @@ def _chunk_gapfill_rows(conn, identity_hash, bounds, policy, limit, *, record_pr
                 f"WHERE store_id > ? AND store_id < ? AND lower(trim(role)) IN ({roles}) "
                 "AND trim(COALESCE(content, '')) != '' AND NOT EXISTS "
                 "(SELECT 1 FROM lcm_chunk_meta c WHERE c.store_id=m.store_id AND c.identity_hash=?) "
+                f"{settled}"
                 "ORDER BY store_id DESC LIMIT ?",
                 (max(low - 1, scan["high"]), top_ceiling, identity_hash, min(page_size, limit - reached)),
             ).fetchall()
@@ -5224,7 +5331,7 @@ def _chunk_gapfill_rows(conn, identity_hash, bounds, policy, limit, *, record_pr
                 "SELECT store_id, role, content FROM messages AS m "
                 f"WHERE store_id IN ({','.join('?' for _ in batch)}) "
                 "AND NOT EXISTS (SELECT 1 FROM lcm_chunk_meta AS c "
-                "WHERE c.store_id=m.store_id AND c.identity_hash=?) ORDER BY store_id DESC",
+                f"WHERE c.store_id=m.store_id AND c.identity_hash=?) {settled}ORDER BY store_id DESC",
                 (*batch, identity_hash),
             ).fetchall()
         else:
@@ -5234,7 +5341,7 @@ def _chunk_gapfill_rows(conn, identity_hash, bounds, policy, limit, *, record_pr
                 f"AND lower(trim(role)) IN ({roles}) AND trim(COALESCE(content, '')) != '' "
                 "AND NOT EXISTS (SELECT 1 FROM lcm_chunk_meta AS c "
                 "WHERE c.store_id = m.store_id AND c.identity_hash = ?) "
-                "ORDER BY store_id DESC LIMIT ?",
+                f"{settled}ORDER BY store_id DESC LIMIT ?",
                 (low, min(high, page_ceiling - 1), page_ceiling, identity_hash, take),
             ).fetchall()
             range_complete = len(rows) < take
@@ -5266,7 +5373,7 @@ def _chunk_gapfill_rows(conn, identity_hash, bounds, policy, limit, *, record_pr
             "SELECT store_id, role, content FROM messages AS p "
             f"WHERE store_id IN ({','.join('?' for _ in batch)}) "
             "AND NOT EXISTS (SELECT 1 FROM lcm_chunk_meta AS c "
-            "WHERE c.store_id = p.store_id AND c.identity_hash = ?) ORDER BY store_id DESC",
+            f"WHERE c.store_id = p.store_id AND c.identity_hash = ?) {settled}ORDER BY store_id DESC",
             (*batch, identity_hash),
         ).fetchall()
         for row in rows:
@@ -5380,7 +5487,8 @@ def _validate_cloud_chunk_metadata(config, db_path):
         policy = normalize_content_policy(getattr(config, "embedding_content_policy", ""))
         bounds = _chunk_cursor(conn, identity)
         coverage = _chunk_coverage(conn, identity, bounds[0]) if bounds else None
-        state = {"metadata_only": True, "coverage": coverage}
+        state = {"metadata_only": True, "coverage": coverage,
+                 "not_indexable": _not_indexable_messages(conn, identity)}
         ranges = _chunk_gapfill_ranges(conn, identity, bounds, _chunk_policy_revision(conn, identity),
                                        policy, coverage=coverage)
         for band in _chunk_gapfill_order(conn, identity, ranges, state, True):
@@ -5460,7 +5568,7 @@ def _chunk_frontier_rows(
     unproven = False
     gap_ranges = _chunk_gapfill_order(conn, identity_hash, gap_ranges, gap_scan_state, record_progress)
     for band in gap_ranges:
-        gap_scan_state["coverage"] = coverage
+        gap_scan_state.update(coverage=coverage, not_indexable=_not_indexable_messages(conn, identity_hash))
         for row in _chunk_gapfill_rows(
             conn, identity_hash, band, policy, min(history_limit, _CHUNK_HISTORY_SCAN_MESSAGES),
             record_progress=record_progress, gap_page_size=gap_page_size, gap_scan_state=gap_scan_state,
@@ -5558,7 +5666,7 @@ def _chunk_authorized_uncertain_rows(
     identity_hash: str,
     policy: str,
     limit: int,
-    retry_before: float | None = None, chunk_cache=None,
+    retry_before: float | None = None, chunk_cache=None, set_aside: bool = False,
 ) -> tuple[int, list[tuple[str, str, int]], dict[str, tuple[int, int, int, int]]]:
     """Keep retry markers unless their source message is gone or empty."""
     rows = conn.execute(
@@ -5567,6 +5675,7 @@ def _chunk_authorized_uncertain_rows(
         FROM lcm_embedding_backfill_inflight AS f
         WHERE f.identity_hash = ?
           AND f.state = 'uncertain'{" AND COALESCE(f.updated_at, 0) <= ?" if retry_before is not None else ""}
+          AND {"1" if set_aside else _open_inflight(conn)}
           AND NOT EXISTS (
               SELECT 1 FROM lcm_chunk_meta AS m
               WHERE m.chunk_id = f.embedded_id
@@ -5660,7 +5769,7 @@ def _chunk_backfill_remaining(
                     scan_state["inflight_cursor"] = cursor
                     for row in check_conn.execute(
                         "SELECT embedded_id, state, lease_id, generation FROM lcm_embedding_backfill_inflight "
-                        "WHERE +identity_hash = ? AND embedded_id > ? ORDER BY embedded_id LIMIT ?",
+                        f"WHERE +identity_hash = ? AND {_open_inflight(check_conn)} AND embedded_id > ? ORDER BY embedded_id LIMIT ?",
                         (identity_hash, cursor, _CHUNK_INFLIGHT_SCAN_ROWS),
                     ):
                         if deadline is not None and time.monotonic() >= deadline:
@@ -5681,7 +5790,7 @@ def _chunk_backfill_remaining(
                     else:
                         if scanned < _CHUNK_INFLIGHT_SCAN_ROWS:
                             if check_conn.execute(
-                                "SELECT 1 FROM lcm_embedding_backfill_inflight WHERE identity_hash=? "
+                                f"SELECT 1 FROM lcm_embedding_backfill_inflight WHERE identity_hash=? AND {_open_inflight(check_conn)} "
                                 "AND state IN ('claimed','dispatched','uncertain') AND updated_at>=? "
                                 "AND embedded_id<=? LIMIT 1",
                                 (identity_hash, cycle_started, scan_state["inflight_cursor"]),
@@ -6076,10 +6185,13 @@ def _chunk_backfill_run(
             )
         deferred = cloud_bad_requests(db_path, identity) if hold_rejections else frozenset()
         if retry_uncertain:
+            # An operator retry also sends what automatic passes have set aside.
+            set_aside = stop_event is None and _not_indexable_count(conn, identity) > 0
             cutoff = time.time() - 600.0 if maintenance_slice else retry_before
             pending, rows, chunk_meta = _chunk_authorized_uncertain_rows(
                 conn, identity, policy, limit, chunk_cache=chunk_cache,
                 **({"retry_before": cutoff} if cutoff is not None else {}),
+                **({"set_aside": True} if set_aside else {}),
             )
             rows = [row for row in rows if row[0] not in deferred]
             authorized_uncertain_ids = {row[0] for row in rows}
@@ -6105,6 +6217,8 @@ def _chunk_backfill_run(
             if incremental:
                 _record_chunk_gapfill_walk(conn, identity, gap_scan_state)
             authorized_uncertain_ids = set()
+        # A failed local batch goes out again text by text, so that a bad one keeps no others back (#3938).
+        one_by_one = retry_uncertain and embedding_provider_id(provider_name) == "fastembed"
         if maintenance_slice:
             # Keep the existing whole-message slice selection.
             cut = min(len(rows), limit, 32)
@@ -6167,7 +6281,7 @@ def _chunk_backfill_run(
                     max_items=provider.max_batch_items,
                 )
             else:
-                batch_size = _embedding_backfill_batch_size(
+                batch_size = 1 if one_by_one else _embedding_backfill_batch_size(
                     getattr(config, "embedding_max_batch_items", None)
                 )
                 batches = []
@@ -6498,6 +6612,10 @@ def _chunk_backfill_run(
                     if latest_request_id is not None:
                         failed_indexes = indexes_by_request[latest_request_id] - accepted_indexes
                         failed.extend((batch[index][0], reason) for index in failed_indexes)
+                        inflight_error = (
+                            _failed_alone_reason(conn, identity, batch[0], provider, exc, reason)
+                            if one_by_one and failed_indexes else reason
+                        )
                         if (cloud_rejection and status_code == 400) or (spent_split and hold_rejections):
                             cloud_bad_requests(db_path, identity, (batch[index][0] for index in failed_indexes))
                         if (
@@ -6505,7 +6623,7 @@ def _chunk_backfill_run(
                             and latest_request_id not in transitioned_requests
                             and not _owned_inflight_transition(
                                 conn, identity, lease, latest_request_id,
-                                error=reason, retryable=definitive_rejection,
+                                error=inflight_error, retryable=definitive_rejection,
                                 authorized_uncertain_ids=batch_authorized_ids,
                             )
                         ):
@@ -6585,17 +6703,19 @@ def _chunk_backfill_run(
         if incremental and not retry_uncertain and pending == embedded and not (error or failed or skipped or stop_reason):
             bounds = _chunk_cursor(conn, identity)
             coverage = _chunk_coverage(conn, identity, bounds[0]) if bounds else None
+            not_indexable = _not_indexable_chunks(conn, identity)
             if (coverage and coverage[2] == policy and coverage[0] <= bounds[0] and coverage[1] < bounds[1]
                     and _chunk_policy_revision(conn, identity) >= CHUNK_POLICY_REVISION
-                    and not _chunk_inflight_ids(conn, identity)):
-                state = {"metadata_only": True, "coverage": coverage}
+                    and _chunk_inflight_ids(conn, identity) <= not_indexable.keys()):
+                state = {"metadata_only": True, "coverage": coverage,
+                         "not_indexable": set(not_indexable.values())}
                 list(_chunk_gapfill_rows(conn, identity, (coverage[1] + 1, bounds[1]), policy,
                                         _CHUNK_HISTORY_SCAN_MESSAGES, record_progress=True, gap_scan_state=state))
                 _record_chunk_gapfill_walk(conn, identity, state)
         if (
             not incremental and not retry_uncertain and pending == embedded
             and not error and not failed and not fallback_failures and not skipped and not stop_reason
-            and not _chunk_inflight_ids(conn, identity)
+            and _chunk_inflight_ids(conn, identity) <= _not_indexable_chunks(conn, identity).keys()
         ):
             _record_chunk_policy_revision(conn, identity, _chunk_cursor(conn, identity) or (0, 0), policy)
             conn.execute(
