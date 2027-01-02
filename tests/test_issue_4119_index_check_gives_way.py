@@ -94,8 +94,9 @@ def test_the_check_can_be_interrupted_at_any_point_and_leaves_nothing_behind(tmp
     began = time.monotonic()
     with closing(sqlite3.connect(path)) as conn:
         assert bootstrap.check_external_content_fts_integrity(conn, SPEC)["status"] == "pass"
-    whole, answers = time.monotonic() - began, []
+    whole = time.monotonic() - began
     for damaged in (False, True):
+        answers = []
         if damaged:
             with closing(sqlite3.connect(path)) as conn:
                 conn.execute("INSERT INTO messages_fts(messages_fts, rowid, content) SELECT 'delete', store_id, content "
@@ -114,8 +115,8 @@ def test_the_check_can_be_interrupted_at_any_point_and_leaves_nothing_behind(tmp
                 before = marks(path, "fts_integrity_checked")
                 assert bool(marks(path, "fts_integrity_failed")) is damaged
                 break
-    # No time at all and a millisecond, for both halves. How many more follow depends on how even the machine's speed is.
-    assert answers[:2] == ["too long"] * 2 and answers.count("too long") >= 4
+        # No time at all and a millisecond. How many more follow depends on how even the machine's speed is.
+        assert answers[:2] == ["too long"] * 2
 
 
 @pytest.mark.parametrize("quiet", (None, 0.1), ids=("as shipped", "a check between all turns"))
