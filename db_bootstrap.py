@@ -276,32 +276,25 @@ class SharedConnection(sqlite3.Connection):
         alone = "write" in kind and self.isolation_level is None and not self.in_transaction
         if alone and kind != "write":
             return run(self._thread_sql(sql), *args)
-        reserved = not alone
         try:
             if alone:
                 SharedConnection.execute(self, "BEGIN IMMEDIATE")
-                reserved = True
             cursor = run(self._thread_sql(sql), *args)
+            if self.in_transaction == (kind == "commit"):
+                # SQLite keeps a refused statement ready to go on. While a traceback holds it, no savepoint can open.
+                cursor.close()
+                raise _store_is_locked()
+            if alone:
+                SharedConnection.commit(self)
         except BaseException as exc:
-            if alone and (reserved or not isinstance(exc, sqlite3.Error)):
-                super().rollback()  # A Ctrl-C can arrive when BEGIN has just succeeded. A refused BEGIN opened nothing.
+            # A Ctrl-C or a deadline can arrive at any step, also when BEGIN has just succeeded. Only a BEGIN that met
+            # another thread's transaction leaves it alone.
+            if alone and "within a transaction" not in str(exc):
+                super().rollback()
             elif _refusal_was_replaced(exc) and self.in_transaction == (kind == "commit"):
                 raise _store_is_locked() from exc
             raise
-        if self.in_transaction == (kind == "commit"):
-            # SQLite keeps a refused statement ready to go on. While a traceback holds it, no savepoint can open.
-            cursor.close()
-            raise _store_is_locked()
-        if alone:
-            self._commit_or_roll_back()
         return cursor
-
-    def _commit_or_roll_back(self):
-        try:
-            SharedConnection.commit(self)
-        except BaseException:
-            super().rollback()
-            raise
 
     def execute(self, sql, *args):
         return self._checked(super().execute, sql, args)
@@ -322,7 +315,11 @@ class SharedConnection(sqlite3.Connection):
     def __exit__(self, kind, value, trace):
         if kind is not None:
             return super().__exit__(kind, value, trace)
-        self._commit_or_roll_back()
+        try:
+            SharedConnection.commit(self)
+        except BaseException:
+            super().rollback()
+            raise
         return False
 
     def set_trace_callback(self, trace_callback):
