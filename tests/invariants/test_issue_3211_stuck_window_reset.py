@@ -546,7 +546,8 @@ def test_unqualified_runs_are_kept(stalled, lines, monkeypatch, shape, reason):
         sources = engine._dag.covered_leaf_source_ids
         monkeypatch.setattr(engine._dag, "covered_leaf_source_ids", lambda *args: sources(*args) - {3})
     elif shape == "l_before_boundary":
-        twin = {"role": "user", "content": "[U] shared unmapped twin", "timestamp": 97_000.0}
+        # With an id, as Hermes sends it. Without one the new row in front of it would count as part of a new turn (#1525).
+        twin = {"role": "user", "content": "[U] shared unmapped twin", "timestamp": 97_000.0, "message_uid": "twin-U"}
         view.append(twin)
         engine.ingest(view)
         unmapped = {**twin, "timestamp": 19.25, "message_uid": "unmapped-U"}

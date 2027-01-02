@@ -11214,6 +11214,35 @@ class LCMEngine(
                 else:
                     self._ingest_cursor_needs_reconcile = True
         cached_source_identities = getattr(self, "_last_active_replay_source_identities", None)
+        # #1525: after /undo an unchanged compress can remember a shorter list
+        # without advancing the cursor. Only expose a tail of new host ids.
+        # A compaction owns its output even when Hermes gave it all new ids.
+        if (not self._ingest_cursor_needs_reconcile and not proof and cached_source_identities is not None
+                and self._ingest_cursor > len(cached_source_identities) and host_message_uid_mode() != "off"):
+            known = {m.get("message_uid") for m in self._last_active_replay_messages
+                     if _valid_uid(m.get("message_uid"))}
+            tail = []
+            for idx in range(n - 1, -1, -1):
+                uid = messages[idx].get("message_uid")
+                if not _valid_uid(uid):  # It decides nothing: between or behind new rows it is new as well.
+                    continue
+                if uid in known:
+                    break
+                tail.append((idx, uid))
+            if tail and tail[-1][0] < cursor and (lineage := self._host_uid_lineage_key()[0]) is not None:
+                try:
+                    bound = self._store.host_uid_bindings_for(
+                        lineage, [uid for _, uid in tail], ("canonical", "version", "engine"))
+                except Exception as exc:
+                    self._raise_ingest_busy(exc)
+                    logger.debug("LCM undo uid lookup unavailable", exc_info=True)
+                else:
+                    fresh = next((i for i, (_, uid) in enumerate(tail) if uid in bound), len(tail))
+                    if fresh and (start := tail[fresh - 1][0]) < cursor:
+                        # Rows without an id right in front of them, behind the remembered list, open the same turn.
+                        while start > len(cached_source_identities) and not _valid_uid(messages[start - 1].get("message_uid")):
+                            start -= 1
+                        cursor = self._ingest_cursor = start
         current_prefix_identities = (
             [self._message_replay_identity(message, strip_carrier=False) for message in messages[:cursor]]
             if cursor > 0 and cached_source_identities is not None and len(cached_source_identities) >= cursor
