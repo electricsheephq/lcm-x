@@ -32,6 +32,7 @@ from .config import LCMConfig
 from .dag import SummaryDAG, SummaryNode, _NODE_COLUMNS, _NODE_SELECT_WITHOUT_EVENT_SPAN, build_nodes_fts_spec
 from .db_bootstrap import (
     SCHEMA_VERSION,
+    SharedConnection,
     _fts_missing_triggers,
     external_content_fts_needs_repair,
     get_existing_table_names,
@@ -158,7 +159,7 @@ def open_readonly_connection(
     if _store_offline(db_path):
         raise StoreOfflineError(_OFFLINE_MESSAGE)
     conn = sqlite3.connect(f"{Path(db_path).resolve().as_uri()}?mode=ro", uri=True, timeout=timeout,
-                           isolation_level=None, check_same_thread=False)
+                           isolation_level=None, check_same_thread=False, factory=SharedConnection)
     try:
         conn.execute(f"PRAGMA busy_timeout={int(timeout * 1000)}")
         conn.execute("SELECT count(*) FROM sqlite_master").fetchone()

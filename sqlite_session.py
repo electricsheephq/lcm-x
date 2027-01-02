@@ -10,7 +10,7 @@ import sqlite3
 import threading
 import logging
 
-from .db_bootstrap import existing_sqlite_target, require_existing_db, writer_connection
+from .db_bootstrap import SharedConnection, existing_sqlite_target, require_existing_db, writer_connection
 
 
 @dataclass(frozen=True)
@@ -64,6 +64,8 @@ def open_connection(policy: ConnectionPolicy) -> sqlite3.Connection:
         database, use_uri = existing_sqlite_target(database)
         if use_uri:
             kwargs["uri"] = True
+    if read_only and kwargs.get("check_same_thread") is False:
+        kwargs.setdefault("factory", SharedConnection)
     conn = (sqlite3.connect if read_only else writer_connection)(database, **kwargs)
     tracked = _OPENED_CONNS_ON_ERROR.get()
     if tracked is not None:

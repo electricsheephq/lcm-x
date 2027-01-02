@@ -7,6 +7,7 @@ same schema-version marker, PRAGMA settings, and FTS repair behavior.
 from __future__ import annotations
 
 import errno
+import itertools
 import json
 import logging
 import math
@@ -205,7 +206,45 @@ def _is_sqlite_lock_error(exc: BaseException) -> bool:
     return False
 
 
-class StoreConnection(sqlite3.Connection):
+class _StatementThread(threading.local):
+    _numbers = itertools.count()
+
+    def __init__(self):
+        self.prefix = f"/*lcm-{next(self._numbers)}*/ "
+
+
+_statement_thread = _StatementThread()
+
+
+class SharedConnection(sqlite3.Connection):
+    """Keep the statement cache, but never let two threads use the same prepared statement (#4141)."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._opener = threading.get_ident()
+
+    def _thread_sql(self, sql):
+        # CPython checks sqlite3_stmt_busy before binding. Two cursors can both see
+        # an idle statement, then bind or reset it under each other. A SQL comment
+        # gives each thread its own cache key without waiting for a long write or
+        # changing which transaction a read sees. Prefix it because SQLite can store
+        # trailing comments in the schema text of a partial index.
+        return sql if threading.get_ident() == self._opener else _statement_thread.prefix + sql
+
+    def execute(self, sql, *args):
+        return super().execute(self._thread_sql(sql), *args)
+
+    def executemany(self, sql, *args):
+        return super().executemany(self._thread_sql(sql), *args)
+
+    def set_trace_callback(self, trace_callback):
+        # Observers match transaction boundaries such as BEGIN IMMEDIATE by exact text.
+        if trace_callback is None:
+            return super().set_trace_callback(None)
+        return super().set_trace_callback(lambda sql: trace_callback(sql.removeprefix(_statement_thread.prefix)))
+
+
+class StoreConnection(SharedConnection):
     """A connection that can write to the store. Our own check of a word index gives way to what it writes (#4119)."""
 
     def execute(self, sql, *args):
