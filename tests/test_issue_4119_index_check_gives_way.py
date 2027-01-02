@@ -102,8 +102,8 @@ def test_the_check_can_be_interrupted_at_any_point_and_leaves_nothing_behind(tmp
                              "FROM messages WHERE store_id = 5999")
                 conn.execute("INSERT INTO messages_fts(rowid, content) VALUES(5999, 'something else')")
                 conn.commit()
-        for step in range(12):
-            monkeypatch.setattr(bootstrap, "INTEGRITY_SCAN_MAX_SECONDS", whole * step / 16)
+        for limit in (0.0, 0.001, *(whole * step / 16 for step in range(1, 12))):  # a millisecond never lasts for 6,000 messages
+            monkeypatch.setattr(bootstrap, "INTEGRITY_SCAN_MAX_SECONDS", limit)
             answers.append(bootstrap._run_background_integrity_scan(path, SPEC, time.time()))
             if answers[-1] == "too long":  # neither a pass nor a failure; and the lock is free at once
                 assert marks(path, "fts_integrity_checked") == before and marks(path, "fts_integrity_failed") == {}
@@ -114,8 +114,8 @@ def test_the_check_can_be_interrupted_at_any_point_and_leaves_nothing_behind(tmp
                 before = marks(path, "fts_integrity_checked")
                 assert bool(marks(path, "fts_integrity_failed")) is damaged
                 break
-    # The time that step 0 gives is always too short. How many steps follow depends on how even the machine's speed is.
-    assert answers[0] == "too long" and answers.count("too long") >= 2
+    # No time at all and a millisecond, for both halves. How many more follow depends on how even the machine's speed is.
+    assert answers[:2] == ["too long"] * 2 and answers.count("too long") >= 4
 
 
 @pytest.mark.parametrize("quiet", (None, 0.1), ids=("as shipped", "a check between all turns"))
