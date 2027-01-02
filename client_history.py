@@ -73,12 +73,13 @@ class ClientHistoryMixin:
 
         An edit need not bring along the other half of its turn. A row added after its neighbours
         is remembered by its place in the client's chat or by the question it arrived with."""
-        if not self._session_id or self._session_platform != "api_server":
+        # Without the anchor nothing recognises the stamped rows behind the client's by their time: today's matching then.
+        if not self._session_id or self._session_platform != "api_server" or not identity_anchor_enabled():
             return None
         count = client_rows(messages)
         # Two clients can open the same session with the same question. For a single stamped
-        # turn let the occurrence matcher see every row, even when the entire turn reads alike. It needs the anchor.
-        if (not count and identity_anchor_enabled() and messages and messages[0].get("role") == "user"
+        # turn let the occurrence matcher see every row, even when the entire turn reads alike.
+        if (not count and messages and messages[0].get("role") == "user"
                 and all(row.get("role") in ("assistant", "tool") for row in messages[1:])
                 and all(_valid_uid(row.get("message_uid")) and _normalize_observed_at(row.get("timestamp")) is not None
                         and not row.get("_absorbed_message_uids") for row in messages)

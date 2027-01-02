@@ -214,6 +214,8 @@ def test_a_streamed_chat_keeps_compacting(tmp_path):
         assert ids == list(range(1, len(ids) + 1))
         # A partial answer may stay in view. A call and its result still share a leaf boundary.
         assert len(ids) % 4 != 2
+    sizes = [len(ids) for ids in report["coverage"]]
+    assert sizes == sorted(sizes) and sizes[-1] >= 24  # of 40: it goes on behind the first summaries
     assert rows == [text for n in range(10) for text in turn(f"p{n}")]
 
 

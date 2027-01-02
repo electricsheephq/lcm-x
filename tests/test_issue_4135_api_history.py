@@ -426,6 +426,8 @@ def test_a_client_row_keeps_its_place_even_in_a_slice(server, summaries, monkeyp
             observed.append([mapped.get(id(row)) for row in messages[:2]])
             expected = 8 if len(messages) == 15 else None
             assert original(engine, messages[1:2]).get(id(messages[1])) == expected
+            # With ids on, a caller passes the placeholder rows it holds as a dict.
+            assert original(engine, [*messages[:2], messages[-1]], exclude_store_ids={8: "held"}).get(id(messages[1])) is None
             spans = compress_run.client_spans(engine)
             assert [spans[id(row)] for row in messages[:2]] == [(1, 5), (6, 8)]
         return mapped
@@ -472,6 +474,10 @@ def test_a_stream_larger_than_one_leaf_makes_progress(server, summaries):
         if last < 62:
             assert any(row["content"] == "checking answer" for row in server.view)
     assert last >= 62
+    server.padding = " amber birch cedar" * 500  # and it goes on behind the long turn
+    for n in range(19, 27):
+        client.ask(f"q{n}", f"a{n}", tools=4, compact=True)
+    assert max(server.read(_covered)) > 62
 
 
 def test_only_blanks_at_stream_joints_are_ignored(server):

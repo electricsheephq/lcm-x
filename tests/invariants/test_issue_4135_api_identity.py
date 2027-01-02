@@ -22,12 +22,16 @@ def test_opening_replayed_then_repeated_with_new_ids(tmp_path, monkeypatch, mode
 
 
 @pytest.mark.parametrize("mode", ["off", "shadow", "on"])
-def test_opening_read_again_without_the_identity_anchor(tmp_path, monkeypatch, mode):
-    """With the anchor switched off nothing could recognise the turn by its time, so the older matching does it."""
+@pytest.mark.parametrize("earlier", [0, 1, 2])
+def test_a_turn_read_again_without_the_identity_anchor(tmp_path, monkeypatch, mode, earlier):
+    """With the anchor switched off nothing could recognise the turn by its time, so the older matching does it,
+    also behind the earlier turns that the client sends without ids and times."""
     monkeypatch.setenv("LCM_HOST_MESSAGE_UID", mode)
     monkeypatch.setenv("LCM_IDENTITY_ANCHOR", "off")
     server = Server(tmp_path / "home")
-    turn = [server.stamped("user", "hi"), server.stamped("assistant", "done")]
+    texts = [(role, f"{role} {n}") for n in range(earlier) for role in ("user", "assistant")]
+    turn = [*(dict(role=role, content=text) for role, text in texts),
+            server.stamped("user", "hi"), server.stamped("assistant", "done")]
     for _ in range(3):
         engine = LCMEngine(config=LCMConfig(**server.config), hermes_home=str(server.path))
         try:
@@ -35,4 +39,4 @@ def test_opening_read_again_without_the_identity_anchor(tmp_path, monkeypatch, m
             engine.ingest([dict(row) for row in turn])
         finally:
             engine.shutdown()
-    assert server.stored() == ["hi", "done"]
+    assert server.stored() == [*(text for _, text in texts), "hi", "done"]

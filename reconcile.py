@@ -5443,7 +5443,7 @@ class ReconcileMixin:
             reserved = {sid for parts in spans.values() for sid in parts}
             found = self._get_store_id_map_for_messages(
                 [messages[i] for i in rest], [occurrences[i] for i in rest] if occurrences else None,
-                exclude_store_ids=exclude_store_ids.union(reserved), uid_first=uid_first,
+                exclude_store_ids=reserved.union(exclude_store_ids), uid_first=uid_first,  # a caller can pass a dict
                 head_in_order=head_in_order, late_messages=late_messages) if rest else {}
             frontier = self._store_complete_frontier()
             found.update((id(m), span[-1]) for m in messages if (span := spans.get(id(m)))
