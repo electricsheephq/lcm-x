@@ -47,8 +47,9 @@ def in_order(wanted: list, stored: List[set]) -> Dict[int, int]:
     else:
         return pairs
     places: Dict[Any, int] = defaultdict(int)
+    asked = set(wanted)  # a number as wide as the store for each of its texts would fill the memory of a big shared session
     for j, keys in enumerate(stored):
-        for key in keys:
+        for key in keys & asked:
             places[key] |= 1 << j
     full = row = (1 << len(stored)) - 1
     rows = [row]

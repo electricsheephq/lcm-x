@@ -8,6 +8,7 @@ and a time; after the answer ``ingest()`` with the whole list. ``tests/test_real
 import itertools
 import json
 import time
+import tracemalloc
 
 import pytest
 
@@ -523,3 +524,15 @@ def test_a_partial_paragraph_match_leaves_the_other_answer_free(server):
     client.chat[2]["content"] = "new question"
     client.ask("q2", "a2").ask("q3", "a3")
     assert server.stored() == [*turns(0, 1), "changed\n\na1", "new question", *turns(2, 3)]
+
+
+def test_a_short_chat_in_a_big_shared_session_needs_little_memory():
+    """Everybody who begins with the same words shares one session of the API server."""
+    stored = [{("user", f"text {n}")} for n in range(20_000)]
+    wanted = [("user", "text 5"), ("user", "edited"), ("user", "text 19000")]
+    tracemalloc.start()
+    try:
+        assert in_order(wanted, stored) == {0: 5, 2: 19_000}
+        assert tracemalloc.get_traced_memory()[1] < 2_000_000
+    finally:
+        tracemalloc.stop()
