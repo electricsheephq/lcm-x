@@ -225,6 +225,9 @@ _BUSY_TIMEOUT = re.compile(
     r"PRAGMA\s+(?:main\.)?busy_timeout\s*(?:=\s*([+-]?\d+)|\(\s*([+-]?\d+)\s*\))?\s*;?\s*", re.I,
 )
 _BUSY_STEPS_MS = (1, 2, 5, 10, 15, 20, 25, 25, 25, 50, 50, 100)
+# File locks run in real time even when the host simulates time.monotonic and time.sleep.
+_busy_clock = time.perf_counter
+_busy_sleep = threading.Event().wait
 
 
 @functools.lru_cache(maxsize=2048)
@@ -280,25 +283,31 @@ class SharedConnection(sqlite3.Connection):
         # trailing comments in the schema text of a partial index.
         return sql if threading.get_ident() == self._opener else _statement_thread.prefix + sql
 
-    def _wait(self, attempt, *args, commit=False):
-        if not self._busy_ms or (self.in_transaction and not commit):
+    def _wait(self, attempt, *args, commit=False, checkpoint=False):
+        if not self._busy_ms:
             return attempt(*args)
-        deadline = time.monotonic() + self._busy_ms / 1000
+        deadline = _busy_clock() + self._busy_ms / 1000
         changes = self.total_changes
         step = 0
         while True:
             try:
-                return attempt(*args)
+                result = attempt(*args)
+                if not checkpoint or not result[0]:
+                    return result
+                left = deadline - _busy_clock()
+                if left <= 0:
+                    return result
             except sqlite3.Error as exc:
                 code = getattr(exc, "sqlite_errorcode", 0)
-                left = deadline - time.monotonic()
-                if (code & 255 != sqlite3.SQLITE_BUSY or code == sqlite3.SQLITE_BUSY_SNAPSHOT
+                left = deadline - _busy_clock()
+                # An open cursor can release its snapshot. A transaction pins it until the caller ends it.
+                if (code & 255 != sqlite3.SQLITE_BUSY or (self.in_transaction and code == sqlite3.SQLITE_BUSY_SNAPSHOT)
                         or self.total_changes != changes or (commit and not self.in_transaction) or left <= 0):
                     raise
             finally:
                 if step:
                     _statement_thread.retry = None
-            time.sleep(min(left, _BUSY_STEPS_MS[min(step, len(_BUSY_STEPS_MS) - 1)] / 1000))
+            _busy_sleep(min(left, _BUSY_STEPS_MS[min(step, len(_BUSY_STEPS_MS) - 1)] / 1000))
             step += 1
             _statement_thread.retry = self
 
@@ -317,6 +326,9 @@ class SharedConnection(sqlite3.Connection):
             finally:
                 _statement_thread.pragma = None
         alone = "write" in kind and (script or self.isolation_level is None) and not self.in_transaction
+        if script and alone and (kind == "other write" or re.search(r"[?:@$]", sql)):
+            # Native scripts neither open an implicit transaction nor require bindings for placeholders.
+            return self._wait(super().executescript, sql)
         if alone and kind == "write":
             # BEGIN and COMMIT each wait separately. Never replay the write after a refused COMMIT.
             return self._once(run, sql, args, kind, True)
@@ -361,6 +373,8 @@ class SharedConnection(sqlite3.Connection):
 
     def executescript(self, sql):
         # As in sqlite3, commit once before the script. Only retry the current statement, never the prefix.
+        if "\0" in sql:
+            return super().executescript(sql)  # Reject the whole script before committing anything.
         if self.in_transaction:
             SharedConnection.commit(self)
         start = 0
@@ -887,7 +901,14 @@ def held_checkpoint(conn: sqlite3.Connection, wait: float = 0.2, mode: str = "PA
     wait for the lock, and a checkpoint on ``conn`` would wait for that write.
     """
     if not sqlite_wal_reset_affected():
-        busy, pages, copied = conn.execute(f"PRAGMA wal_checkpoint({mode})").fetchone()
+        def checkpoint():
+            return conn.execute(f"PRAGMA wal_checkpoint({mode})").fetchone()
+
+        # A blocking checkpoint reports a busy reader in the first column instead of raising SQLITE_BUSY.
+        if isinstance(conn, SharedConnection) and mode.upper() != "PASSIVE":
+            busy, pages, copied = conn._wait(checkpoint, checkpoint=True)
+        else:
+            busy, pages, copied = checkpoint()
         return not busy and pages == copied
     path = getattr(conn, "_lcm_path", "")
     if conn.in_transaction or not path:

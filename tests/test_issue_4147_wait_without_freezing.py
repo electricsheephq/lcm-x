@@ -268,8 +268,8 @@ def test_a_script_never_replays_an_earlier_statement(table):
     assert holder.execute("SELECT count(*) FROM t").fetchone() == (3,)
 
 
-def test_a_replaced_refusal_waits_but_an_open_transaction_does_not(table):
-    conn, holder = table
+def test_a_replaced_refusal_waits(table):
+    conn, _ = table
     attempts = []
 
     def lost_error(sql):
@@ -281,13 +281,108 @@ def test_a_replaced_refusal_waits_but_an_open_transaction_does_not(table):
     conn._checked(lost_error, "BEGIN IMMEDIATE", ())
     assert attempts == ["BEGIN IMMEDIATE"] * 2
     conn.rollback()
+
+
+@pytest.mark.parametrize("begin", ["BEGIN", "SAVEPOINT outermost"])
+def test_the_first_write_waits_and_stays_in_the_callers_transaction(table, begin):
+    conn, holder = table
+    conn.execute(begin)
     holder.execute("BEGIN IMMEDIATE")
-    conn.execute("BEGIN")
-    start = time.monotonic()
-    with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+    holder.execute("INSERT INTO t VALUES (5)")
+    release = threading.Timer(0.1, holder.commit)
+    release.start()
+    try:
         conn.execute("INSERT INTO t VALUES (4)")
-    assert time.monotonic() - start < 0.3
+    finally:
+        release.join()
     assert conn.in_transaction
+    assert conn.execute("SELECT a FROM t WHERE a=4").fetchall() == [(4,)]
+    conn.rollback()
+    assert holder.execute("SELECT a FROM t WHERE a>=4").fetchall() == [(5,)]
+
+
+def test_a_neighbours_commit_only_stales_a_save_until_the_read_closes(table):
+    conn, other = table
+    # A transaction pins its snapshot even when the cursor is gone. Waiting cannot repair it.
+    conn.execute("BEGIN")
+    conn.execute("SELECT a FROM t").fetchall()
+    other.execute("INSERT INTO t VALUES (4)")
+    start = time.monotonic()
+    with pytest.raises(sqlite3.OperationalError) as caught:
+        conn.execute("INSERT INTO t VALUES (5)")
+    assert caught.value.sqlite_errorcode == sqlite3.SQLITE_BUSY_SNAPSHOT
+    assert time.monotonic() - start < 0.5
+    assert conn.in_transaction
+    conn.rollback()
+
+    # Without BEGIN only the search holds the old snapshot. The same save can finish on this turn.
+    with ThreadPoolExecutor(1) as pool:
+        reader = pool.submit(conn.execute, "SELECT a FROM t").result()
+        other.execute("INSERT INTO t VALUES (6)")
+        release = threading.Timer(0.1, reader.close)
+        release.start()
+        try:
+            conn.execute("INSERT INTO t VALUES (5)")
+        finally:
+            release.join()
+    assert other.execute("SELECT a FROM t WHERE a>=4 ORDER BY a").fetchall() == [(4,), (5,), (6,)]
+
+
+def test_a_simulated_clock_cannot_spend_the_real_lock_budget(table, monkeypatch):
+    conn, holder = table
+    conn.execute("PRAGMA busy_timeout=100")
+    holder.execute("BEGIN IMMEDIATE")
+    sleeps = []
+    with monkeypatch.context() as clock:
+        clock.setattr(time, "monotonic", lambda: sum(sleeps))
+        clock.setattr(time, "sleep", sleeps.append)
+        start = time.perf_counter()
+        with pytest.raises(sqlite3.OperationalError, match="locked"):
+            conn.execute("BEGIN IMMEDIATE")
+        elapsed = time.perf_counter() - start
+    assert 0.1 <= elapsed < 0.6
+    assert not sleeps
+
+
+@pytest.mark.parametrize("script", [
+    "INSERT INTO t VALUES(10) RETURNING a; INSERT INTO t VALUES(11);",
+    "INSERT INTO t VALUES('RETURNING'); INSERT INTO t VALUES(11);",
+    "CREATE TEMP TABLE z(a); INSERT INTO temp.z VALUES(1); DELETE FROM temp.z; INSERT INTO t VALUES(11);",
+    "CREATE TEMP TABLE z(a); INSERT INTO temp.z VALUES(1);",
+    "INSERT INTO t VALUES(?);",
+    "INSERT INTO t VALUES(10); INSERT INTO t VALUES(:x);",
+    "INSERT INTO t VALUES(10);\0INSERT INTO t VALUES(11);",
+])
+def test_a_script_has_the_same_end_state_as_sqlite(script):
+    def run(factory):
+        with closing(sqlite3.connect(":memory:", factory=factory, isolation_level="IMMEDIATE")) as db:
+            db.execute("CREATE TABLE t(a)")
+            db.execute("INSERT INTO t VALUES(1)")
+            error = None
+            try:
+                db.executescript(script)
+            except (ValueError, sqlite3.Error) as exc:
+                error = (type(exc), str(exc))
+            return error, db.in_transaction, db.execute("SELECT * FROM t").fetchall()
+
+    assert run(SharedConnection) == run(sqlite3.Connection)
+
+
+@pytest.mark.parametrize("mode", ["TRUNCATE", "RESTART", "FULL"])
+def test_a_blocking_checkpoint_waits_for_a_reader(table, monkeypatch, mode):
+    from hermes_lcm import db_bootstrap
+
+    monkeypatch.setattr(db_bootstrap, "sqlite_wal_reset_affected", lambda: False)
+    conn, reader = table
+    reader.execute("BEGIN")
+    reader.execute("SELECT * FROM t").fetchall()
+    conn.execute("INSERT INTO t VALUES (4)")
+    release = threading.Timer(0.1, reader.rollback)
+    release.start()
+    try:
+        assert db_bootstrap.held_checkpoint(conn, mode=mode)
+    finally:
+        release.join()
 
 
 def test_a_script_waits_at_the_lock_and_preserves_its_transaction(table):
@@ -314,7 +409,6 @@ def test_a_script_waits_at_the_lock_and_preserves_its_transaction(table):
 
 
 def test_sqlite_steps_end_at_the_deadline_and_zero_tries_once(table, monkeypatch):
-    from types import SimpleNamespace
     from hermes_lcm import db_bootstrap
 
     conn, holder = table
@@ -325,7 +419,8 @@ def test_sqlite_steps_end_at_the_deadline_and_zero_tries_once(table, monkeypatch
         attempts.append(sql)
         return sqlite3.Connection.execute(conn, sql)
 
-    monkeypatch.setattr(db_bootstrap, "time", SimpleNamespace(monotonic=lambda: sum(sleeps), sleep=sleeps.append))
+    monkeypatch.setattr(db_bootstrap, "_busy_clock", lambda: sum(sleeps))
+    monkeypatch.setattr(db_bootstrap, "_busy_sleep", sleeps.append)
     conn.execute("PRAGMA busy_timeout=0")
     with pytest.raises(sqlite3.OperationalError):
         conn._checked(begin, "BEGIN IMMEDIATE", ())
