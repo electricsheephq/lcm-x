@@ -11220,8 +11220,11 @@ class LCMEngine(
                     logger.debug("LCM undo uid lookup unavailable", exc_info=True)
                 else:
                     fresh = next((i for i, (_, uid) in enumerate(tail) if uid in bound), len(tail))
-                    if fresh and tail[fresh - 1][0] < cursor:
-                        cursor = self._ingest_cursor = tail[fresh - 1][0]
+                    if fresh and (start := tail[fresh - 1][0]) < cursor:
+                        # Rows without an id right in front of them, behind the remembered list, open the same turn.
+                        while start > len(cached_source_identities) and not _valid_uid(messages[start - 1].get("message_uid")):
+                            start -= 1
+                        cursor = self._ingest_cursor = start
         current_prefix_identities = (
             [self._message_replay_identity(message, strip_carrier=False) for message in messages[:cursor]]
             if cursor > 0 and cached_source_identities is not None and len(cached_source_identities) >= cursor

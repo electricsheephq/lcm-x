@@ -176,10 +176,10 @@ def test_ids_off_keeps_the_fault(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("mode", ["shadow", "on"])
-@pytest.mark.parametrize("without", [(1,), (1, 2), (3,), (2, 3)])
+@pytest.mark.parametrize("without", [(1,), (1, 2), (3,), (2, 3), (0,), (0, 1), (0, 1, 2)])
 @pytest.mark.parametrize("timed", [True, False])
 def test_new_turn_with_rows_without_an_id(tmp_path, monkeypatch, mode, without, timed):
-    """The question's id shows where the new turn begins. No result may be stored without its call."""
+    """One id is enough to see that a turn is new. No result may be stored without its call."""
     monkeypatch.setenv("LCM_HOST_MESSAGE_UID", mode)
     _state_db(tmp_path, [("S", None, None)])
     chat = Chat()
