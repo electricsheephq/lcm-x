@@ -662,6 +662,7 @@ def hydrate_chunk_hits(
                 },
                 "content_offset": char_start,
                 "snippet": excerpt[:snippet_chars],
+                "_preview_text": content,
             }
             hydrated.append((hit, scores[cid]))
         return hydrated
