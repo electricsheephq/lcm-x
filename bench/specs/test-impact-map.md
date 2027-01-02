@@ -40,7 +40,8 @@ input name, 1 on a usage or git error.
    **Precedence until the release spec adopts this map.** The release readiness spec still decides the release
    rows. A row it requires on every release candidate (for example the L1 checks) runs even when the script prints
    SKIP for it. That SKIP line then records that the row's inputs did not change; it does not permit leaving the
-   row out. The release manager amends the readiness spec separately.
+   row out. For the long rows, the readiness spec's section "Long rows: compare first" then decides how much of
+   a selected row has to run; the rows it protects run in full.
 2. **Fail closed.** A changed path that no row covers is UNMAPPED, and every mapped suite runs. A change to a
    path in `fail_closed_paths` (a shared hub, or a product module that no mechanism or suite row lists yet) also
    runs every mapped suite. Renames are read as a delete plus an add (`--no-renames`). The old path hits its row, and a new path
@@ -67,7 +68,9 @@ input name, 1 on a usage or git error.
    request or tag, and what changed). A heavy suite (any suite that is not a pull-request CI check) with no catch in a quarter is proposed for
    retirement, and the
    owner decides. The column starts empty: no catch is recorded before this map.
-8. **Interim skip claim, until the symbol tier lands.** The script matches files, so it can mark a suite RUN
+8. **Interim skip claim, until the symbol tier lands.** It is for suites that the readiness spec's long-row steps do
+   not cover, and never for a row that the spec protects there. Those steps have their own proof and also apply when a
+   fail-closed path changed. The script matches files, so it can mark a suite RUN
    when the changed functions are outside that suite's mechanisms. The release manager may skip such a suite only
    by writing, in the release note, the changed functions and why none of them is in, or called by, that suite's
    mechanism. The second reviewer checks that claim against the diff. A claim is allowed only when every RUN
