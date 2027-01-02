@@ -13,6 +13,7 @@ from collections import defaultdict
 from typing import Any, Dict, List, Optional, Tuple
 
 from .compress_run import client_spans
+from .config import identity_anchor_enabled
 from .host_uid import _valid_uid
 from .store import _MESSAGE_SELECT_COLUMNS, _normalize_observed_at
 
@@ -76,8 +77,8 @@ class ClientHistoryMixin:
             return None
         count = client_rows(messages)
         # Two clients can open the same session with the same question. For a single stamped
-        # turn let the occurrence matcher see every row, even when the entire turn reads alike.
-        if (not count and messages and messages[0].get("role") == "user"
+        # turn let the occurrence matcher see every row, even when the entire turn reads alike. It needs the anchor.
+        if (not count and identity_anchor_enabled() and messages and messages[0].get("role") == "user"
                 and all(row.get("role") in ("assistant", "tool") for row in messages[1:])
                 and all(_valid_uid(row.get("message_uid")) and _normalize_observed_at(row.get("timestamp")) is not None
                         and not row.get("_absorbed_message_uids") for row in messages)
