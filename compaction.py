@@ -34,6 +34,7 @@ from threading import Lock, get_ident
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Literal, Optional
 
+from .compress_run import _CLIENT_SPANS, client_spans
 from .config import LCMConfig, host_message_uid_mode, uid_recognition_enabled
 from .dag import SummaryNode
 from .config import ingest_ledger_mode
@@ -1247,6 +1248,7 @@ class CompactionMixin:
         )
         copy_sources_scope = _UID_COPY_SOURCES.set({} if uid_binding is not None else None)
         covered_rows_scope = _COVERED_ROWS.set({})
+        client_scope = _CLIENT_SPANS.set((self, {}))
         leaf_budget_scope = None
         if getattr(self._config, "summary_input_stamps", False):
             leaf_budget_cache = _LeafBudgetCache()
@@ -1603,6 +1605,7 @@ class CompactionMixin:
             finally:
                 if thread_context is not None:
                     thread_context.compress_refusal = outer_refusal
+                _CLIENT_SPANS.reset(client_scope)
                 _COVERED_ROWS.reset(covered_rows_scope)
                 _UID_COPY_SOURCES.reset(copy_sources_scope)
                 _UID_DROP_INPUT.reset(uid_drop_scope)
@@ -3647,6 +3650,19 @@ class CompactionMixin:
         ids = (self._get_store_id_map_for_messages(
             working[start:], uid_first=False, **({"exclude_store_ids": exclude_store_ids} if exclude_store_ids else {}))
             if not uid_first else self._get_store_id_map_for_messages(working[start:]))
+        # Ingest already identified the client's rows. An edit can stand anywhere in the
+        # replay, and a long answer stays visible until its last part has a leaf (#4135).
+        if spans := client_spans(self):
+            sources = self._dag.get_leaf_sources_through(self._session_id, frontier)
+            covered = {sid for _, _, sid in sources}
+            # After a branch the newest reply may itself be old. Keep it beside the new question.
+            latest = next((i for i in range(len(working) - 1, start - 1, -1)
+                           if working[i].get("role") == "assistant"), None)
+            drops = [i for i in range(start, len(working))
+                     if i != latest and (span := spans.get(id(working[i]))) and covered.issuperset(span)]
+            used = {sid for i in drops for sid in spans[id(working[i])]}
+            costs = {node: tokens for node, tokens, sid in sources if sid in used}
+            return drops, ids, sum(costs.values()), 0
         # #524: LCM scaffold heading a superseded emission drops with the run it heads.
         head = (start, *self._replay_head(working, start, frontier))
         mapped = [ids.get(id(row), 0) for row in working]
@@ -3969,6 +3985,8 @@ class CompactionMixin:
         prior_carry = self._load_compression_carry_ranges() if self._compression_boundary_ingest_pending else ()
         try:
             state.working_messages = self._ingest_messages(messages, **({"host_pairs": host_pairs} if host_pairs else {}))
+            if spans := client_spans(self):
+                _CLIENT_SPANS.set((self, {id(state.working_messages[i]): span for i, span in spans.items()}))
             state.replay_messages = state.working_messages
             self._record_ingest_success()
         finally:  # #1127: ingest and reconcile, untimed by the sweep steps; a raised lock wait is theirs too
@@ -4584,7 +4602,10 @@ class CompactionMixin:
                         state.sweep_target_tokens = self._sweep_prefix_limit(state, leaf_chunk_tokens=24_000)
                         state.started_oversized = state.sweep_summary_prefix_before > state.sweep_target_tokens
                         self._last_threshold_full_sweep["summary_prefix_target_tokens"] = state.sweep_target_tokens
-                    if (not state.room_tokens and self._config.depth_target_ratio == .60
+                    # A client sends the whole chat again. Even with no piece ready, republishing the
+                    # summaries it already has can reach the target without a call (#4135).
+                    if (not client_spans(self)
+                            and not state.room_tokens and self._config.depth_target_ratio == .60
                             and self._config.config_sources.get("depth_target_ratio", "default") == "default"):
                         state.depth_target_tokens = 0
                         state.depth_token_scale = 1.0
@@ -4823,7 +4844,10 @@ class CompactionMixin:
         leaf.hidden_backlog = False
         leaf.copy_lookup = []  # per-leaf only: backlog and input share one bounded twin read
         # #695: adoption checks committed lineage even when the retry's normal tail covers the whole list.
-        if leaf.fresh_tail_start <= leaf.leading_anchor_count and not adopt_before_stop:
+        # A short branch can fit entirely in the fresh tail while replaying old leaves.
+        # Let it adopt those first. Selection still checks for hidden backlog below.
+        if (leaf.fresh_tail_start <= leaf.leading_anchor_count and not adopt_before_stop
+                and not (leaf_passes == 0 and client_spans(self) and self._last_compacted_store_id)):
             # Also reached with threshold_full_sweep_active: a sweep whose
             # "drained" raw prefix is really a tail covering the whole
             # session must yield like any other blocked pass, or the sweep

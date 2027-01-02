@@ -179,6 +179,7 @@ class _Job:
     publisher: Any = None
     merge_plan: tuple[tuple[_MergeSource, ...], ...] = ()
     merges_first: bool = False
+    whole_turns: bool = False  # the next list shows no tool rows (#4135), so a piece that ends at one never matches it
     early: bool = False  # more than 15 % of the window below the trigger
     interrupted: bool = False  # by a turn, or an early job by a chat near its trigger; it goes on afterwards
     dropped: bool = False  # its chat's route is gone: the piece it is on is the last
@@ -1597,6 +1598,8 @@ class _LeafPrep:
             next_row = following.get(previous["store_id"])
             if keep_merge_pair and starts_next_merge(previous, next_row):
                 return False
+            if job.whole_turns and next_row is not None and next_row["role"] not in ("user", "system"):
+                return False
             return host_unit_boundary(previous, next_row)
 
         def measure(index: int, *, cached: bool = False) -> int:
@@ -2291,6 +2294,7 @@ def _enqueue(engine, history, tokens: int, threshold: int, window: int) -> bool:
             engine._load_generated_ignored_dependent_reply_records()
         ),
         owner=owner,
+        whole_turns=getattr(engine, "_client_chat", None) == engine._session_id,
     )
     job.early = tokens < threshold - 0.15 * window
     cut = getattr(engine, "_prep_cut", None)

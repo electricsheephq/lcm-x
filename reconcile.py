@@ -35,6 +35,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional
 
 from .aux_session import _DELEGATE_SOURCE
+from .compress_run import client_spans
 from .config import host_message_uid_mode, identity_anchor_enabled, uid_recognition_enabled
 # Keep this facade: runtime callers and patch seams resolve projection here.
 from .emission_projection import (
@@ -5435,6 +5436,19 @@ class ReconcileMixin:
         it does not take a stored row that lies behind one of theirs (a copy, or a head that was stored again).
         ``late_messages`` (#1162), by id(), take no stored row either; they still count among the messages equal to them.
         """
+        # #4135: keep the occurrence ingest chose, even on a slice. Match only the other rows as usual.
+        spans = client_spans(self)
+        if spans and any(id(m) in spans for m in messages):
+            rest = [i for i, m in enumerate(messages) if id(m) not in spans]
+            reserved = {sid for parts in spans.values() for sid in parts}
+            found = self._get_store_id_map_for_messages(
+                [messages[i] for i in rest], [occurrences[i] for i in rest] if occurrences else None,
+                exclude_store_ids=reserved.union(exclude_store_ids), uid_first=uid_first,  # a caller can pass a dict
+                head_in_order=head_in_order, late_messages=late_messages) if rest else {}
+            frontier = self._store_complete_frontier()
+            found.update((id(m), span[-1]) for m in messages if (span := spans.get(id(m)))
+                         and span[-1] > frontier and span[-1] not in exclude_store_ids and id(m) not in late_messages)
+            return found
         candidates: list[Dict[str, Any]] = []
         head = self._leading_carrier_index(messages) if head_in_order else None
         active_lineage_identities = self._active_folded_tail_identity_overrides(

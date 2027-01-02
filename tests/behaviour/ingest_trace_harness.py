@@ -76,7 +76,7 @@ DIAGNOSTIC_ATTRIBUTES = frozenset({
 OBSERVED_ATTRIBUTES = frozenset({
     "_no_progress_replay", "_no_progress_public_rows", "_no_progress_metadata_warned", "_no_progress_hold_persisted",
     "_no_progress_ingest_generation", "_no_progress_observed_tokens", "_ingest_replay_redaction_changes",
-    "_session_id", "_session_ignored", "_session_stateless", "_session_platform", "_conversation_id",
+    "_session_id", "_session_ignored", "_session_stateless", "_session_platform", "_conversation_id", "_client_chat",
     "_ingest_cursor", "_ingest_cursor_needs_reconcile", "_last_compacted_store_id",
     REFUSED_INPUT,
     "_ingest_replay_redaction_changes",
@@ -422,7 +422,7 @@ def snapshot(engine: Any, canonical: IngestCanonical) -> dict[str, Any]:
                                             # P1h lock-hold telemetry; no ingest decision reads it.
                                             "_ingest_lock_guard", "_ingest_lock_records", "_ingest_lock_totals", "_ingest_lock_warned"}):
         value = observed_attribute(engine, name)
-        if name == "_rotation_lineage_unrecorded" and value == {"absent": True}:
+        if name in ("_rotation_lineage_unrecorded", "_client_chat") and value == {"absent": True}:
             continue  # New fail-closed guard: observe it when set; preserve existing absent-state outcomes.
         if name == REFUSED_INPUT and value is None:
             continue  # Observe the guard only when it carries a refused input.

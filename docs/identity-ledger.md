@@ -74,6 +74,33 @@ for as long as that support does.
 | SYS-9 Store columns & metadata hygiene | 6 | 0 | 0 | 0 | 0 | 0 | 1 | 7 |
 | **all** | **189** | **7** | **80** | **111** | **21** | **33** | **19** | **460** |
 
+## Client history over the OpenAI-compatible API (#4135)
+
+Without the session header, a chat client supplies the earlier questions and answers again
+on each request. Hermes gives only the current turn its own message IDs and times. The
+client may never have seen the tool calls or results. Comparing the complete prefix with
+the store therefore stops working after even one tool call.
+
+On a cold API bind, match the leading user and assistant texts without IDs or times in
+order against this session alone. Skip hidden tool rows and allow a streamed answer to
+contain the turn's successive texts. An edit adds the changed text, leaving the original
+in place. A deletion adds nothing. Identical unstamped copies at the same place count
+once, even if the client could have deleted a different twin. A joined history row needs
+all its parts in order. A joined question that ends the request still carries a new turn.
+
+An edit or a previously unseen turn arrives after its neighbours in store order. A
+`client_place` relation records a digest of the client prefix through that row, so a resend
+can find it again even after a restart. No old rows are removed. A new stamped question,
+call, result or answer is independent of the text match, including a second chat that
+opens with the same question in the same session. A call ID alone cannot prove replay.
+
+The next request brings the full client history again, even after compaction. Prepared
+leaf summaries for these chats end at turn boundaries the client can show. Within a
+request, another compression attempt can leave the list unchanged before Hermes joins
+the summary and the following question. The shifted texts can still be recognized by
+their exact IDs, times and contents from the preceding ingest. A session header lets
+Hermes supply its own history instead.
+
 ## Principles
 
 1. **A uid decides only what it can prove.**
