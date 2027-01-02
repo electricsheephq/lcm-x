@@ -612,6 +612,7 @@ class _LeafPrep:
             gap = time.monotonic() - self._turn_ends[key]
             if self._overtaken.get(key, 0) >= _BRAKE_AFTER_PASSES:
                 if gap < self._pause_seconds(key):
+                    self.drop_job(key)
                     return
                 self._overtaken.pop(key)
             self._idle_gaps[key] = gap

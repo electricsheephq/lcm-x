@@ -3653,7 +3653,8 @@ def trigram_tail(conn: sqlite3.Connection) -> bool:
     return bool(conn.execute(f"""SELECT count(*) = 64 OR max(CASE WHEN
         length(CAST(content AS BLOB)) != length(content) THEN content GLOB '*[{TRIGRAM_SCRIPT_RANGES}]*' END) FROM
         (SELECT content FROM messages WHERE store_id > COALESCE(
-            (SELECT CAST(value AS INTEGER) FROM metadata WHERE key='fts_tri_through'),0) LIMIT 64)""").fetchone()[0])
+            (SELECT CASE WHEN value GLOB '[0-9]*' AND value NOT GLOB '*[^0-9]*' AND length(value) <= 18
+                THEN CAST(value AS INTEGER) ELSE 0 END FROM metadata WHERE key='fts_tri_through'),0) LIMIT 64)""").fetchone()[0])
 
 
 # A page also ends after so many characters (about 50 ms): a turn, a session's end or a search can be waiting for it.
@@ -3664,10 +3665,22 @@ def catch_up_trigrams(conn: sqlite3.Connection, spec: ExternalContentFtsSpec, *,
     """Advance the cursor and postings together. Competing processes resume from the last committed page."""
     with conn:
         conn.execute("BEGIN IMMEDIATE")
-        if conn.execute("UPDATE metadata SET value='backfilling' WHERE key='fts_tri_state' AND value='reset'").rowcount:
+        reset = bool(conn.execute("UPDATE metadata SET value='backfilling' WHERE key='fts_tri_state' AND value='reset'").rowcount)
+        last = 0
+        if not reset:
+            raw_last = _stem_metadata(conn, "fts_tri_through")
+            if not raw_last:
+                last = 0
+            elif raw_last.isascii() and raw_last.isdigit() and len(raw_last) <= 18:
+                last = int(raw_last)
+            else:
+                logger.warning("Trigram index mark damaged (%r); resetting index", raw_last)
+                _stem_metadata(conn, "fts_tri_state", "backfilling")
+                reset = True
+        if reset:
             conn.execute("INSERT INTO messages_fts_tri(messages_fts_tri) VALUES('delete-all')")
             conn.execute("DELETE FROM metadata WHERE key='fts_tri_through'")
-        last = int(_stem_metadata(conn, "fts_tri_through") or 0)
+            last = 0
         end = conn.execute("""SELECT max(store_id) FROM (SELECT store_id, sum(length(content)) OVER (ORDER BY store_id
             ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS before FROM (SELECT store_id, content FROM messages
             WHERE store_id > ? ORDER BY store_id LIMIT ?)) WHERE COALESCE(before, 0) < ?""",

@@ -4435,7 +4435,7 @@ def _lcm_recall_fts_arm(
         "_excluded_session_ids": excluded_session_ids,
     }
     if or_query and TRIGRAM_SCRIPT_RE.search(query) and getattr(engine._store, "_trigram_usable", False):
-        with suppress(sqlite3.Error, ValueError):  # ValueError: a damaged mark of how far the index goes
+        with suppress(sqlite3.Error):
             if not engine._store._catch_up_for_search(deadline):
                 args["_skip_trigrams"] = True
     if time_from is not None:

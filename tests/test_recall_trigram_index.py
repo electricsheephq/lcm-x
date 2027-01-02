@@ -1184,10 +1184,43 @@ def test_long_question_keeps_a_quoted_phrase(engine):
     assert set(ids(engine._store, f'{pasted} OR "昨日天気予報"')) == {phrase, other}
 
 
-def test_a_damaged_mark_of_the_index_does_not_stop_a_search(engine):
+@pytest.mark.parametrize("bad_mark", ["damaged", "100foo", "99999999999999999999999"])
+def test_a_damaged_mark_of_the_index_does_not_stop_a_search(engine, caplog, bad_mark):
     store = engine._store
-    fill(store, FACTS["zh"])
-    store.connection.execute("INSERT OR REPLACE INTO metadata(key, value) VALUES ('fts_tri_through', 'damaged')")
+    row, = fill(store, FACTS["zh"])
+    store.connection.execute("INSERT OR REPLACE INTO metadata(key, value) VALUES ('fts_tri_through', ?)", (bad_mark,))
     store.connection.commit()
-    snippets, _index = recall(engine, "重启 服务器")
+    with caplog.at_level("WARNING"):
+        snippets, _index = recall(engine, "重启 服务器")
     assert any("服务器" in snippet for snippet in snippets)
+    assert boot._stem_metadata(store.connection, "fts_tri_through") == str(row)
+    assert boot._stem_metadata(store.connection, "fts_tri_state") == "ready"
+    warnings = [r.message for r in caplog.records if r.levelname == "WARNING" and "damaged" in r.message.lower()]
+    assert len(warnings) == 1
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        snippets, _index = recall(engine, "重启 服务器")
+    assert any("服务器" in snippet for snippet in snippets)
+    assert not [r for r in caplog.records if r.levelname == "WARNING" and "damaged" in r.message.lower()]
+
+
+def test_damaged_mark_resets_index_and_rebuilds_across_pages(engine, monkeypatch, caplog):
+    store = engine._store
+    first, second = fill(store, FACTS["zh"], "昨天我们部署了新的数据库备份服务")
+    spec = build_message_trigram_fts_spec()
+    assert boot.catch_up_trigrams(store.connection, spec)
+    # Leave a stale docsize row to verify 'delete-all' clears it on repair.
+    store.connection.execute("INSERT OR REPLACE INTO messages_fts_tri(rowid, content) VALUES (99999, '旧残留词')")
+    store.connection.execute("INSERT OR REPLACE INTO metadata(key, value) VALUES ('fts_tri_through', '12.5')")
+    store.connection.commit()
+    monkeypatch.setattr(boot, "_TRIGRAM_PAGE_CHARS", 1)
+    with caplog.at_level("WARNING"):
+        assert not boot.catch_up_trigrams(store.connection, spec)
+        assert boot._stem_metadata(store.connection, "fts_tri_state") == "backfilling"
+        assert boot._stem_metadata(store.connection, "fts_tri_through") == str(first)
+        assert store.connection.execute("SELECT 1 FROM messages_fts_tri_docsize WHERE id = 99999").fetchone() is None
+        assert boot.catch_up_trigrams(store.connection, spec)
+    assert boot._stem_metadata(store.connection, "fts_tri_state") == "ready"
+    assert boot._stem_metadata(store.connection, "fts_tri_through") == str(second)
+    warnings = [r.message for r in caplog.records if r.levelname == "WARNING" and "damaged" in r.message.lower()]
+    assert len(warnings) == 1
