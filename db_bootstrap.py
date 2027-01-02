@@ -227,8 +227,8 @@ _TEMPORARY_TARGET = re.compile(r"\w+(?:\s+OR\s+\w+)?(?:\s+(?:INTO|FROM))?\s+temp
 def _statement_kind(sql: str) -> str:
     """What ``SharedConnection`` checks: "begin", "commit", "write" or "other write"; empty for the rest.
 
-    An "other write" gets no transaction of its own: a temporary table needs no lock of the store, and a statement
-    with RETURNING is not finished while its rows are read."""
+    An "other write" gets no transaction of its own: a temporary table, named with ``temp.``, needs no lock of the
+    store, and a statement with RETURNING is not finished while its rows are read."""
     text = sql[_LEADING_COMMENTS.match(sql).end():]
     verb = text[:8].upper()
     if verb.startswith(("INSERT", "UPDATE", "DELETE", "REPLACE")):
@@ -276,9 +276,9 @@ class SharedConnection(sqlite3.Connection):
         alone = "write" in kind and self.isolation_level is None and not self.in_transaction
         if alone and kind != "write":
             return run(self._thread_sql(sql), *args)
-        if alone:
-            SharedConnection.execute(self, "BEGIN IMMEDIATE")
         try:
+            if alone:
+                SharedConnection.execute(self, "BEGIN IMMEDIATE")  # a Ctrl-C can arrive when it has just succeeded
             cursor = run(self._thread_sql(sql), *args)
         except BaseException as exc:
             if alone:
